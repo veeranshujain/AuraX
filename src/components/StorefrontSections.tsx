@@ -27,6 +27,7 @@ import {
   Product,
   SiteContent,
   TESTIMONIALS,
+  formatDynamicCopyright,
   formatPrice,
   getEffectivePriceUsd,
 } from '../data/products';
@@ -34,6 +35,45 @@ import { HomepageInsightsConfig } from '../data/insights';
 import { OwnedEdition } from '../utils/storage';
 import { ProductTextures } from '../utils/textures';
 import { EditTarget, EditableWrapper } from './EditableOverlay';
+
+const CONTACT_TOKEN_RE =
+  /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\+?\d(?:[\d\s()-]{6,})\d)/g;
+
+function renderTextWithLinks(text: string): React.ReactNode {
+  if (!text) return text;
+  const parts = text.split(CONTACT_TOKEN_RE);
+  if (parts.length <= 1) return text;
+  return parts.map((part, idx) => {
+    if (!part) return null;
+    if (/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(part)) {
+      return (
+        <a
+          key={`mail-${idx}`}
+          href={`mailto:${part}`}
+          onClick={(e) => e.stopPropagation()}
+          className="text-[var(--cobalt)] underline decoration-[var(--cobalt)]/45 hover:decoration-[var(--cobalt)]"
+        >
+          {part}
+        </a>
+      );
+    }
+    const digitsOnly = part.replace(/\D/g, '');
+    if (digitsOnly.length >= 7 && digitsOnly.length <= 15 && /[+\s()-]/.test(part)) {
+      const telTarget = part.trim().startsWith('+') ? `+${digitsOnly}` : digitsOnly;
+      return (
+        <a
+          key={`tel-${idx}`}
+          href={`tel:${telTarget}`}
+          onClick={(e) => e.stopPropagation()}
+          className="text-[var(--cobalt)] underline decoration-[var(--cobalt)]/45 hover:decoration-[var(--cobalt)]"
+        >
+          {part}
+        </a>
+      );
+    }
+    return <React.Fragment key={`txt-${idx}`}>{part}</React.Fragment>;
+  });
+}
 
 interface StorefrontSectionsProps {
   products: Product[];
@@ -46,6 +86,7 @@ interface StorefrontSectionsProps {
   insights: HomepageInsightsConfig;
   faqs: FaqItem[];
   editMode?: boolean;
+  isAdmin?: boolean;
   onEditTarget?: (target: EditTarget) => void;
   onInspect: (productId: string, originRect: DOMRect | null) => void;
   onFocusOnShelf: (productId: string) => void;
@@ -58,6 +99,7 @@ interface StorefrontSectionsProps {
     topic: string;
     message: string;
   }) => void;
+  onNavigateSection?: (sectionId: string) => void;
   onOpenWishlist: () => void;
   onOpenLibrary: () => void;
   onOpenBag: () => void;
@@ -78,6 +120,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
   insights,
   faqs,
   editMode = false,
+  isAdmin = false,
   onEditTarget,
   onInspect,
   onFocusOnShelf,
@@ -85,6 +128,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
   onToggleWishlist,
   onDownloadOwned,
   onSubmitSupportTicket,
+  onNavigateSection,
   onOpenWishlist,
   onOpenLibrary,
   onOpenBag,
@@ -167,10 +211,16 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
       if (!q) return true;
       return (
         p.title.toLowerCase().includes(q) ||
+        (p.subtitle || '').toLowerCase().includes(q) ||
+        (p.author || '').toLowerCase().includes(q) ||
         p.editionLine.toLowerCase().includes(q) ||
         p.synopsis.toLowerCase().includes(q) ||
+        (p.shortDescription || '').toLowerCase().includes(q) ||
+        (p.fullDescription || '').toLowerCase().includes(q) ||
         p.shortFormat.toLowerCase().includes(q) ||
-        p.categoryLabel.toLowerCase().includes(q)
+        p.categoryLabel.toLowerCase().includes(q) ||
+        (p.subcategory || '').toLowerCase().includes(q) ||
+        (p.tags || []).some((tag) => tag.toLowerCase().includes(q))
       );
     });
     if (sortMode === 'PRICE_ASC') {
@@ -402,6 +452,12 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                   <span>Reserve</span>
                 </span>
               )}
+              {product.bestseller && (
+                <span className="h-6 px-2 bg-[var(--cobalt)] text-white lbl text-[9px] inline-flex items-center gap-1">
+                  <Award className="w-2.5 h-2.5" />
+                  <span>Bestseller</span>
+                </span>
+              )}
               {hasDiscount && (
                 <span className="h-6 px-2 bg-[var(--vermilion)] text-white lbl text-[9px] inline-flex items-center">
                   -{product.discountPercent}%
@@ -520,7 +576,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                 isPremium ? 'text-[#B6AF9F]' : 'text-[var(--muted)]'
               }`}
             >
-              {product.synopsis}
+              {product.shortDescription || product.synopsis}
             </p>
           </EditableWrapper>
         </div>
@@ -1453,7 +1509,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                 <div className="lbl text-[var(--cobalt)] mb-3">01 · Purpose</div>
                 <h3 className="font-serif-editorial text-2xl m-0 mb-3">Why AuraX Exists</h3>
                 <p className="text-[14px] leading-relaxed text-[var(--muted)] m-0">
-                  {siteContent.aboutPurpose}
+                  {renderTextWithLinks(siteContent.aboutPurpose)}
                 </p>
               </div>
             </EditableWrapper>
@@ -1475,7 +1531,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                 <div className="lbl text-[var(--vermilion)] mb-3">02 · Vision</div>
                 <h3 className="font-serif-editorial text-2xl m-0 mb-3">Where We Are Going</h3>
                 <p className="text-[14px] leading-relaxed text-[var(--muted)] m-0">
-                  {siteContent.aboutVision}
+                  {renderTextWithLinks(siteContent.aboutVision)}
                 </p>
               </div>
             </EditableWrapper>
@@ -1497,7 +1553,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                 <div className="lbl text-[var(--cobalt)] mb-3">03 · Mission</div>
                 <h3 className="font-serif-editorial text-2xl m-0 mb-3">What We Ship</h3>
                 <p className="text-[14px] leading-relaxed text-[var(--muted)] m-0">
-                  {siteContent.aboutMission}
+                  {renderTextWithLinks(siteContent.aboutMission)}
                 </p>
               </div>
             </EditableWrapper>
@@ -1572,7 +1628,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                 }
               >
                 <p className="text-[13.5px] leading-relaxed text-[var(--muted)] m-0">
-                  {siteContent.supportNote}
+                  {renderTextWithLinks(siteContent.supportNote)}
                 </p>
               </EditableWrapper>
               <div className="pt-2 border-t border-[var(--rule-soft)] space-y-1.5 text-[13px]">
@@ -1589,8 +1645,16 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                   }
                 >
                   <div className="flex items-center gap-2">
-                    <Mail className="w-3.5 h-3.5 text-[var(--cobalt)]" />
-                    <span className="font-medium">{siteContent.supportEmail}</span>
+                    <Mail className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0" />
+                    <a
+                      href={`mailto:${siteContent.supportEmail}`}
+                      onClick={(e) => {
+                        if (editMode) e.preventDefault();
+                      }}
+                      className="font-medium text-[var(--ink)] underline decoration-[var(--cobalt)]/45 hover:text-[var(--cobalt)] break-all"
+                    >
+                      {siteContent.supportEmail}
+                    </a>
                   </div>
                 </EditableWrapper>
                 <EditableWrapper
@@ -1663,7 +1727,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                         </button>
                         {isOpen && (
                           <div className="pb-5 pr-2 sm:pr-8 text-[14.5px] leading-relaxed text-[var(--muted)]">
-                            {faq.a}
+                            {renderTextWithLinks(faq.a)}
                           </div>
                         )}
                       </div>
@@ -1876,8 +1940,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                     role="status"
                     className="p-3.5 bg-[#100F0D]/90 border border-[#D8B66B]/40 text-[12.5px] leading-relaxed text-[#E6DFD1] max-w-xs"
                   >
-                    Direct email contact will open here once your email address is configured in{' '}
-                    <span className="text-[#E7C983] font-medium">Admin → Content</span>.
+                    Direct email contact will open here once the contact email address is configured.
                   </div>
                 )
               )}
@@ -1888,9 +1951,21 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
 
       {/* Editorial Footer */}
       <footer className="border-t border-[var(--rule)] bg-[var(--sheet)]">
-        <div className="max-w-[1380px] mx-auto px-5 sm:px-8 py-14 flex flex-col md:flex-row items-start md:items-center justify-between gap-8">
+        <div className="max-w-[1380px] mx-auto px-5 sm:px-8 py-14 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-8">
           <div>
-            <div className="logo-brand text-[var(--cobalt)] !text-[26px]">AuraX</div>
+            <a
+              href="#home"
+              onClick={(e) => {
+                e.preventDefault();
+                onNavigateSection?.('home');
+              }}
+              className="inline-block no-underline group"
+              aria-label="AuraX Home"
+            >
+              <span className="logo-brand text-[var(--cobalt)] !text-[26px] group-hover:opacity-80 transition-opacity">
+                AuraX
+              </span>
+            </a>
             <EditableWrapper
               active={editMode}
               label="Brand Tagline"
@@ -1922,31 +1997,54 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                 })
               }
             >
-              <p className="text-[13px] text-[var(--muted)] m-0 mt-2">
+              <p className="text-[13px] text-[var(--muted)] m-0 mt-2 max-w-md">
                 {siteContent.footerDescription ||
                   'Curated ebooks, notes, templates, courses, software, certificates & reserve editions.'}
               </p>
             </EditableWrapper>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button type="button" onClick={onOpenWishlist} className="box lbl">
-              Wishlist ({wishlist.length})
-            </button>
-            <button type="button" onClick={onOpenLibrary} className="box lbl">
-              My Library
-            </button>
-            <button
-              type="button"
-              onClick={onOpenBag}
-              className="box lbl inline-flex items-center gap-1.5"
-            >
-              <ShoppingBag className="w-3 h-3" />
-              <span>Cart</span>
-            </button>
-            <button type="button" onClick={onOpenAdmin} className="box lbl admin-btn">
-              Admin
-            </button>
+          <div className="flex flex-col items-start lg:items-end gap-4">
+            <nav aria-label="Footer Navigation" className="flex flex-wrap items-center gap-x-5 gap-y-2">
+              {[
+                { id: 'home', label: 'Home' },
+                { id: 'catalog-grid', label: 'All Editions' },
+                { id: 'about-us', label: 'About Us' },
+                { id: 'help-support', label: 'Help & FAQs' },
+                { id: 'work-with-us', label: 'Work With Us' },
+              ].map((link) => (
+                <button
+                  key={link.id}
+                  type="button"
+                  onClick={() => onNavigateSection?.(link.id)}
+                  className="nav-link lbl text-[10px]"
+                >
+                  {link.label}
+                </button>
+              ))}
+            </nav>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button type="button" onClick={onOpenWishlist} className="box lbl">
+                Wishlist ({wishlist.length})
+              </button>
+              <button type="button" onClick={onOpenLibrary} className="box lbl">
+                My Library
+              </button>
+              <button
+                type="button"
+                onClick={onOpenBag}
+                className="box lbl inline-flex items-center gap-1.5"
+              >
+                <ShoppingBag className="w-3 h-3" />
+                <span>Cart</span>
+              </button>
+              {isAdmin && (
+                <button type="button" onClick={onOpenAdmin} className="box lbl admin-btn">
+                  Admin
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
@@ -1960,12 +2058,13 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                 field: 'footerCopyright',
                 label: 'Footer Copyright',
                 value:
-                  siteContent.footerCopyright || '© 2020 AuraX · Beyond Digital. Beyond Ordinary.',
+                  siteContent.footerCopyright ||
+                  formatDynamicCopyright(),
               })
             }
           >
             <span className="lbl text-[var(--muted)]">
-              {siteContent.footerCopyright || '© 2020 AuraX · Beyond Digital. Beyond Ordinary.'}
+              {formatDynamicCopyright(siteContent.footerCopyright)}
             </span>
           </EditableWrapper>
           <span className="lbl text-[var(--muted)]">

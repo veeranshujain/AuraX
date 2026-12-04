@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { Check, Crown, Download, Heart, ShoppingBag, Star, X } from 'lucide-react';
+import { Check, Crown, Download, ExternalLink, Heart, ShoppingBag, Star, X } from 'lucide-react';
 import {
   Currency,
   Product,
@@ -23,9 +23,14 @@ interface DetailSheetProps {
   defaultReviewerName?: string;
   onClose: () => void;
   onAddToBag: (productId: string) => void;
+  onBuyNow?: (productId: string) => void;
   onToggleWishlist: (productId: string) => void;
   onOpenBag: () => void;
-  onDownloadOwned: (edition: OwnedEdition) => void;
+  onDownloadOwned: (edition: OwnedEdition) => Promise<{
+    ok?: boolean;
+    externalUrl?: string | null;
+    error?: string;
+  } | void> | void;
   onAddReview: (review: {
     productId: string;
     author: string;
@@ -59,6 +64,7 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
   defaultReviewerName = '',
   onClose,
   onAddToBag,
+  onBuyNow,
   onToggleWishlist,
   onOpenBag,
   onDownloadOwned,
@@ -72,6 +78,7 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
 
   const [renderedProduct, setRenderedProduct] = useState<Product | null>(product);
   const [phase, setPhase] = useState<SheetPhase>(product ? 'OPENING' : 'CLOSED');
+  const [selectedMediaIdx, setSelectedMediaIdx] = useState<number>(0);
 
   const [reviewRating, setReviewRating] = useState<number>(5);
   const [hoverRating, setHoverRating] = useState<number>(0);
@@ -79,14 +86,21 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
   const [reviewComment, setReviewComment] = useState<string>('');
   const [reviewError, setReviewError] = useState<string>('');
   const [reviewSubmitted, setReviewSubmitted] = useState<boolean>(false);
+  const [downloadingOwned, setDownloadingOwned] = useState<boolean>(false);
+  const [unlockedExternalUrl, setUnlockedExternalUrl] = useState<string | null>(null);
+  const [downloadErr, setDownloadErr] = useState<string>('');
 
   useEffect(() => {
+    setSelectedMediaIdx(0);
     setReviewRating(5);
     setHoverRating(0);
     setReviewAuthor(defaultReviewerName || '');
     setReviewComment('');
     setReviewError('');
     setReviewSubmitted(false);
+    setDownloadingOwned(false);
+    setUnlockedExternalUrl(null);
+    setDownloadErr('');
   }, [product?.id, defaultReviewerName]);
 
   // Manage open -> 3D book-opening -> editorial reveal -> smooth closing transitions
@@ -230,13 +244,31 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
   }, [phase, renderedProduct, originRect]);
 
   const active = renderedProduct;
-  const coverUrl = active ? active.coverImageUrl || textures[active.id]?.coverUrl : undefined;
+  const primaryCoverUrl = active
+    ? active.coverImageUrl || textures[active.id]?.coverUrl
+    : undefined;
+  const galleryImages = active
+    ? Array.from(
+        new Set(
+          [primaryCoverUrl, ...(active.additionalImages || [])].filter(
+            (u): u is string => Boolean(u && u.trim()),
+          ),
+        ),
+      )
+    : [];
+  const displayedCoverUrl = galleryImages[selectedMediaIdx] || galleryImages[0];
   const isPremium = active?.category === 'PREMIUM';
   const effectiveUsd = active ? getEffectivePriceUsd(active) : 0;
   const hasDiscount = Boolean(active?.discountPercent && active.discountPercent > 0);
   const isAvailable = active?.available !== false;
   const isVisible = phase !== 'CLOSED' && Boolean(active);
-  const productReviews = active ? reviews.filter((r) => r.productId === active.id) : [];
+  const productReviews = active
+    ? reviews.filter(
+        (r) =>
+          r.productId === active.id ||
+          (active.id === 'editorialos' && r.productId === 'editorial-os'),
+      )
+    : [];
   const averageRating =
     productReviews.length > 0
       ? productReviews.reduce((sum, r) => sum + r.rating, 0) / productReviews.length
@@ -262,6 +294,25 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
     setHoverRating(0);
     setReviewSubmitted(true);
     window.setTimeout(() => setReviewSubmitted(false), 3500);
+  };
+
+  const handleDownloadOwnedClick = async () => {
+    if (!ownedEdition || downloadingOwned) return;
+    setDownloadingOwned(true);
+    setDownloadErr('');
+    try {
+      const res = await onDownloadOwned(ownedEdition);
+      if (res && typeof res === 'object') {
+        if (res.externalUrl) {
+          setUnlockedExternalUrl(res.externalUrl);
+        }
+        if (res.error) {
+          setDownloadErr(res.error);
+        }
+      }
+    } finally {
+      setDownloadingOwned(false);
+    }
   };
 
   return (
@@ -328,9 +379,9 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                 className="book-open-cover-front"
                 style={{ backgroundColor: active.coverBgColor || '#1b1a17' }}
               >
-                {coverUrl && (
+                {primaryCoverUrl && (
                   <img
-                    src={coverUrl}
+                    src={primaryCoverUrl}
                     alt=""
                     className={`w-full h-full ${active.coverImageUrl ? 'object-contain' : 'object-cover'}`}
                   />
@@ -362,8 +413,16 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                     <span>Premium Reserve</span>
                   </span>
                 )}
+                {active.bestseller && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-[var(--vermilion)] text-white border border-[var(--vermilion)] lbl text-[9.5px]">
+                    <span>Bestseller</span>
+                  </span>
+                )}
                 <span className="lbl text-[var(--cobalt)]">
-                  {active.categoryLabel} · {active.shortFormat} · {active.version}
+                  {active.categoryLabel}
+                  {active.subcategory ? ` · ${active.subcategory}` : ''}
+                  {active.shortFormat ? ` · ${active.shortFormat}` : ''}
+                  {active.version ? ` · ${active.version}` : ''}
                 </span>
               </div>
             </div>
@@ -372,31 +431,136 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
               <h2 className="d-line detail-title">{active.title}</h2>
             </div>
 
-            <div className="d-mask">
-              <div className="d-line lbl text-[var(--muted)]">{active.editionLine}</div>
-            </div>
+            {active.subtitle && (
+              <div className="d-mask">
+                <p className="d-line font-serif-editorial text-xl sm:text-2xl text-[var(--ink)]/85 m-0">
+                  {active.subtitle}
+                </p>
+              </div>
+            )}
 
-            <div className="d-mask">
-              <p className="d-line detail-syn">{active.synopsis}</p>
-            </div>
+            {(active.editionLine || active.author) && (
+              <div className="d-mask">
+                <div className="d-line lbl text-[var(--muted)]">
+                  {[active.editionLine, active.author ? `By ${active.author}` : '']
+                    .filter(Boolean)
+                    .join(' · ')}
+                </div>
+              </div>
+            )}
 
-            <div className="d-mask">
-              <p className="d-line detail-includes">{active.includes}</p>
-            </div>
+            {(active.shortDescription || active.synopsis) && (
+              <div className="d-mask">
+                <p className="d-line detail-syn">
+                  {active.shortDescription || active.synopsis}
+                </p>
+              </div>
+            )}
 
-            <div className="d-mask">
-              <ul className="d-line m-0 p-0 list-none border-t border-[var(--rule-soft)] pt-3 space-y-2">
-                {active.highlights.map((item) => (
-                  <li
-                    key={item}
-                    className="text-[13.5px] leading-snug text-[var(--ink)] flex items-start gap-2.5"
-                  >
-                    <span className="text-[var(--cobalt)] font-semibold mt-0.5">—</span>
-                    <span>{item}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
+            {active.fullDescription &&
+              active.fullDescription.trim() !==
+                (active.shortDescription || active.synopsis || '').trim() && (
+                <div className="d-mask">
+                  <p className="d-line text-[14.5px] leading-relaxed text-[var(--ink)]/90 m-0">
+                    {active.fullDescription}
+                  </p>
+                </div>
+              )}
+
+            {active.detailsOverview && (
+              <div className="d-mask">
+                <div className="d-line p-3.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13.5px] leading-relaxed text-[var(--ink)]">
+                  {active.detailsOverview}
+                </div>
+              </div>
+            )}
+
+            {active.includes && (
+              <div className="d-mask">
+                <p className="d-line detail-includes">{active.includes}</p>
+              </div>
+            )}
+
+            {active.highlights && active.highlights.length > 0 && (
+              <div className="d-mask">
+                <ul className="d-line m-0 p-0 list-none border-t border-[var(--rule-soft)] pt-3 space-y-2">
+                  {active.highlights.map((item) => (
+                    <li
+                      key={item}
+                      className="text-[13.5px] leading-snug text-[var(--ink)] flex items-start gap-2.5"
+                    >
+                      <span className="text-[var(--cobalt)] font-semibold mt-0.5">—</span>
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {active.whatsIncluded && active.whatsIncluded.length > 0 && (
+              <div className="border-t border-[var(--rule-soft)] pt-3 space-y-2">
+                <div className="lbl text-[10px] text-[var(--cobalt)]">What&apos;s Included</div>
+                <ul className="m-0 p-0 list-none space-y-1.5">
+                  {active.whatsIncluded.map((item, idx) => (
+                    <li
+                      key={`${item}-${idx}`}
+                      className="text-[13.5px] leading-snug text-[var(--ink)] flex items-start gap-2"
+                    >
+                      <Check className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0 mt-0.5" />
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {active.tableOfContents && active.tableOfContents.length > 0 && (
+              <div className="border-t border-[var(--rule-soft)] pt-3 space-y-2">
+                <div className="lbl text-[10px] text-[var(--cobalt)]">
+                  Chapters &amp; Curriculum
+                </div>
+                <ol className="m-0 pl-5 space-y-1.5 text-[13.5px] leading-snug text-[var(--ink)]">
+                  {active.tableOfContents.map((entry, idx) => (
+                    <li key={`${entry}-${idx}`}>{entry}</li>
+                  ))}
+                </ol>
+              </div>
+            )}
+
+            {active.specifications && active.specifications.length > 0 && (
+              <div className="border-t border-[var(--rule-soft)] pt-3 space-y-2">
+                <div className="lbl text-[10px] text-[var(--cobalt)]">Specifications</div>
+                <dl className="m-0 border border-[var(--rule-soft)] bg-[var(--paper)] divide-y divide-[var(--rule-soft)]">
+                  {active.specifications.map((spec, idx) => (
+                    <div
+                      key={`${spec.label}-${idx}`}
+                      className="grid grid-cols-1 sm:grid-cols-[150px_1fr] gap-1 px-3 py-2 text-[12.5px]"
+                    >
+                      <dt className="lbl text-[9.5px] text-[var(--muted)]">{spec.label}</dt>
+                      <dd className="m-0 text-[var(--ink)] font-medium">{spec.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            )}
+
+            {active.customSections &&
+              active.customSections.length > 0 &&
+              active.customSections.map((sec, idx) => (
+                <div
+                  key={sec.id || `${sec.heading}-${idx}`}
+                  className="border-t border-[var(--rule-soft)] pt-3 space-y-1.5"
+                >
+                  {sec.heading && (
+                    <div className="lbl text-[10px] text-[var(--cobalt)]">{sec.heading}</div>
+                  )}
+                  {sec.content && (
+                    <p className="text-[13.5px] leading-relaxed text-[var(--ink)] m-0 whitespace-pre-line">
+                      {sec.content}
+                    </p>
+                  )}
+                </div>
+              ))}
 
             <div className="d-mask pt-2">
               <div className="d-line flex flex-wrap items-center gap-3">
@@ -404,7 +568,7 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                   <span className="font-serif-editorial text-3xl text-[var(--ink)] tabular-nums">
                     {formatPrice(effectiveUsd, currency)}
                   </span>
-                  {hasDiscount && (
+                  {hasDiscount ? (
                     <>
                       <span className="text-sm text-[var(--muted)] line-through tabular-nums">
                         {formatPrice(active.priceUsd, currency)}
@@ -413,6 +577,12 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                         -{active.discountPercent}%
                       </span>
                     </>
+                  ) : (
+                    active.originalPriceLabel && (
+                      <span className="text-sm text-[var(--muted)] line-through">
+                        {active.originalPriceLabel}
+                      </span>
+                    )
                   )}
                 </div>
 
@@ -438,6 +608,16 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                   </span>
                 </button>
 
+                {isAvailable && onBuyNow && (
+                  <button
+                    type="button"
+                    onClick={() => onBuyNow(active.id)}
+                    className="h-10 px-5 bg-[var(--ink)] text-[var(--paper)] lbl inline-flex items-center gap-2 border border-[var(--ink)] hover:bg-[var(--vermilion)] hover:border-[var(--vermilion)] transition-colors cursor-pointer"
+                  >
+                    <span>Buy Now</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => onToggleWishlist(active.id)}
@@ -454,22 +634,74 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                 {ownedEdition && (
                   <button
                     type="button"
-                    onClick={() => onDownloadOwned(ownedEdition)}
-                    className="h-10 px-4 bg-transparent text-[var(--ink)] lbl inline-flex items-center gap-2 border border-[var(--rule)] hover:bg-[var(--ink)] hover:text-[var(--paper)] transition-colors cursor-pointer"
+                    disabled={downloadingOwned}
+                    onClick={() => void handleDownloadOwnedClick()}
+                    className="h-10 px-4 bg-transparent text-[var(--ink)] lbl inline-flex items-center gap-2 border border-[var(--rule)] hover:bg-[var(--ink)] hover:text-[var(--paper)] transition-colors cursor-pointer disabled:opacity-60"
                   >
                     <Check className="w-3.5 h-3.5 text-[var(--cobalt)]" />
                     <Download className="w-3.5 h-3.5" />
-                    <span>Download Owned</span>
+                    <span>{downloadingOwned ? 'Preparing...' : 'Download Owned'}</span>
                   </button>
                 )}
               </div>
             </div>
 
+            {unlockedExternalUrl && (
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={unlockedExternalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="h-9 px-4 bg-[var(--cobalt)] text-white lbl inline-flex items-center gap-2 no-underline hover:bg-[var(--ink)] transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Open External Download Link</span>
+                </a>
+              </div>
+            )}
+
+            {downloadErr && (
+              <div
+                role="alert"
+                className="p-2.5 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12px] text-[var(--vermilion)]"
+              >
+                {downloadErr}
+              </div>
+            )}
+
+            {active.deliverableNote && (
+              <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] text-[var(--ink)]">
+                <span className="lbl text-[9.5px] text-[var(--cobalt)] mr-2">Delivery Note:</span>
+                <span>{active.deliverableNote}</span>
+              </div>
+            )}
+
             <div className="d-mask">
               <div className="d-line lbl text-[var(--muted)] text-[10px]">
-                {active.pagesOrSpecs} · {active.fileSize} · Instant DRM-free download
+                {[
+                  active.formatInfo,
+                  active.pagesOrSpecs,
+                  active.fileSize,
+                  active.language,
+                  'Instant DRM-free download',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
               </div>
             </div>
+
+            {active.tags && active.tags.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {active.tags.map((tag) => (
+                  <span
+                    key={tag}
+                    className="px-2 py-0.5 border border-[var(--rule-soft)] bg-[var(--paper)] lbl text-[9px] text-[var(--muted)]"
+                  >
+                    #{tag}
+                  </span>
+                ))}
+              </div>
+            )}
 
             {/* Product Reviews & Rating Submission */}
             <div className="border-t border-[var(--rule)] pt-5 mt-2 space-y-5">
@@ -620,7 +852,7 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
           </div>
 
           {/* Right Ink-Blot Artwork Column */}
-          <div className="detail-media flex items-center justify-center lg:sticky lg:top-24">
+          <div className="detail-media flex flex-col items-center justify-center lg:sticky lg:top-24">
             <svg
               className="poster-svg"
               viewBox="0 0 474 900"
@@ -671,16 +903,45 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                   mask={`url(#${maskId})`}
                 />
               )}
-              {coverUrl && (
+              {displayedCoverUrl && (
                 <image
-                  href={coverUrl}
+                  href={displayedCoverUrl}
                   width="474"
                   height="900"
                   mask={`url(#${maskId})`}
-                  preserveAspectRatio={active.coverImageUrl ? 'xMidYMid meet' : 'xMidYMid slice'}
+                  preserveAspectRatio={
+                    selectedMediaIdx === 0 && !active.coverImageUrl
+                      ? 'xMidYMid slice'
+                      : 'xMidYMid meet'
+                  }
                 />
               )}
             </svg>
+
+            {galleryImages.length > 1 && (
+              <div className="flex flex-wrap items-center justify-center gap-2 mt-3">
+                {galleryImages.map((imgUrl, idx) => (
+                  <button
+                    key={`${imgUrl}-${idx}`}
+                    type="button"
+                    onClick={() => setSelectedMediaIdx(idx)}
+                    aria-label={`View gallery image ${idx + 1}`}
+                    className={`w-12 h-16 p-0.5 bg-[var(--paper)] border cursor-pointer transition-colors ${
+                      idx === selectedMediaIdx
+                        ? 'border-[var(--cobalt)] ring-1 ring-[var(--cobalt)]'
+                        : 'border-[var(--rule-soft)] hover:border-[var(--ink)]'
+                    }`}
+                  >
+                    <img
+                      src={imgUrl}
+                      alt=""
+                      className="w-full h-full object-contain"
+                      loading="lazy"
+                    />
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, BookOpen, Pencil, X } from 'lucide-react';
+import { AlertCircle, ArrowLeft, BookOpen, CheckCircle2, Menu, Pencil, X } from 'lucide-react';
 import { ShelfHero } from './components/ShelfHero';
 import { DetailSheet } from './components/DetailSheet';
 import { StorefrontSections } from './components/StorefrontSections';
@@ -16,18 +16,14 @@ import {
   Product,
   ProductReview,
   SiteContent,
-  formatPrice,
-  getEffectivePriceUsd,
   sortProductsByCategorySequence,
 } from './data/products';
 import type { HomepageInsightsConfig } from './data/insights';
 import {
   CustomerUser,
   OrderRecord,
-  OrderStatus,
   OwnedEdition,
   StoreState,
-  downloadEditionBundle,
   loadStoreState,
   saveStoreState,
 } from './utils/storage';
@@ -39,13 +35,29 @@ import {
 import {
   type AdminAuthResult,
   type CmsWriteResult,
+  consumePendingAdminOAuthFlag,
+  consumePendingCustomerDrawerFlag,
   fetchRemoteCmsPayload,
+  getAuthenticatedCustomerProfile,
+  inspectUrlOAuthAndAdminTrigger,
   onSupabaseAuthStateChange,
   publishRemoteCmsPayload,
+  signOutSupabase,
   verifySupabaseAdminAccess,
 } from './utils/supabaseCms';
+import {
+  createCheckoutOrder,
+  downloadProtectedEdition,
+  fetchCustomerOrdersAndLibrary,
+  upsertProtectedProductDeliverable,
+} from './utils/supabaseOrders';
 
-type ActiveDrawer = 'NONE' | 'WISHLIST' | 'BAG' | 'LIBRARY' | 'ADMIN';
+type ActiveDrawer = 'NONE' | 'NAV' | 'WISHLIST' | 'BAG' | 'LIBRARY' | 'ADMIN';
+
+function isKnownAppPath(pathname: string): boolean {
+  const cleaned = pathname.replace(/\/+$/, '') || '/';
+  return cleaned === '/' || cleaned === '/index.html' || cleaned === '/admin';
+}
 
 export interface AdminAuthState {
   checking: boolean;
@@ -79,9 +91,32 @@ export default function App() {
   const [focusSignal, setFocusSignal] = useState<{ productId: string; nonce: number } | null>(null);
   const [inspectingId, setInspectingId] = useState<string | null>(null);
   const [inspectOriginRect, setInspectOriginRect] = useState<DOMRect | null>(null);
+  const [adminPreviewProduct, setAdminPreviewProduct] = useState<Product | null>(null);
+  const returnToAdminAfterPreviewRef = useRef(false);
   const [drawer, setDrawer] = useState<ActiveDrawer>('NONE');
+  const [libraryInitialTab, setLibraryInitialTab] = useState<'LIBRARY' | 'ORDERS'>('LIBRARY');
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [ordersError, setOrdersError] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
   const [editMode, setEditMode] = useState(false);
   const [editTarget, setEditTarget] = useState<EditTarget | null>(null);
+  const [toast, setToast] = useState<{ message: string; tone: 'info' | 'error' } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const [notFoundPath, setNotFoundPath] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return isKnownAppPath(window.location.pathname) ? null : window.location.pathname;
+  });
+
+  const showToast = useCallback((message: string, tone: 'info' | 'error' = 'info') => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast({ message, tone });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3000);
+  }, []);
 
   const [adminAuth, setAdminAuth] = useState<AdminAuthState>({
     checking: true,
@@ -102,6 +137,39 @@ export default function App() {
     generateAllTextures(store.products, store.currency),
   );
 
+  const syncCustomerSessionAndOrders = useCallback(async () => {
+    const profile = await getAuthenticatedCustomerProfile();
+    if (!profile) {
+      setStore((prev) => ({
+        ...prev,
+        user: null,
+        orders: [],
+        library: [],
+      }));
+      setOrdersError(null);
+      return;
+    }
+
+    setStore((prev) => ({
+      ...prev,
+      user: { name: profile.name, email: profile.email },
+    }));
+
+    setOrdersLoading(true);
+    const res = await fetchCustomerOrdersAndLibrary();
+    setOrdersLoading(false);
+    if (!res.ok) {
+      setOrdersError(res.error || 'Failed to load orders from Supabase.');
+      return;
+    }
+    setOrdersError(null);
+    setStore((prev) => ({
+      ...prev,
+      orders: res.orders,
+      library: res.library,
+    }));
+  }, []);
+
   const refreshAdminAuth = useCallback(async (): Promise<AdminAuthResult> => {
     setAdminAuth((prev) => ({ ...prev, checking: true }));
     const result = await verifySupabaseAdminAccess();
@@ -118,14 +186,31 @@ export default function App() {
     return result;
   }, []);
 
-  // Verify Supabase session + DB is_admin() on mount and on auth state transitions
+  // Verify Supabase session, DB is_admin(), and customer orders
   useEffect(() => {
+    const urlTrigger = inspectUrlOAuthAndAdminTrigger();
+    const pendingAdminOAuth = consumePendingAdminOAuthFlag();
+    const pendingCustomerDrawer = consumePendingCustomerDrawerFlag();
+
+    if (
+      urlTrigger.wantsAdminDrawer ||
+      (urlTrigger.hasCallbackParams && pendingAdminOAuth) ||
+      pendingAdminOAuth
+    ) {
+      setDrawer('ADMIN');
+    } else if (pendingCustomerDrawer) {
+      setDrawer(pendingCustomerDrawer);
+    }
+
     void refreshAdminAuth();
+    void syncCustomerSessionAndOrders();
+
     const unsubscribe = onSupabaseAuthStateChange(() => {
       void refreshAdminAuth();
+      void syncCustomerSessionAndOrders();
     });
     return unsubscribe;
-  }, [refreshAdminAuth]);
+  }, [refreshAdminAuth, syncCustomerSessionAndOrders]);
 
   const loadRemoteCms = useCallback(async () => {
     setCmsStatus((prev) => ({ ...prev, loading: true, error: null }));
@@ -182,18 +267,54 @@ export default function App() {
     setTextures(generateAllTextures(store.products, store.currency));
   }, [store.products, store.currency]);
 
+  const fontsLoadedRef = useRef(false);
   useEffect(() => {
-    if (document.fonts && document.fonts.ready) {
-      document.fonts.ready.then(() => {
-        clearTextureCache();
-        setTextures(generateAllTextures(store.products, store.currency, true));
-      });
-    }
-  }, [store.products, store.currency]);
+    if (fontsLoadedRef.current || !document.fonts?.ready) return;
+    let cancelled = false;
+    document.fonts.ready.then(() => {
+      if (cancelled || fontsLoadedRef.current) return;
+      fontsLoadedRef.current = true;
+      clearTextureCache();
+      setTextures(
+        generateAllTextures(storeRef.current.products, storeRef.current.currency, true),
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  // Global Escape key handler for modals, sheets, and drawers
+  useEffect(() => {
+    const onPopState = () => {
+      const p = window.location.pathname;
+      setNotFoundPath(isKnownAppPath(p) ? null : p);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Global Escape + private Admin shortcut (Ctrl/Cmd + Shift + A)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        e.key.toLowerCase() === 'a'
+      ) {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName;
+        const isTyping =
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          Boolean(target?.isContentEditable);
+        if (!isTyping) {
+          e.preventDefault();
+          setDrawer((curr) => (curr === 'ADMIN' ? 'NONE' : 'ADMIN'));
+          return;
+        }
+      }
+
       if (e.key !== 'Escape') return;
       if (editTarget) {
         setEditTarget(null);
@@ -212,10 +333,12 @@ export default function App() {
     [store.bag],
   );
 
-  const inspectingProduct = useMemo(
-    () => store.products.find((p) => p.id === inspectingId) || null,
-    [store.products, inspectingId],
-  );
+  const inspectingProduct = useMemo(() => {
+    if (adminPreviewProduct && adminPreviewProduct.id === inspectingId) {
+      return adminPreviewProduct;
+    }
+    return store.products.find((p) => p.id === inspectingId) || null;
+  }, [adminPreviewProduct, store.products, inspectingId]);
 
   const inspectingOwned = useMemo(
     () =>
@@ -225,9 +348,39 @@ export default function App() {
     [inspectingProduct, store.library],
   );
 
+  useEffect(() => {
+    if (inspectingProduct) {
+      document.title = `${inspectingProduct.title} · AuraX`;
+    } else if (notFoundPath) {
+      document.title = 'Page Not Found · AuraX';
+    } else {
+      document.title = 'AuraX — Curated Digital Editions · Beyond Digital. Beyond Ordinary.';
+    }
+    const canonical = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (canonical && typeof window !== 'undefined') {
+      canonical.href = notFoundPath
+        ? window.location.href
+        : `${window.location.origin}/`;
+    }
+  }, [inspectingProduct, notFoundPath]);
+
   const scrollToSection = useCallback((sectionId: string) => {
     setDrawer('NONE');
     setInspectingId(null);
+    setAdminPreviewProduct(null);
+    returnToAdminAfterPreviewRef.current = false;
+    if (notFoundPath) {
+      window.history.pushState({}, '', '/');
+      setNotFoundPath(null);
+      if (sectionId === 'home') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      window.setTimeout(() => {
+        document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+      return;
+    }
     if (sectionId === 'home') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
@@ -236,7 +389,7 @@ export default function App() {
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
-  }, []);
+  }, [notFoundPath]);
 
   const handleInspect = useCallback((productId: string, rect: DOMRect | null) => {
     setActiveProductId(productId);
@@ -258,7 +411,25 @@ export default function App() {
     }
   }, []);
 
-  const handleAddToBag = useCallback((productId: string) => {
+  const handleAddToBag = useCallback(
+    (productId: string) => {
+      const target = storeRef.current.products.find((p) => p.id === productId);
+      if (target && target.available === false) return;
+      setStore((prev) => ({
+        ...prev,
+        bag: {
+          ...prev.bag,
+          [productId]: (prev.bag[productId] || 0) + 1,
+        },
+      }));
+      if (target) {
+        showToast(`Added "${target.title}" to cart.`);
+      }
+    },
+    [showToast],
+  );
+
+  const handleBuyNow = useCallback((productId: string) => {
     setStore((prev) => {
       const target = prev.products.find((p) => p.id === productId);
       if (target && target.available === false) return prev;
@@ -266,10 +437,13 @@ export default function App() {
         ...prev,
         bag: {
           ...prev.bag,
-          [productId]: (prev.bag[productId] || 0) + 1,
+          [productId]: Math.max(1, prev.bag[productId] || 0),
         },
       };
     });
+    setInspectingId(null);
+    setAdminPreviewProduct(null);
+    setDrawer('BAG');
   }, []);
 
   const handleSetQty = useCallback((productId: string, qty: number) => {
@@ -284,145 +458,165 @@ export default function App() {
     });
   }, []);
 
-  const handleToggleWishlist = useCallback((productId: string) => {
-    setStore((prev) => {
-      const exists = prev.wishlist.includes(productId);
-      const nextWishlist = exists
-        ? prev.wishlist.filter((id) => id !== productId)
-        : [productId, ...prev.wishlist];
-      return { ...prev, wishlist: nextWishlist };
-    });
-  }, []);
+  const handleToggleWishlist = useCallback(
+    (productId: string) => {
+      const target = storeRef.current.products.find((p) => p.id === productId);
+      const alreadySaved = storeRef.current.wishlist.includes(productId);
+      setStore((prev) => {
+        const exists = prev.wishlist.includes(productId);
+        const nextWishlist = exists
+          ? prev.wishlist.filter((id) => id !== productId)
+          : [productId, ...prev.wishlist];
+        return { ...prev, wishlist: nextWishlist };
+      });
+      if (target) {
+        showToast(
+          alreadySaved
+            ? `Removed "${target.title}" from wishlist.`
+            : `Saved "${target.title}" to wishlist.`,
+        );
+      }
+    },
+    [showToast],
+  );
 
-  const handleMoveWishlistToCart = useCallback((productId: string) => {
-    setStore((prev) => {
-      const target = prev.products.find((p) => p.id === productId);
-      if (target && target.available === false) return prev;
-      return {
+  const handleMoveWishlistToCart = useCallback(
+    (productId: string) => {
+      const target = storeRef.current.products.find((p) => p.id === productId);
+      if (target && target.available === false) return;
+      setStore((prev) => ({
         ...prev,
         wishlist: prev.wishlist.filter((id) => id !== productId),
         bag: {
           ...prev.bag,
           [productId]: (prev.bag[productId] || 0) + 1,
         },
-      };
-    });
-    setDrawer('BAG');
-  }, []);
+      }));
+      if (target) {
+        showToast(`Moved "${target.title}" to cart.`);
+      }
+      setDrawer('BAG');
+    },
+    [showToast],
+  );
 
-  const handleCompleteCheckout = useCallback(
-    (name: string, email: string): OrderRecord | null => {
-      const entries = store.products
-        .filter((p) => (store.bag[p.id] || 0) > 0 && p.available !== false)
+  const handleCreateOrder = useCallback(
+    async (
+      name: string,
+      email: string,
+      idempotencyKey?: string,
+    ): Promise<{
+      ok: boolean;
+      order?: OrderRecord;
+      paymentUrl?: string | null;
+      paymentUrlError?: string | null;
+      error?: string;
+    }> => {
+      const curr = storeRef.current;
+      const entries = curr.products
+        .filter((p) => (curr.bag[p.id] || 0) > 0 && p.available !== false)
         .map((p) => ({
-          product: p,
-          qty: store.bag[p.id],
-          unitUsd: getEffectivePriceUsd(p),
+          productId: p.id,
+          quantity: curr.bag[p.id],
         }));
-      if (entries.length === 0) return null;
+      if (entries.length === 0) {
+        return { ok: false, error: 'Your cart is empty.' };
+      }
 
-      const orderId = `ORD-${Math.floor(10000 + Math.random() * 90000)}`;
-      const nowIso = new Date().toISOString();
-      const totalUsd = entries.reduce((sum, e) => sum + e.unitUsd * e.qty, 0);
-
-      // Do not mark orders as Paid or unlock paid deliverables without server-side payment gateway verification
-      const newOrder: OrderRecord = {
-        id: orderId,
-        createdAt: nowIso,
+      const res = await createCheckoutOrder({
+        items: entries,
         customerName: name,
         customerEmail: email,
-        currency: store.currency,
-        totalFormatted: formatPrice(totalUsd, store.currency),
-        status: 'Pending',
-        items: entries.map((e) => ({
-          productId: e.product.id,
-          title: e.product.title,
-          quantity: e.qty,
-          unitPriceUsd: e.unitUsd,
-        })),
-      };
-
-      setStore((prev) => {
-        const existingUserIdx = prev.registeredUsers.findIndex(
-          (u) => u.email.toLowerCase() === email.toLowerCase(),
-        );
-        const nextUsers = [...prev.registeredUsers];
-        if (existingUserIdx >= 0) {
-          nextUsers[existingUserIdx] = {
-            ...nextUsers[existingUserIdx],
-            name,
-            ordersCount: nextUsers[existingUserIdx].ordersCount + 1,
-            wishlistCount: prev.wishlist.length,
-          };
-        } else {
-          nextUsers.unshift({
-            name,
-            email,
-            joinedAt: nowIso,
-            ordersCount: 1,
-            wishlistCount: prev.wishlist.length,
-          });
-        }
-
-        return {
-          ...prev,
-          user: { name, email },
-          bag: {},
-          orders: [newOrder, ...prev.orders],
-          registeredUsers: nextUsers,
-        };
+        idempotencyKey,
       });
 
-      return newOrder;
+      if (res.ok && res.order) {
+        setStore((prev) => ({
+          ...prev,
+          bag: {},
+          orders: [res.order!, ...prev.orders.filter((o) => o.id !== res.order!.id)],
+        }));
+      }
+
+      return res;
     },
-    [store.bag, store.currency, store.products],
+    [],
   );
 
   const handleDownloadOwned = useCallback(
-    (edition: OwnedEdition) => {
-      const product = store.products.find((p) => p.id === edition.productId);
-      downloadEditionBundle(edition, product, store.user?.name);
+    async (edition: OwnedEdition) => {
+      setDownloadError(null);
+      const product = storeRef.current.products.find((p) => p.id === edition.productId);
+      const res = await downloadProtectedEdition(edition, product, storeRef.current.user?.name);
+      if (!res.ok) {
+        const msg = res.error || 'Unable to verify paid entitlement for download.';
+        setDownloadError(msg);
+        showToast(msg, 'error');
+        return res;
+      }
+      showToast(
+        res.externalUrl
+          ? `${edition.title} unlocked — external link ready.`
+          : `Downloaded "${edition.title}" bundle.`,
+      );
+      return res;
     },
-    [store.products, store.user],
+    [showToast],
   );
 
   const handleDownloadOrder = useCallback(
-    (order: OrderRecord) => {
-      order.items.forEach((it) => {
-        const owned = store.library.find((l) => l.productId === it.productId);
-        const product = store.products.find((p) => p.id === it.productId);
+    async (order: OrderRecord) => {
+      if (order.status !== 'Paid' && order.status !== 'Fulfilled') {
+        const msg = 'Payment verification is required before downloading editions.';
+        setDownloadError(msg);
+        return { ok: false, error: msg };
+      }
+      setDownloadError(null);
+      const externalUrls: { title: string; url: string }[] = [];
+      for (const it of order.items) {
+        const owned =
+          storeRef.current.library.find(
+            (l) => l.productId === it.productId && l.orderId === order.id,
+          ) || storeRef.current.library.find((l) => l.productId === it.productId);
+        const product = storeRef.current.products.find((p) => p.id === it.productId);
         if (owned) {
-          downloadEditionBundle(owned, product, order.customerName);
+          const res = await downloadProtectedEdition(owned, product, order.customerName);
+          if (!res.ok) {
+            const msg = res.error || 'Unable to verify paid entitlement for download.';
+            setDownloadError(msg);
+            return { ok: false, externalUrls, error: msg };
+          }
+          if (res.externalUrl) {
+            externalUrls.push({ title: it.title, url: res.externalUrl });
+          }
         }
-      });
+      }
+      showToast('Edition bundle downloaded.');
+      return { ok: true, externalUrls };
     },
-    [store.library, store.products],
+    [showToast],
   );
 
-  const handleSignIn = useCallback((user: CustomerUser) => {
-    setStore((prev) => {
-      const exists = prev.registeredUsers.some(
-        (u) => u.email.toLowerCase() === user.email.toLowerCase(),
-      );
-      const nextUsers = exists
-        ? prev.registeredUsers
-        : [
-            {
-              name: user.name,
-              email: user.email,
-              joinedAt: new Date().toISOString(),
-              ordersCount: 0,
-              wishlistCount: prev.wishlist.length,
-            },
-            ...prev.registeredUsers,
-          ];
-      return { ...prev, user, registeredUsers: nextUsers };
-    });
-  }, []);
+  const handleCustomerAuthSuccess = useCallback(
+    async (user: CustomerUser) => {
+      setStore((prev) => ({ ...prev, user }));
+      await syncCustomerSessionAndOrders();
+    },
+    [syncCustomerSessionAndOrders],
+  );
 
-  const handleSignOut = useCallback(() => {
-    setStore((prev) => ({ ...prev, user: null }));
-  }, []);
+  const handleSignOut = useCallback(async () => {
+    await signOutSupabase();
+    setEditMode(false);
+    setEditTarget(null);
+    setStore((prev) => ({
+      ...prev,
+      user: null,
+      orders: [],
+      library: [],
+    }));
+    await refreshAdminAuth();
+  }, [refreshAdminAuth]);
 
   const handleSubmitSupportTicket = useCallback(
     (ticket: { name: string; email: string; topic: string; message: string }) => {
@@ -441,8 +635,9 @@ export default function App() {
           ...prev.supportTickets,
         ],
       }));
+      showToast('Support request submitted. We will reply within 12 hours.');
     },
-    [],
+    [showToast],
   );
 
   // Admin & Inline Edit Live Handlers + Awaited Supabase CMS Sync
@@ -497,18 +692,71 @@ export default function App() {
   }, [commitCmsState]);
 
   const handleSaveProduct = useCallback(
-    async (product: Product): Promise<CmsWriteResult> => {
+    async (
+      product: Product,
+      options?: { clearDigitalFile?: boolean },
+    ): Promise<CmsWriteResult> => {
       const curr = storeRef.current;
+      const { digitalFileDataUrl, deliverableExternalUrl, ...publicMetadata } = product;
       const idx = curr.products.findIndex((p) => p.id === product.id);
       const nextProducts = sortProductsByCategorySequence(
         idx >= 0
-          ? curr.products.map((p) => (p.id === product.id ? product : p))
-          : [product, ...curr.products],
+          ? curr.products.map((p) => (p.id === product.id ? publicMetadata : p))
+          : [publicMetadata, ...curr.products],
       );
-      return commitCmsState({ ...curr, products: nextProducts });
+      const cmsRes = await commitCmsState({ ...curr, products: nextProducts });
+      if (!cmsRes.ok) return cmsRes;
+
+      const shouldSyncDeliverable =
+        options !== undefined ||
+        digitalFileDataUrl !== undefined ||
+        deliverableExternalUrl !== undefined;
+
+      if (shouldSyncDeliverable) {
+        const delivRes = await upsertProtectedProductDeliverable({
+          productId: product.id,
+          fileName: options?.clearDigitalFile
+            ? null
+            : digitalFileDataUrl
+              ? product.digitalFileName ?? null
+              : undefined,
+          fileDataUrl: digitalFileDataUrl,
+          externalUrl:
+            deliverableExternalUrl !== undefined
+              ? deliverableExternalUrl || null
+              : options !== undefined
+                ? null
+                : undefined,
+          clearFile: Boolean(options?.clearDigitalFile),
+        });
+        if (!delivRes.ok) {
+          return {
+            ok: false,
+            error:
+              delivRes.error ||
+              'Product saved, but failed to store protected digital deliverable.',
+          };
+        }
+      }
+
+      showToast(`"${product.title}" saved live to Supabase.`);
+      return cmsRes;
     },
-    [commitCmsState],
+    [commitCmsState, showToast],
   );
+
+  const handlePreviewProductFromAdmin = useCallback((draft: Product) => {
+    const {
+      digitalFileDataUrl: _strippedBinary,
+      deliverableExternalUrl: _strippedExternal,
+      ...publicDraft
+    } = draft;
+    returnToAdminAfterPreviewRef.current = true;
+    setAdminPreviewProduct(publicDraft);
+    setInspectOriginRect(null);
+    setInspectingId(publicDraft.id);
+    setDrawer('NONE');
+  }, []);
 
   const handleApplyProductPatch = useCallback(
     async (productId: string, patch: Partial<Product>): Promise<CmsWriteResult> => {
@@ -538,15 +786,6 @@ export default function App() {
     },
     [commitCmsState],
   );
-
-  const handleUpdateOrderStatus = useCallback((orderId: string, status: OrderStatus) => {
-    // Prevent marking orders as Paid or Fulfilled locally without verified payment gateway confirmation
-    if (status === 'Paid' || status === 'Fulfilled') return;
-    setStore((prev) => ({
-      ...prev,
-      orders: prev.orders.map((o) => (o.id === orderId ? { ...o, status } : o)),
-    }));
-  }, []);
 
   const handleUpdateSiteContent = useCallback(
     async (siteContent: SiteContent): Promise<CmsWriteResult> => {
@@ -670,6 +909,16 @@ export default function App() {
       {/* Sticky Top Header */}
       <header className="top">
         <div className="top-left">
+          <button
+            type="button"
+            className="mobile-menu-btn"
+            aria-label="Open navigation menu"
+            aria-expanded={drawer === 'NAV'}
+            onClick={() => setDrawer((curr) => (curr === 'NAV' ? 'NONE' : 'NAV'))}
+          >
+            <Menu className="w-4 h-4" />
+          </button>
+
           <nav className="top-nav" aria-label="Main Navigation">
             <button
               type="button"
@@ -745,7 +994,10 @@ export default function App() {
             className={`nav-link lbl inline-flex items-center gap-1.5 ${
               drawer === 'LIBRARY' ? 'is-active' : ''
             }`}
-            onClick={() => setDrawer('LIBRARY')}
+            onClick={() => {
+              setLibraryInitialTab('LIBRARY');
+              setDrawer('LIBRARY');
+            }}
           >
             <BookOpen className="w-3 h-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
             <span>{libraryLabel}</span>
@@ -761,13 +1013,15 @@ export default function App() {
             Cart ({bagCount})
           </button>
 
-          <button
-            type="button"
-            className="box lbl admin-btn"
-            onClick={() => setDrawer('ADMIN')}
-          >
-            Admin
-          </button>
+          {!adminAuth.checking && adminAuth.isAdmin && (
+            <button
+              type="button"
+              className="box lbl admin-btn"
+              onClick={() => setDrawer('ADMIN')}
+            >
+              Admin
+            </button>
+          )}
         </div>
 
         <nav className="mobile-subnav" aria-label="Mobile Navigation">
@@ -804,44 +1058,83 @@ export default function App() {
 
       {/* Main Content */}
       <main>
-        <ShelfHero
-          products={visibleProducts}
-          textures={textures}
-          currency={store.currency}
-          announcementBanner={store.siteContent.announcementBanner}
-          heroTagline={store.siteContent.heroTagline}
-          focusSignal={focusSignal}
-          onActiveProductChange={setActiveProductId}
-          onInspect={handleInspect}
-          onExploreStore={handleExploreStore}
-          cursorSuspended={cursorSuspended}
-          editMode={editMode}
-          onEditTarget={setEditTarget}
-        />
+        {notFoundPath ? (
+          <section
+            aria-label="Page Not Found"
+            className="min-h-[82vh] max-w-[760px] mx-auto px-5 sm:px-8 pt-36 pb-24 flex flex-col items-center justify-center text-center space-y-5"
+          >
+            <span className="lbl text-[var(--vermilion)]">404 · Page Not Found</span>
+            <h1 className="font-serif-editorial text-4xl sm:text-6xl tracking-tight leading-none m-0">
+              Edition or Route Not Found
+            </h1>
+            <p className="text-[14.5px] leading-relaxed text-[var(--muted)] max-w-md m-0">
+              The path <code className="px-1.5 py-0.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[var(--ink)]">{notFoundPath}</code> does not match an active AuraX page. Return to the 3D bookshelf or browse all curated editions below.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => scrollToSection('home')}
+                className="h-10 px-6 bg-[var(--cobalt)] text-white lbl border border-[var(--cobalt)] hover:bg-[var(--ink)] hover:border-[var(--ink)] inline-flex items-center gap-2 cursor-pointer transition-colors"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Return Home</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => scrollToSection('catalog-grid')}
+                className="h-10 px-5 bg-transparent text-[var(--ink)] lbl border border-[var(--rule)] hover:bg-[var(--ink)] hover:text-[var(--paper)] cursor-pointer transition-colors"
+              >
+                Browse All Editions
+              </button>
+            </div>
+          </section>
+        ) : (
+          <>
+            <ShelfHero
+              products={visibleProducts}
+              textures={textures}
+              currency={store.currency}
+              announcementBanner={store.siteContent.announcementBanner}
+              heroTagline={store.siteContent.heroTagline}
+              focusSignal={focusSignal}
+              onActiveProductChange={setActiveProductId}
+              onInspect={handleInspect}
+              onExploreStore={handleExploreStore}
+              cursorSuspended={cursorSuspended}
+              editMode={editMode}
+              onEditTarget={setEditTarget}
+            />
 
-        <StorefrontSections
-          products={visibleProducts}
-          textures={textures}
-          currency={store.currency}
-          bag={store.bag}
-          wishlist={store.wishlist}
-          library={store.library}
-          siteContent={store.siteContent}
-          insights={store.insights}
-          faqs={store.faqs}
-          editMode={editMode}
-          onEditTarget={setEditTarget}
-          onInspect={handleInspect}
-          onFocusOnShelf={handleFocusOnShelf}
-          onAddToBag={handleAddToBag}
-          onToggleWishlist={handleToggleWishlist}
-          onDownloadOwned={handleDownloadOwned}
-          onSubmitSupportTicket={handleSubmitSupportTicket}
-          onOpenWishlist={() => setDrawer('WISHLIST')}
-          onOpenLibrary={() => setDrawer('LIBRARY')}
-          onOpenBag={() => setDrawer('BAG')}
-          onOpenAdmin={() => setDrawer('ADMIN')}
-        />
+            <StorefrontSections
+              products={visibleProducts}
+              textures={textures}
+              currency={store.currency}
+              bag={store.bag}
+              wishlist={store.wishlist}
+              library={store.library}
+              siteContent={store.siteContent}
+              insights={store.insights}
+              faqs={store.faqs}
+              editMode={editMode && adminAuth.isAdmin}
+              isAdmin={!adminAuth.checking && adminAuth.isAdmin}
+              onEditTarget={setEditTarget}
+              onInspect={handleInspect}
+              onFocusOnShelf={handleFocusOnShelf}
+              onAddToBag={handleAddToBag}
+              onToggleWishlist={handleToggleWishlist}
+              onDownloadOwned={handleDownloadOwned}
+              onSubmitSupportTicket={handleSubmitSupportTicket}
+              onNavigateSection={scrollToSection}
+              onOpenWishlist={() => setDrawer('WISHLIST')}
+              onOpenLibrary={() => {
+                setLibraryInitialTab('LIBRARY');
+                setDrawer('LIBRARY');
+              }}
+              onOpenBag={() => setDrawer('BAG')}
+              onOpenAdmin={() => setDrawer('ADMIN')}
+            />
+          </>
+        )}
       </main>
 
       {/* Detail Ink-Blot Sheet */}
@@ -856,11 +1149,21 @@ export default function App() {
         ownedEdition={inspectingOwned}
         reviews={store.reviews}
         defaultReviewerName={store.user?.name}
-        onClose={() => setInspectingId(null)}
+        onClose={() => {
+          setInspectingId(null);
+          setAdminPreviewProduct(null);
+          if (returnToAdminAfterPreviewRef.current) {
+            returnToAdminAfterPreviewRef.current = false;
+            setDrawer('ADMIN');
+          }
+        }}
         onAddToBag={handleAddToBag}
+        onBuyNow={handleBuyNow}
         onToggleWishlist={handleToggleWishlist}
         onOpenBag={() => {
           setInspectingId(null);
+          setAdminPreviewProduct(null);
+          returnToAdminAfterPreviewRef.current = false;
           setDrawer('BAG');
         }}
         onDownloadOwned={handleDownloadOwned}
@@ -873,6 +1176,89 @@ export default function App() {
         onClick={() => setDrawer('NONE')}
         aria-hidden="true"
       />
+
+      {/* Responsive Tablet & Mobile Navigation Drawer (< 1024px) */}
+      <aside
+        className={`drawer drawer-left ${drawer === 'NAV' ? 'is-open' : ''}`}
+        aria-label="Mobile and Tablet Navigation"
+        aria-hidden={drawer !== 'NAV'}
+      >
+        <div className="px-5 py-4 border-b border-[var(--rule)] flex items-center justify-between gap-3">
+          <div>
+            <div className="logo-brand text-[var(--cobalt)] !text-[22px]">AuraX</div>
+            <div className="lbl text-[8.5px] text-[var(--muted)] mt-1">
+              Navigate Marketplace
+            </div>
+          </div>
+          <button
+            type="button"
+            className="box lbl"
+            onClick={() => setDrawer('NONE')}
+          >
+            <X className="w-3 h-3 mr-1" />
+            Close
+          </button>
+        </div>
+
+        <nav className="flex-1 overflow-y-auto px-5 py-6 space-y-2" aria-label="Drawer Navigation">
+          {[
+            { id: 'home', label: 'Home & 3D Bookshelf' },
+            { id: 'home-highlights', label: 'Curated Spotlights' },
+            { id: 'catalog-grid', label: 'All Digital Editions' },
+            { id: 'about-us', label: 'About AuraX' },
+            { id: 'help-support', label: 'Help, FAQs & Support' },
+            { id: 'work-with-us', label: 'Work With Us' },
+          ].map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => scrollToSection(item.id)}
+              className="w-full py-3 px-3 text-left bg-[var(--paper)] border border-[var(--rule-soft)] hover:border-[var(--cobalt)] hover:text-[var(--cobalt)] font-serif-editorial text-xl cursor-pointer transition-colors"
+            >
+              {item.label}
+            </button>
+          ))}
+
+          <div className="pt-4 mt-4 border-t border-[var(--rule-soft)] space-y-2">
+            <button
+              type="button"
+              onClick={() => setDrawer('WISHLIST')}
+              className="w-full h-10 px-4 border border-[var(--rule)] bg-transparent text-[var(--ink)] lbl text-left flex items-center justify-between cursor-pointer hover:bg-[var(--ink)] hover:text-[var(--paper)] transition-colors"
+            >
+              <span>Wishlist</span>
+              <span>({store.wishlist.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setLibraryInitialTab('LIBRARY');
+                setDrawer('LIBRARY');
+              }}
+              className="w-full h-10 px-4 border border-[var(--rule)] bg-transparent text-[var(--ink)] lbl text-left flex items-center justify-between cursor-pointer hover:bg-[var(--ink)] hover:text-[var(--paper)] transition-colors"
+            >
+              <span>Library &amp; My Orders</span>
+              <span>({store.library.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDrawer('BAG')}
+              className="w-full h-10 px-4 bg-[var(--cobalt)] text-white border border-[var(--cobalt)] lbl text-left flex items-center justify-between cursor-pointer hover:bg-[var(--ink)] hover:border-[var(--ink)] transition-colors"
+            >
+              <span>Cart &amp; Checkout</span>
+              <span>({bagCount})</span>
+            </button>
+            {!adminAuth.checking && adminAuth.isAdmin && (
+              <button
+                type="button"
+                onClick={() => setDrawer('ADMIN')}
+                className="w-full h-10 px-4 border border-[var(--rule)] bg-[var(--paper)] text-[var(--ink)] lbl text-left cursor-pointer hover:bg-[var(--ink)] hover:text-[var(--paper)] transition-colors"
+              >
+                Admin Console
+              </button>
+            )}
+          </div>
+        </nav>
+      </aside>
 
       <WishlistDrawer
         open={drawer === 'WISHLIST'}
@@ -893,22 +1279,32 @@ export default function App() {
         currency={store.currency}
         bag={store.bag}
         user={store.user}
+        orders={store.orders}
         onClose={() => setDrawer('NONE')}
         onSetQty={handleSetQty}
-        onCompleteCheckout={handleCompleteCheckout}
+        onCreateOrder={handleCreateOrder}
+        onRefreshOrders={syncCustomerSessionAndOrders}
+        onCustomerAuthSuccess={handleCustomerAuthSuccess}
         onDownloadOrder={handleDownloadOrder}
-        onOpenLibrary={() => setDrawer('LIBRARY')}
+        onOpenLibrary={(initialTab = 'LIBRARY') => {
+          setLibraryInitialTab(initialTab);
+          setDrawer('LIBRARY');
+        }}
       />
 
       <LibraryDrawer
         open={drawer === 'LIBRARY'}
+        initialTab={libraryInitialTab}
         user={store.user}
         library={store.library}
         orders={store.orders}
+        ordersLoading={ordersLoading}
+        ordersError={ordersError}
         products={store.products}
         onClose={() => setDrawer('NONE')}
-        onSignIn={handleSignIn}
+        onCustomerAuthSuccess={handleCustomerAuthSuccess}
         onSignOut={handleSignOut}
+        onRefreshOrders={syncCustomerSessionAndOrders}
         onDownloadOwned={handleDownloadOwned}
       />
 
@@ -934,8 +1330,9 @@ export default function App() {
         onToggleEditMode={handleToggleEditMode}
         onClose={() => setDrawer('NONE')}
         onSaveProduct={handleSaveProduct}
+        onPreviewProduct={handlePreviewProductFromAdmin}
         onDeleteProduct={handleDeleteProduct}
-        onUpdateOrderStatus={handleUpdateOrderStatus}
+        onAdminOrdersUpdated={syncCustomerSessionAndOrders}
         onUpdateSiteContent={handleUpdateSiteContent}
         onUpdateInsights={handleUpdateInsights}
         onSaveFaq={handleSaveFaq}
@@ -989,27 +1386,62 @@ export default function App() {
         </div>
       )}
 
-      {/* Surface CMS read/write errors visibly rather than silently swallowing */}
-      {cmsStatus.error && drawer !== 'ADMIN' && (
+      {/* Non-intrusive Toast Notification */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-4 left-4 z-[95] max-w-sm px-4 py-2.5 shadow-lg border flex items-center gap-2.5 text-[12.5px] ${
+            toast.tone === 'error'
+              ? 'bg-[var(--sheet)] text-[var(--vermilion)] border-[var(--vermilion)]'
+              : 'bg-[#171614] text-[#F4EFE4] border-[#D8B66B]/60'
+          }`}
+        >
+          {toast.tone === 'error' ? (
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-3.5 h-3.5 text-[#E7C983] shrink-0" />
+          )}
+          <span className="flex-1 min-w-0">{toast.message}</span>
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            onClick={() => setToast(null)}
+            className="bg-transparent border-0 p-0.5 text-current opacity-70 hover:opacity-100 cursor-pointer"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+
+      {/* Surface CMS or Download verification errors visibly */}
+      {(cmsStatus.error && drawer !== 'ADMIN') || downloadError ? (
         <div
           role="alert"
-          className="fixed bottom-4 right-4 z-50 max-w-md bg-[var(--sheet)] text-[var(--ink)] border border-[var(--vermilion)] shadow-lg px-4 py-3 flex items-start gap-2.5 text-[12.5px]"
+          className="fixed bottom-4 right-4 z-[95] max-w-md bg-[var(--sheet)] text-[var(--ink)] border border-[var(--vermilion)] shadow-lg px-4 py-3 flex items-start gap-2.5 text-[12.5px]"
         >
           <AlertCircle className="w-4 h-4 text-[var(--vermilion)] shrink-0 mt-0.5" />
           <div className="flex-1 min-w-0">
-            <div className="lbl text-[9.5px] text-[var(--vermilion)]">Supabase CMS Error</div>
-            <p className="m-0 mt-0.5 text-[var(--ink)] break-words">{cmsStatus.error}</p>
+            <div className="lbl text-[9.5px] text-[var(--vermilion)]">
+              {downloadError ? 'Download Verification' : 'Supabase CMS Error'}
+            </div>
+            <p className="m-0 mt-0.5 text-[var(--ink)] break-words">
+              {downloadError || cmsStatus.error}
+            </p>
           </div>
           <button
             type="button"
-            aria-label="Dismiss CMS error"
-            onClick={() => setCmsStatus((prev) => ({ ...prev, error: null }))}
+            aria-label="Dismiss error"
+            onClick={() => {
+              if (downloadError) setDownloadError(null);
+              else setCmsStatus((prev) => ({ ...prev, error: null }));
+            }}
             className="bg-transparent border-0 p-0.5 text-[var(--muted)] hover:text-[var(--ink)] cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
-      )}
+      ) : null}
 
       {/* Paper Grain Overlay */}
       <div className="grain" aria-hidden="true" />

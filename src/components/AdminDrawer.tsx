@@ -1,14 +1,21 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  Award,
   BarChart3,
   CheckCircle2,
   Cloud,
+  CreditCard,
   Crown,
+  ExternalLink,
   Eye,
   EyeOff,
   FileUp,
   HelpCircle,
+  ImagePlus,
+  Link2,
   Lock,
   LogOut,
   Package,
@@ -32,11 +39,16 @@ import {
   FaqItem,
   Product,
   ProductCategory,
+  ProductCustomSection,
   ProductReview,
+  ProductSpecification,
   SiteContent,
+  convertAmount,
   formatPrice,
   getCategoryLabel,
   getEffectivePriceUsd,
+  validateSafeHttpsUrl,
+  validateToroPayPaymentLink,
 } from '../data/products';
 import type { HomepageInsightsConfig } from '../data/insights';
 import {
@@ -53,6 +65,14 @@ import {
   signInSupabaseGoogle,
   signOutSupabase,
 } from '../utils/supabaseCms';
+import {
+  type OrderAuditEntry,
+  adminDecideOrderPayment,
+  adminFetchAllOrders,
+  adminFetchDeliverableMeta,
+  formatInrAmount,
+} from '../utils/supabaseOrders';
+import { compressImageToWebpDataUrl } from '../utils/imageOptimize';
 
 interface AdminDrawerProps {
   open: boolean;
@@ -86,9 +106,14 @@ interface AdminDrawerProps {
   onDismissCmsError: () => void;
   onToggleEditMode: (next?: boolean) => void;
   onClose: () => void;
-  onSaveProduct: (product: Product) => Promise<CmsWriteResult>;
+  onSaveProduct: (
+    product: Product,
+    options?: { clearDigitalFile?: boolean },
+  ) => Promise<CmsWriteResult>;
+  onPreviewProduct?: (product: Product) => void;
   onDeleteProduct: (productId: string) => Promise<CmsWriteResult>;
-  onUpdateOrderStatus: (orderId: string, status: OrderStatus) => void;
+  onUpdateOrderStatus?: (orderId: string, status: OrderStatus) => void;
+  onAdminOrdersUpdated?: () => Promise<void> | void;
   onUpdateSiteContent: (content: SiteContent) => Promise<CmsWriteResult>;
   onUpdateInsights: (insights: HomepageInsightsConfig) => Promise<CmsWriteResult>;
   onSaveFaq: (faq: FaqItem) => Promise<CmsWriteResult>;
@@ -160,8 +185,9 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   onToggleEditMode,
   onClose,
   onSaveProduct,
+  onPreviewProduct,
   onDeleteProduct,
-  onUpdateOrderStatus,
+  onAdminOrdersUpdated,
   onUpdateSiteContent,
   onUpdateInsights,
   onSaveFaq,
@@ -182,6 +208,33 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const [actionError, setActionError] = useState('');
   const [cmsSaving, setCmsSaving] = useState(false);
 
+  // Supabase Admin Orders & Audit Logs state
+  const [adminOrders, setAdminOrders] = useState<OrderRecord[]>([]);
+  const [adminOrdersLoaded, setAdminOrdersLoaded] = useState(false);
+  const [auditLogs, setAuditLogs] = useState<OrderAuditEntry[]>([]);
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [ordersError, setOrdersError] = useState('');
+  const [orderSearch, setOrderSearch] = useState('');
+  const [orderStatusFilter, setOrderStatusFilter] = useState<'ALL' | OrderStatus>('ALL');
+  const [expandedAuditOrderId, setExpandedAuditOrderId] = useState<string | null>(null);
+  const [orderDecisionBusyId, setOrderDecisionBusyId] = useState<string | null>(null);
+  const [orderTxRefs, setOrderTxRefs] = useState<Record<string, string>>({});
+  const [orderNotes, setOrderNotes] = useState<Record<string, string>>({});
+
+  const loadAdminOrders = async () => {
+    setOrdersLoading(true);
+    setOrdersError('');
+    const res = await adminFetchAllOrders();
+    setOrdersLoading(false);
+    if (!res.ok) {
+      setOrdersError(res.error || 'Failed to load orders from Supabase.');
+      return;
+    }
+    setAdminOrders(res.orders);
+    setAuditLogs(res.auditLogs);
+    setAdminOrdersLoaded(true);
+  };
+
   // Refresh admin verification whenever the drawer opens
   useEffect(() => {
     if (open && supabaseReady) {
@@ -189,9 +242,31 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     }
   }, [open, supabaseReady, onRefreshAdminAuth]);
 
+  // Fetch all Supabase orders + audit logs whenever verified admin opens drawer
+  useEffect(() => {
+    if (open && unlocked) {
+      void loadAdminOrders();
+    }
+  }, [open, unlocked]);
+
+  const effectiveOrders = adminOrdersLoaded ? adminOrders : orders;
+
   // Product Editor state
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const editingIdRef = useRef<string | null>(null);
   const [highlightsText, setHighlightsText] = useState('');
+  const [whatsIncludedText, setWhatsIncludedText] = useState('');
+  const [tocText, setTocText] = useState('');
+  const [tagsText, setTagsText] = useState('');
+  const [specsDraft, setSpecsDraft] = useState<ProductSpecification[]>([]);
+  const [customSectionsDraft, setCustomSectionsDraft] = useState<ProductCustomSection[]>([]);
+  const [additionalImagesDraft, setAdditionalImagesDraft] = useState<string[]>([]);
+  const [newGalleryUrl, setNewGalleryUrl] = useState('');
+  const [existingBinaryOnServer, setExistingBinaryOnServer] = useState(false);
+  const [clearDigitalFile, setClearDigitalFile] = useState(false);
+  const [deliverableLoading, setDeliverableLoading] = useState(false);
+  const [imageOptimizing, setImageOptimizing] = useState(false);
+  const [productEditorError, setProductEditorError] = useState('');
   const [productSavedNotice, setProductSavedNotice] = useState('');
 
   // Site Content local state
@@ -227,19 +302,26 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
 
   // Analytics calculations (only verified Paid / Fulfilled orders count toward revenue)
   const stats = useMemo(() => {
-    let revenueUsd = 0;
+    let revenueInr = 0;
     let unitsSold = 0;
-    const categoryRev: Record<string, number> = {};
+    const categoryRevInr: Record<string, number> = {};
 
-    for (const order of orders) {
+    for (const order of effectiveOrders) {
       if (order.status !== 'Paid' && order.status !== 'Fulfilled') continue;
+      const orderInr =
+        typeof order.finalAmountInr === 'number'
+          ? order.finalAmountInr
+          : order.items.reduce((sum, it) => sum + Math.round((it.unitPriceUsd * 85) / 10) * 10 * it.quantity, 0);
+      revenueInr += orderInr;
       for (const item of order.items) {
-        const lineUsd = item.unitPriceUsd * item.quantity;
-        revenueUsd += lineUsd;
+        const lineInr =
+          typeof item.lineTotalInr === 'number'
+            ? item.lineTotalInr
+            : Math.round((item.unitPriceUsd * 85) / 10) * 10 * item.quantity;
         unitsSold += item.quantity;
         const prod = products.find((p) => p.id === item.productId);
         const cat = prod?.category || 'OTHER';
-        categoryRev[cat] = (categoryRev[cat] || 0) + lineUsd;
+        categoryRevInr[cat] = (categoryRevInr[cat] || 0) + lineInr;
       }
     }
 
@@ -247,14 +329,48 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     const visibleCount = products.filter((p) => p.visible !== false).length;
 
     return {
-      revenueUsd,
+      revenueInr,
       unitsSold,
-      paidOrders: orders.filter((o) => o.status === 'Paid' || o.status === 'Fulfilled').length,
+      paidOrders: effectiveOrders.filter((o) => o.status === 'Paid' || o.status === 'Fulfilled').length,
+      pendingOrders: effectiveOrders.filter((o) => o.status === 'Pending').length,
       openTickets,
       visibleCount,
-      categoryRev,
+      categoryRevInr,
     };
-  }, [orders, products, supportTickets]);
+  }, [effectiveOrders, products, supportTickets]);
+
+  const filteredAdminOrders = useMemo(() => {
+    const q = orderSearch.trim().toLowerCase();
+    return effectiveOrders.filter((order) => {
+      if (orderStatusFilter !== 'ALL' && order.status !== orderStatusFilter) return false;
+      if (!q) return true;
+      return (
+        order.id.toLowerCase().includes(q) ||
+        order.customerName.toLowerCase().includes(q) ||
+        order.customerEmail.toLowerCase().includes(q) ||
+        (order.transactionReference || '').toLowerCase().includes(q) ||
+        order.items.some((i) => i.title.toLowerCase().includes(q))
+      );
+    });
+  }, [effectiveOrders, orderSearch, orderStatusFilter]);
+
+  const handleAdminDecision = async (orderId: string, action: 'confirm' | 'reject') => {
+    setOrdersError('');
+    setOrderDecisionBusyId(orderId);
+    const res = await adminDecideOrderPayment({
+      orderId,
+      action,
+      transactionReference: orderTxRefs[orderId]?.trim() || undefined,
+      note: orderNotes[orderId]?.trim() || undefined,
+    });
+    setOrderDecisionBusyId(null);
+    if (!res.ok) {
+      setOrdersError(res.error || `Failed to ${action} order payment.`);
+      return;
+    }
+    await loadAdminOrders();
+    await onAdminOrdersUpdated?.();
+  };
 
   const handleGoogleSignIn = async () => {
     setSupaError('');
@@ -279,75 +395,259 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   };
 
   const openEditorFor = (product: Product | null) => {
-    const draft = product ? { ...product } : createBlankProduct();
+    const draft: Product = product ? { ...product } : createBlankProduct();
+    editingIdRef.current = draft.id;
     setEditingProduct(draft);
-    setHighlightsText(draft.highlights.join('\n'));
+    setHighlightsText((draft.highlights || []).join('\n'));
+    setWhatsIncludedText((draft.whatsIncluded || []).join('\n'));
+    setTocText((draft.tableOfContents || []).join('\n'));
+    setTagsText((draft.tags || []).join(', '));
+    setSpecsDraft(
+      (draft.specifications || []).map((s) => ({
+        label: s.label || '',
+        value: s.value || '',
+      })),
+    );
+    setCustomSectionsDraft(
+      (draft.customSections || []).map((sec) => ({
+        id: sec.id || `sec-${Math.random().toString(36).slice(2, 7)}`,
+        heading: sec.heading || '',
+        content: sec.content || '',
+      })),
+    );
+    setAdditionalImagesDraft([...(draft.additionalImages || [])]);
+    setNewGalleryUrl('');
+    setExistingBinaryOnServer(false);
+    setClearDigitalFile(false);
+    setProductEditorError('');
+
+    if (product) {
+      setDeliverableLoading(true);
+      void adminFetchDeliverableMeta(product.id).then((meta) => {
+        if (editingIdRef.current !== draft.id) return;
+        setDeliverableLoading(false);
+        if (meta.ok) {
+          setExistingBinaryOnServer(Boolean(meta.hasBinary));
+          setEditingProduct((prev) =>
+            prev && prev.id === draft.id
+              ? {
+                  ...prev,
+                  digitalFileName: meta.fileName || prev.digitalFileName,
+                  deliverableExternalUrl: meta.externalUrl || prev.deliverableExternalUrl || '',
+                }
+              : prev,
+          );
+        }
+      });
+    } else {
+      setDeliverableLoading(false);
+    }
   };
 
-  const handleFileUpload = (
-    file: File | undefined,
-    field: 'coverImageUrl' | 'digitalFileDataUrl',
-  ) => {
+  const handleCoverImageUpload = async (file: File | undefined) => {
+    if (!file || !editingProduct) return;
+    setImageOptimizing(true);
+    setProductEditorError('');
+    try {
+      const webpDataUrl = await compressImageToWebpDataUrl(file, 1400, 0.85);
+      if (webpDataUrl) {
+        setEditingProduct((prev) => (prev ? { ...prev, coverImageUrl: webpDataUrl } : prev));
+      } else {
+        setProductEditorError('Unable to process uploaded cover image.');
+      }
+    } finally {
+      setImageOptimizing(false);
+    }
+  };
+
+  const handleAdditionalImageUpload = async (file: File | undefined) => {
+    if (!file || !editingProduct) return;
+    setImageOptimizing(true);
+    setProductEditorError('');
+    try {
+      const webpDataUrl = await compressImageToWebpDataUrl(file, 1200, 0.82);
+      if (webpDataUrl) {
+        setAdditionalImagesDraft((prev) => [...prev, webpDataUrl]);
+      } else {
+        setProductEditorError('Unable to process uploaded gallery image.');
+      }
+    } finally {
+      setImageOptimizing(false);
+    }
+  };
+
+  const handleDigitalFileUpload = (file: File | undefined) => {
     if (!file || !editingProduct) return;
     const reader = new FileReader();
     reader.onload = () => {
       const result = typeof reader.result === 'string' ? reader.result : '';
       if (!result) return;
-      if (field === 'coverImageUrl') {
-        setEditingProduct((prev) => (prev ? { ...prev, coverImageUrl: result } : prev));
-      } else {
-        const sizeMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
-        setEditingProduct((prev) =>
-          prev
-            ? {
-                ...prev,
-                digitalFileName: file.name,
-                digitalFileDataUrl: result,
-                fileSize:
-                  file.size < 1024 * 1024
-                    ? `${Math.max(1, Math.round(file.size / 1024))} KB`
-                    : `${sizeMb} MB`,
-              }
-            : prev,
-        );
-      }
+      const sizeMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
+      setClearDigitalFile(false);
+      setEditingProduct((prev) =>
+        prev
+          ? {
+              ...prev,
+              digitalFileName: file.name,
+              digitalFileDataUrl: result,
+              fileSize:
+                file.size < 1024 * 1024
+                  ? `${Math.max(1, Math.round(file.size / 1024))} KB`
+                  : `${sizeMb} MB`,
+            }
+          : prev,
+      );
     };
     reader.readAsDataURL(file);
   };
 
-  const handleProductFormSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingProduct || !editingProduct.title.trim()) return;
-    setActionError('');
-    setCmsSaving(true);
+  const buildFinalizedDraftProduct = (): {
+    product?: Product;
+    error?: string;
+  } => {
+    if (!editingProduct) return { error: 'No product selected.' };
+    if (!editingProduct.title.trim()) {
+      return { error: 'Product title is required.' };
+    }
+
+    const toroValidation = validateToroPayPaymentLink(editingProduct.toropayPaymentLink);
+    if (!toroValidation.valid) {
+      return {
+        error: `ToroPay Fixed Payment Link error: ${toroValidation.error || 'Invalid URL'}`,
+      };
+    }
+
+    const extDeliverableValidation = validateSafeHttpsUrl(
+      editingProduct.deliverableExternalUrl,
+    );
+    if (!extDeliverableValidation.valid) {
+      return {
+        error: `External Deliverable URL error: ${extDeliverableValidation.error || 'Invalid URL'}`,
+      };
+    }
+
     const cleanHighlights = highlightsText
       .split('\n')
       .map((line) => line.trim())
       .filter(Boolean);
+    const cleanIncluded = whatsIncludedText
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const cleanToc = tocText
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const cleanTags = tagsText
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const cleanSpecs = specsDraft
+      .map((s) => ({ label: s.label.trim(), value: s.value.trim() }))
+      .filter((s) => s.label && s.value);
+    const cleanCustomSections = customSectionsDraft
+      .map((sec) => ({
+        id: sec.id || `sec-${Date.now().toString(36)}`,
+        heading: sec.heading.trim(),
+        content: sec.content.trim(),
+      }))
+      .filter((sec) => sec.heading || sec.content);
+    const cleanAdditionalImages = additionalImagesDraft
+      .map((u) => u.trim())
+      .filter(Boolean);
+
+    const optStr = (val?: string) => {
+      const t = (val || '').trim();
+      return t.length > 0 ? t : undefined;
+    };
 
     const finalized: Product = {
       ...editingProduct,
       title: editingProduct.title.trim(),
+      editionLine:
+        editingProduct.editionLine.trim() ||
+        optStr(editingProduct.author) ||
+        optStr(editingProduct.subtitle) ||
+        'Edition · Digital Release',
+      subtitle: optStr(editingProduct.subtitle),
+      author: optStr(editingProduct.author),
+      subcategory: optStr(editingProduct.subcategory),
       categoryLabel:
         editingProduct.category === 'PREMIUM'
           ? 'Premium'
           : getCategoryLabel(editingProduct.category),
+      shortFormat: editingProduct.shortFormat.trim() || 'Digital',
+      formatInfo: optStr(editingProduct.formatInfo),
+      language: optStr(editingProduct.language),
+      originalPriceLabel: optStr(editingProduct.originalPriceLabel),
+      version: editingProduct.version.trim() || 'v1.0',
+      fileSize: editingProduct.fileSize.trim() || 'Digital Archive',
+      pagesOrSpecs: editingProduct.pagesOrSpecs.trim() || 'Digital Bundle',
+      shortDescription: optStr(editingProduct.shortDescription),
+      synopsis:
+        editingProduct.synopsis.trim() ||
+        optStr(editingProduct.shortDescription) ||
+        'Curated digital edition from AuraX.',
+      fullDescription: optStr(editingProduct.fullDescription),
+      detailsOverview: optStr(editingProduct.detailsOverview),
+      includes:
+        editingProduct.includes.trim() ||
+        'DRM-free download archive & commercial license key',
+      whatsIncluded: cleanIncluded.length > 0 ? cleanIncluded : undefined,
+      tableOfContents: cleanToc.length > 0 ? cleanToc : undefined,
+      specifications: cleanSpecs.length > 0 ? cleanSpecs : undefined,
       highlights:
         cleanHighlights.length > 0
           ? cleanHighlights
           : ['Instant DRM-free download', 'Commercial project rights included'],
+      tags: cleanTags.length > 0 ? cleanTags : undefined,
+      customSections: cleanCustomSections.length > 0 ? cleanCustomSections : undefined,
+      coverImageUrl: optStr(editingProduct.coverImageUrl),
+      coverBgColor: optStr(editingProduct.coverBgColor),
+      additionalImages: cleanAdditionalImages.length > 0 ? cleanAdditionalImages : undefined,
+      toropayPaymentLink: toroValidation.normalized || undefined,
+      deliverableNote: optStr(editingProduct.deliverableNote),
+      deliverableExternalUrl: extDeliverableValidation.normalized || undefined,
     };
 
-    const res = await onSaveProduct(finalized);
-    setCmsSaving(false);
-    if (!res.ok) {
-      setActionError(res.error || 'Failed to save product to Supabase.');
+    return { product: finalized };
+  };
+
+  const handleProductFormSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (cmsSaving || imageOptimizing) return;
+    setActionError('');
+    setProductEditorError('');
+
+    const built = buildFinalizedDraftProduct();
+    if (!built.product) {
+      setProductEditorError(built.error || 'Please review product fields.');
       return;
     }
 
+    setCmsSaving(true);
+    const res = await onSaveProduct(built.product, { clearDigitalFile });
+    setCmsSaving(false);
+    if (!res.ok) {
+      setActionError(res.error || 'Failed to save product to Supabase.');
+      setProductEditorError(res.error || 'Failed to save product to Supabase.');
+      return;
+    }
+
+    editingIdRef.current = null;
     setEditingProduct(null);
-    setProductSavedNotice(`"${finalized.title}" synced live to Supabase.`);
+    setProductSavedNotice(`"${built.product.title}" synced live to Supabase.`);
     window.setTimeout(() => setProductSavedNotice(''), 3500);
+  };
+
+  const handlePreviewDraft = () => {
+    setProductEditorError('');
+    const built = buildFinalizedDraftProduct();
+    if (!built.product) {
+      setProductEditorError(built.error || 'Please enter a valid title before previewing.');
+      return;
+    }
+    onPreviewProduct?.(built.product);
   };
 
   const handleSaveSiteContent = async (e: React.FormEvent) => {
@@ -670,7 +970,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                 { id: 'PRODUCTS', label: `Products (${products.length})`, icon: Package },
                 { id: 'INSIGHTS', label: 'Homepage Insights', icon: Sparkles },
                 { id: 'REVIEWS', label: `Reviews (${reviews.length})`, icon: Star },
-                { id: 'ORDERS', label: `Orders (${orders.length})`, icon: ShoppingBag },
+                { id: 'ORDERS', label: `Orders (${effectiveOrders.length})`, icon: ShoppingBag },
                 { id: 'USERS', label: `Users & Wishlist`, icon: Users },
                 { id: 'CONTENT', label: 'Banners & About', icon: Pencil },
                 { id: 'SUPPORT', label: `FAQs & Support (${stats.openTickets})`, icon: HelpCircle },
@@ -707,9 +1007,9 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
               <div className="space-y-6">
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                   <div className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)]">
-                    <div className="lbl text-[var(--muted)] mb-1">Gross Revenue</div>
+                    <div className="lbl text-[var(--muted)] mb-1">Verified Revenue</div>
                     <div className="font-serif-editorial text-3xl text-[var(--ink)] tabular-nums">
-                      {formatPrice(stats.revenueUsd, currency)}
+                      {formatInrAmount(stats.revenueInr)}
                     </div>
                   </div>
                   <div className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)]">
@@ -719,35 +1019,35 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     </div>
                   </div>
                   <div className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)]">
-                    <div className="lbl text-[var(--muted)] mb-1">Catalog Live</div>
-                    <div className="font-serif-editorial text-3xl text-[var(--ink)] tabular-nums">
-                      {stats.visibleCount} / {products.length}
+                    <div className="lbl text-[var(--muted)] mb-1">Pending Verification</div>
+                    <div className="font-serif-editorial text-3xl text-[var(--cobalt)] tabular-nums">
+                      {stats.pendingOrders}
                     </div>
                   </div>
                   <div className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)]">
-                    <div className="lbl text-[var(--muted)] mb-1">Open Support</div>
-                    <div className="font-serif-editorial text-3xl text-[var(--vermilion)] tabular-nums">
-                      {stats.openTickets}
+                    <div className="lbl text-[var(--muted)] mb-1">Catalog / Open Support</div>
+                    <div className="font-serif-editorial text-3xl text-[var(--ink)] tabular-nums">
+                      {stats.visibleCount} · <span className="text-[var(--vermilion)]">{stats.openTickets}</span>
                     </div>
                   </div>
                 </div>
 
                 <div className="p-5 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-3">
                   <div className="lbl text-[var(--cobalt)]">Revenue by Category</div>
-                  {Object.keys(stats.categoryRev).length === 0 ? (
+                  {Object.keys(stats.categoryRevInr).length === 0 ? (
                     <p className="text-[13px] text-[var(--muted)] m-0">
-                      No completed purchases yet. Orders checked out from the storefront cart will populate live revenue breakdowns here.
+                      No verified Paid orders yet. Confirmed purchases will populate live INR revenue breakdowns here.
                     </p>
                   ) : (
                     <div className="space-y-2.5">
-                      {Object.entries(stats.categoryRev).map(([cat, amt]) => {
-                        const pct = stats.revenueUsd > 0 ? Math.round((amt / stats.revenueUsd) * 100) : 0;
+                      {Object.entries(stats.categoryRevInr).map(([cat, amtInr]) => {
+                        const pct = stats.revenueInr > 0 ? Math.round((amtInr / stats.revenueInr) * 100) : 0;
                         return (
                           <div key={cat} className="space-y-1">
                             <div className="flex justify-between text-[12.5px]">
                               <span className="lbl">{cat}</span>
                               <span className="tabular-nums">
-                                {formatPrice(amt, currency)} ({pct}%)
+                                {formatInrAmount(amtInr)} ({pct}%)
                               </span>
                             </div>
                             <div className="h-2 bg-[var(--sheet)] border border-[var(--rule-soft)]">
@@ -795,283 +1095,1172 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                 )}
 
                 {editingProduct ? (
-                  <form
-                    onSubmit={handleProductFormSubmit}
-                    className="p-5 bg-[var(--paper)] border border-[var(--rule)] space-y-4"
-                  >
-                    <div className="flex items-center justify-between border-b border-[var(--rule-soft)] pb-3">
-                      <h3 className="font-serif-editorial text-2xl m-0">
-                        {products.some((p) => p.id === editingProduct.id)
-                          ? `Edit: ${editingProduct.title}`
-                          : 'Create New Digital Edition'}
-                      </h3>
-                      <button
-                        type="button"
-                        onClick={() => setEditingProduct(null)}
-                        className="box lbl"
+                  (() => {
+                    const toroCheck = validateToroPayPaymentLink(editingProduct.toropayPaymentLink);
+                    const extDeliverableCheck = validateSafeHttpsUrl(
+                      editingProduct.deliverableExternalUrl,
+                    );
+                    const previewEffectiveUsd = getEffectivePriceUsd(editingProduct);
+                    const previewServerInr = convertAmount(previewEffectiveUsd, 'INR');
+                    const isExistingProduct = products.some((p) => p.id === editingProduct.id);
+                    const isPublished = editingProduct.visible !== false;
+
+                    return (
+                      <form
+                        onSubmit={handleProductFormSubmit}
+                        className="p-5 bg-[var(--paper)] border border-[var(--rule)] space-y-6"
                       >
-                        Cancel
-                      </button>
-                    </div>
+                        {/* Top Editor Toolbar */}
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--rule-soft)] pb-3">
+                          <div>
+                            <div className="lbl text-[9.5px] text-[var(--cobalt)]">
+                              {isExistingProduct ? `Editing ${editingProduct.id}` : 'New Edition'} ·{' '}
+                              {isPublished ? 'Published Live' : 'Draft / Hidden'}
+                            </div>
+                            <h3 className="font-serif-editorial text-2xl m-0 mt-0.5">
+                              {editingProduct.title.trim() || 'Create New Digital Edition'}
+                            </h3>
+                          </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                          Product Title *
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          value={editingProduct.title}
-                          onChange={(e) =>
-                            setEditingProduct({ ...editingProduct, title: e.target.value })
-                          }
-                          className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
-                        />
-                      </div>
-                      <div>
-                        <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                          Edition Subtitle / Author
-                        </label>
-                        <input
-                          type="text"
-                          value={editingProduct.editionLine}
-                          onChange={(e) =>
-                            setEditingProduct({ ...editingProduct, editionLine: e.target.value })
-                          }
-                          className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                          Category
-                        </label>
-                        <select
-                          value={editingProduct.category}
-                          onChange={(e) =>
-                            setEditingProduct({
-                              ...editingProduct,
-                              category: e.target.value as ProductCategory,
-                            })
-                          }
-                          className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] lbl"
-                        >
-                          {CATEGORY_DEFINITIONS.filter((c) => c.id !== 'ALL').map((c) => (
-                            <option key={c.id} value={c.id}>
-                              {c.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                          Short Format Badge
-                        </label>
-                        <input
-                          type="text"
-                          value={editingProduct.shortFormat}
-                          onChange={(e) =>
-                            setEditingProduct({ ...editingProduct, shortFormat: e.target.value })
-                          }
-                          className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                          Base Value ({formatPrice(getEffectivePriceUsd(editingProduct), currency)})
-                        </label>
-                        <input
-                          type="number"
-                          min={1}
-                          required
-                          value={editingProduct.priceUsd}
-                          onChange={(e) =>
-                            setEditingProduct({
-                              ...editingProduct,
-                              priceUsd: Math.max(1, Number(e.target.value) || 1),
-                            })
-                          }
-                          className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                          Discount (%)
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={90}
-                          value={editingProduct.discountPercent || 0}
-                          onChange={(e) =>
-                            setEditingProduct({
-                              ...editingProduct,
-                              discountPercent: Math.min(90, Math.max(0, Number(e.target.value) || 0)),
-                            })
-                          }
-                          className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                          Version & Specs
-                        </label>
-                        <input
-                          type="text"
-                          value={editingProduct.pagesOrSpecs}
-                          onChange={(e) =>
-                            setEditingProduct({ ...editingProduct, pagesOrSpecs: e.target.value })
-                          }
-                          className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                          Accent Ink
-                        </label>
-                        <select
-                          value={editingProduct.accent}
-                          onChange={(e) =>
-                            setEditingProduct({
-                              ...editingProduct,
-                              accent: e.target.value as 'cobalt' | 'vermilion',
-                            })
-                          }
-                          className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] lbl"
-                        >
-                          <option value="cobalt">Cobalt Blue</option>
-                          <option value="vermilion">Vermilion Red</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                        Synopsis
-                      </label>
-                      <textarea
-                        rows={2}
-                        value={editingProduct.synopsis}
-                        onChange={(e) =>
-                          setEditingProduct({ ...editingProduct, synopsis: e.target.value })
-                        }
-                        className="w-full p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                        Highlights (one per line)
-                      </label>
-                      <textarea
-                        rows={3}
-                        value={highlightsText}
-                        onChange={(e) => setHighlightsText(e.target.value)}
-                        className="w-full p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
-                      />
-                    </div>
-
-                    {/* Uploads: Cover Image + Digital Product Deliverable */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                      <div className="p-3 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-2">
-                        <div className="lbl text-[10px] flex items-center gap-1.5">
-                          <Upload className="w-3.5 h-3.5 text-[var(--cobalt)]" />
-                          <span>Custom Cover Image</span>
-                        </div>
-                        <input
-                          type="file"
-                          accept="image/*"
-                          onChange={(e) => handleFileUpload(e.target.files?.[0], 'coverImageUrl')}
-                          className="text-[11.5px] w-full"
-                        />
-                        {editingProduct.coverImageUrl && (
-                          <div className="flex items-center justify-between text-[11px] text-[var(--cobalt)]">
-                            <span>Cover attached</span>
+                          <div className="flex flex-wrap items-center gap-2">
                             <button
                               type="button"
                               onClick={() =>
-                                setEditingProduct({ ...editingProduct, coverImageUrl: undefined })
+                                setEditingProduct({
+                                  ...editingProduct,
+                                  visible: !isPublished,
+                                })
                               }
-                              className="underline bg-transparent border-0 cursor-pointer text-[var(--vermilion)]"
+                              className={`h-8 px-3 border lbl text-[9.5px] inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                                isPublished
+                                  ? 'border-[#173A2B] bg-[#173A2B] text-[#E9F7EF]'
+                                  : 'border-[var(--rule)] bg-[var(--sheet)] text-[var(--ink)]'
+                              }`}
                             >
-                              Use Risograph Canvas
+                              {isPublished ? (
+                                <>
+                                  <Eye className="w-3 h-3" />
+                                  <span>Published</span>
+                                </>
+                              ) : (
+                                <>
+                                  <EyeOff className="w-3 h-3" />
+                                  <span>Unpublished</span>
+                                </>
+                              )}
+                            </button>
+
+                            {onPreviewProduct && (
+                              <button
+                                type="button"
+                                onClick={handlePreviewDraft}
+                                className="h-8 px-3 border border-[var(--cobalt)] text-[var(--cobalt)] bg-transparent lbl text-[9.5px] inline-flex items-center gap-1.5 cursor-pointer hover:bg-[var(--cobalt)] hover:text-white transition-colors"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>Preview Product</span>
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              disabled={cmsSaving}
+                              onClick={() => {
+                                editingIdRef.current = null;
+                                setEditingProduct(null);
+                                setProductEditorError('');
+                              }}
+                              className="box lbl disabled:opacity-50"
+                            >
+                              Cancel
                             </button>
                           </div>
-                        )}
-                      </div>
-
-                      <div className="p-3 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-2">
-                        <div className="lbl text-[10px] flex items-center gap-1.5">
-                          <FileUp className="w-3.5 h-3.5 text-[var(--cobalt)]" />
-                          <span>Upload Digital Product File</span>
                         </div>
-                        <input
-                          type="file"
-                          onChange={(e) =>
-                            handleFileUpload(e.target.files?.[0], 'digitalFileDataUrl')
-                          }
-                          className="text-[11.5px] w-full"
-                        />
-                        {editingProduct.digitalFileName && (
-                          <div className="text-[11px] text-[var(--cobalt)] truncate">
-                            Attached: {editingProduct.digitalFileName}
+
+                        {productEditorError && (
+                          <div
+                            role="alert"
+                            className="p-3 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12.5px] text-[var(--vermilion)] flex items-start gap-2"
+                          >
+                            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                            <span>{productEditorError}</span>
                           </div>
                         )}
-                      </div>
-                    </div>
 
-                    {/* Merchandising & Visibility Flags */}
-                    <div className="flex flex-wrap gap-4 pt-2 border-t border-[var(--rule-soft)]">
-                      {(
-                        [
-                          ['visible', 'Visible on Website'],
-                          ['available', 'Available for Purchase'],
-                          ['featured', 'Featured'],
-                          ['trending', 'Trending'],
-                          ['isNew', 'New Arrival'],
-                          ['recommended', 'Recommended'],
-                        ] as const
-                      ).map(([key, label]) => (
-                        <label key={key} className="inline-flex items-center gap-1.5 text-[12.5px] cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={
-                              key === 'visible' || key === 'available'
-                                ? editingProduct[key] !== false
-                                : Boolean(editingProduct[key])
-                            }
-                            onChange={(e) =>
-                              setEditingProduct({
-                                ...editingProduct,
-                                [key]: e.target.checked,
-                              })
-                            }
-                          />
-                          <span>{label}</span>
-                        </label>
-                      ))}
-                    </div>
+                        {/* SECTION 1: BASIC INFORMATION */}
+                        <section className="p-4 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-3">
+                          <div className="lbl text-[var(--cobalt)]">
+                            1 · Basic Information
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Product Title *
+                              </label>
+                              <input
+                                type="text"
+                                required
+                                value={editingProduct.title}
+                                onChange={(e) =>
+                                  setEditingProduct({ ...editingProduct, title: e.target.value })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Subtitle
+                              </label>
+                              <input
+                                type="text"
+                                value={editingProduct.subtitle || ''}
+                                placeholder="Concise editorial subtitle"
+                                onChange={(e) =>
+                                  setEditingProduct({ ...editingProduct, subtitle: e.target.value })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Author / Creator Name
+                              </label>
+                              <input
+                                type="text"
+                                value={editingProduct.author || ''}
+                                placeholder="e.g. Devraj Oberoi"
+                                onChange={(e) =>
+                                  setEditingProduct({ ...editingProduct, author: e.target.value })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Spine / Edition Byline
+                              </label>
+                              <input
+                                type="text"
+                                value={editingProduct.editionLine}
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    editionLine: e.target.value,
+                                  })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Category
+                              </label>
+                              <select
+                                value={editingProduct.category}
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    category: e.target.value as ProductCategory,
+                                  })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] lbl"
+                              >
+                                {CATEGORY_DEFINITIONS.filter((c) => c.id !== 'ALL').map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Subcategory (Optional)
+                              </label>
+                              <input
+                                type="text"
+                                value={editingProduct.subcategory || ''}
+                                placeholder="e.g. Personal Finance, Design Ops"
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    subcategory: e.target.value,
+                                  })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                          </div>
+                        </section>
 
-                    <div className="flex gap-3 pt-2">
-                      <button
-                        type="submit"
-                        className="h-10 px-6 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)]"
-                      >
-                        Save & Publish Live
-                      </button>
-                    </div>
-                  </form>
+                        {/* SECTION 2: DESCRIPTION & CONTENT */}
+                        <section className="p-4 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-3">
+                          <div className="lbl text-[var(--cobalt)]">
+                            2 · Description &amp; Editorial Content
+                          </div>
+                          <div>
+                            <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                              Short Card Description (Optional override for catalog cards)
+                            </label>
+                            <input
+                              type="text"
+                              value={editingProduct.shortDescription || ''}
+                              placeholder="1-2 concise sentences shown on storefront cards"
+                              onChange={(e) =>
+                                setEditingProduct({
+                                  ...editingProduct,
+                                  shortDescription: e.target.value,
+                                })
+                              }
+                              className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                              Editorial Synopsis
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={editingProduct.synopsis}
+                              onChange={(e) =>
+                                setEditingProduct({ ...editingProduct, synopsis: e.target.value })
+                              }
+                              className="w-full p-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                              Full Product Description (Optional long copy in Inspect sheet)
+                            </label>
+                            <textarea
+                              rows={3}
+                              value={editingProduct.fullDescription || ''}
+                              onChange={(e) =>
+                                setEditingProduct({
+                                  ...editingProduct,
+                                  fullDescription: e.target.value,
+                                })
+                              }
+                              className="w-full p-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                              Details Overview Note (Optional)
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={editingProduct.detailsOverview || ''}
+                              onChange={(e) =>
+                                setEditingProduct({
+                                  ...editingProduct,
+                                  detailsOverview: e.target.value,
+                                })
+                              }
+                              className="w-full p-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                            />
+                          </div>
+
+                          {/* Custom Editorial Sections */}
+                          <div className="pt-2 border-t border-[var(--rule-soft)] space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="lbl text-[10px] text-[var(--ink)]">
+                                Custom Content Sections ({customSectionsDraft.length})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCustomSectionsDraft((prev) => [
+                                    ...prev,
+                                    {
+                                      id: `sec-${Date.now().toString(36)}`,
+                                      heading: '',
+                                      content: '',
+                                    },
+                                  ])
+                                }
+                                className="box lbl inline-flex items-center gap-1"
+                              >
+                                <Plus className="w-3 h-3" />
+                                <span>Add Section</span>
+                              </button>
+                            </div>
+
+                            {customSectionsDraft.map((sec, idx) => (
+                              <div
+                                key={sec.id || idx}
+                                className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="lbl text-[9.5px] text-[var(--muted)]">
+                                    Section #{idx + 1}
+                                  </span>
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={idx === 0}
+                                      onClick={() => {
+                                        if (idx === 0) return;
+                                        setCustomSectionsDraft((prev) => {
+                                          const copy = [...prev];
+                                          [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
+                                          return copy;
+                                        });
+                                      }}
+                                      aria-label="Move section up"
+                                      className="box lbl disabled:opacity-40"
+                                    >
+                                      <ArrowUp className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={idx === customSectionsDraft.length - 1}
+                                      onClick={() => {
+                                        if (idx === customSectionsDraft.length - 1) return;
+                                        setCustomSectionsDraft((prev) => {
+                                          const copy = [...prev];
+                                          [copy[idx + 1], copy[idx]] = [copy[idx], copy[idx + 1]];
+                                          return copy;
+                                        });
+                                      }}
+                                      aria-label="Move section down"
+                                      className="box lbl disabled:opacity-40"
+                                    >
+                                      <ArrowDown className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setCustomSectionsDraft((prev) =>
+                                          prev.filter((_, i) => i !== idx),
+                                        )
+                                      }
+                                      className="box lbl text-[var(--vermilion)]"
+                                    >
+                                      Remove
+                                    </button>
+                                  </div>
+                                </div>
+                                <input
+                                  type="text"
+                                  value={sec.heading}
+                                  placeholder="Section heading"
+                                  onChange={(e) => {
+                                    const next = [...customSectionsDraft];
+                                    next[idx] = { ...next[idx], heading: e.target.value };
+                                    setCustomSectionsDraft(next);
+                                  }}
+                                  className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px]"
+                                />
+                                <textarea
+                                  rows={2}
+                                  value={sec.content}
+                                  placeholder="Section body content"
+                                  onChange={(e) => {
+                                    const next = [...customSectionsDraft];
+                                    next[idx] = { ...next[idx], content: e.target.value };
+                                    setCustomSectionsDraft(next);
+                                  }}
+                                  className="w-full p-2 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px]"
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        </section>
+
+                        {/* SECTION 3: IMAGES & COVER */}
+                        <section className="p-4 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-3">
+                          <div className="lbl text-[var(--cobalt)]">
+                            3 · Images, Cover &amp; Binding Theme
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2">
+                              <div className="lbl text-[10px] flex items-center gap-1.5">
+                                <Upload className="w-3.5 h-3.5 text-[var(--cobalt)]" />
+                                <span>Primary Cover Upload (Auto-WebP)</span>
+                              </div>
+                              <input
+                                type="file"
+                                accept="image/*"
+                                onChange={(e) => void handleCoverImageUpload(e.target.files?.[0])}
+                                className="text-[11.5px] w-full"
+                              />
+                              {imageOptimizing && (
+                                <div className="text-[11px] text-[var(--cobalt)]">
+                                  Compressing image to WebP...
+                                </div>
+                              )}
+                              <div>
+                                <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                                  Or Cover Image URL
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editingProduct.coverImageUrl || ''}
+                                  placeholder="/assets/... or https://..."
+                                  onChange={(e) =>
+                                    setEditingProduct({
+                                      ...editingProduct,
+                                      coverImageUrl: e.target.value,
+                                    })
+                                  }
+                                  className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                                />
+                              </div>
+                              {editingProduct.coverImageUrl && (
+                                <div className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="text-[var(--cobalt)] truncate">
+                                    Custom cover active
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditingProduct({
+                                        ...editingProduct,
+                                        coverImageUrl: undefined,
+                                      })
+                                    }
+                                    className="underline bg-transparent border-0 cursor-pointer text-[var(--vermilion)] shrink-0"
+                                  >
+                                    Revert to Risograph
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2.5">
+                              <div>
+                                <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                  Accent Ink
+                                </label>
+                                <select
+                                  value={editingProduct.accent}
+                                  onChange={(e) =>
+                                    setEditingProduct({
+                                      ...editingProduct,
+                                      accent: e.target.value as 'cobalt' | 'vermilion',
+                                    })
+                                  }
+                                  className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] lbl"
+                                >
+                                  <option value="cobalt">Cobalt Blue</option>
+                                  <option value="vermilion">Vermilion Red</option>
+                                </select>
+                              </div>
+
+                              <div>
+                                <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                  Cover Background Hex (Optional)
+                                </label>
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type="color"
+                                    value={editingProduct.coverBgColor || '#F4F2ED'}
+                                    onChange={(e) =>
+                                      setEditingProduct({
+                                        ...editingProduct,
+                                        coverBgColor: e.target.value,
+                                      })
+                                    }
+                                    aria-label="Pick cover background color"
+                                    className="h-8 w-10 p-0.5 bg-[var(--sheet)] border border-[var(--rule-soft)] cursor-pointer"
+                                  />
+                                  <input
+                                    type="text"
+                                    value={editingProduct.coverBgColor || ''}
+                                    placeholder="#EDEBE6"
+                                    onChange={(e) =>
+                                      setEditingProduct({
+                                        ...editingProduct,
+                                        coverBgColor: e.target.value,
+                                      })
+                                    }
+                                    className="flex-1 h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                                  />
+                                  {editingProduct.coverBgColor && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setEditingProduct({
+                                          ...editingProduct,
+                                          coverBgColor: undefined,
+                                        })
+                                      }
+                                      className="box lbl"
+                                    >
+                                      Clear
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Additional Gallery Images */}
+                          <div className="pt-2 border-t border-[var(--rule-soft)] space-y-2">
+                            <div className="lbl text-[10px] text-[var(--ink)] flex items-center gap-1.5">
+                              <ImagePlus className="w-3.5 h-3.5 text-[var(--cobalt)]" />
+                              <span>Additional Preview Gallery ({additionalImagesDraft.length})</span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <input
+                                type="url"
+                                value={newGalleryUrl}
+                                onChange={(e) => setNewGalleryUrl(e.target.value)}
+                                placeholder="Paste image URL (https://... or /assets/...)"
+                                className="flex-1 min-w-[200px] h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const cleaned = newGalleryUrl.trim();
+                                  if (!cleaned) return;
+                                  setAdditionalImagesDraft((prev) => [...prev, cleaned]);
+                                  setNewGalleryUrl('');
+                                }}
+                                className="box lbl"
+                              >
+                                Add URL
+                              </button>
+                              <label className="box lbl cursor-pointer">
+                                <Upload className="w-3 h-3 mr-1" />
+                                <span>Upload Photo</span>
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  onChange={(e) => {
+                                    void handleAdditionalImageUpload(e.target.files?.[0]);
+                                    e.target.value = '';
+                                  }}
+                                  className="sr-only"
+                                />
+                              </label>
+                            </div>
+
+                            {additionalImagesDraft.length > 0 && (
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                                {additionalImagesDraft.map((imgUrl, idx) => (
+                                  <div
+                                    key={`${idx}-${imgUrl.slice(0, 24)}`}
+                                    className="p-1.5 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-1"
+                                  >
+                                    <img
+                                      src={imgUrl}
+                                      alt={`Preview ${idx + 1}`}
+                                      className="w-full h-20 object-cover border border-[var(--rule-soft)]"
+                                    />
+                                    <div className="flex items-center justify-between gap-1">
+                                      <div className="flex gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={idx === 0}
+                                          onClick={() => {
+                                            if (idx === 0) return;
+                                            setAdditionalImagesDraft((prev) => {
+                                              const next = [...prev];
+                                              [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                              return next;
+                                            });
+                                          }}
+                                          className="text-[10px] px-1 border border-[var(--rule-soft)] bg-transparent cursor-pointer disabled:opacity-40"
+                                        >
+                                          ↑
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={idx === additionalImagesDraft.length - 1}
+                                          onClick={() => {
+                                            if (idx === additionalImagesDraft.length - 1) return;
+                                            setAdditionalImagesDraft((prev) => {
+                                              const next = [...prev];
+                                              [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+                                              return next;
+                                            });
+                                          }}
+                                          className="text-[10px] px-1 border border-[var(--rule-soft)] bg-transparent cursor-pointer disabled:opacity-40"
+                                        >
+                                          ↓
+                                        </button>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setAdditionalImagesDraft((prev) =>
+                                            prev.filter((_, i) => i !== idx),
+                                          )
+                                        }
+                                        className="text-[10px] text-[var(--vermilion)] underline bg-transparent border-0 cursor-pointer"
+                                      >
+                                        Del
+                                      </button>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </section>
+
+                        {/* SECTION 4: PRICING */}
+                        <section className="p-4 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="lbl text-[var(--cobalt)]">4 · Pricing (INR Server Calculated)</span>
+                            <span className="lbl text-[10px] px-2 py-0.5 bg-[var(--paper)] border border-[var(--rule-soft)] tabular-nums">
+                              Storefront Price: {formatInrAmount(previewServerInr)}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Base Value (USD Unit) *
+                              </label>
+                              <input
+                                type="number"
+                                min={1}
+                                required
+                                value={editingProduct.priceUsd}
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    priceUsd: Math.max(1, Number(e.target.value) || 1),
+                                  })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Discount (%)
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                max={90}
+                                value={editingProduct.discountPercent || 0}
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    discountPercent: Math.min(
+                                      90,
+                                      Math.max(0, Number(e.target.value) || 0),
+                                    ),
+                                  })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Original Price Note (Optional)
+                              </label>
+                              <input
+                                type="text"
+                                value={editingProduct.originalPriceLabel || ''}
+                                placeholder="e.g. Launch Offer · Limited"
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    originalPriceLabel: e.target.value,
+                                  })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                          </div>
+                        </section>
+
+                        {/* SECTION 5: CATEGORY & PUBLISHING FLAGS */}
+                        <section className="p-4 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-3">
+                          <div className="lbl text-[var(--cobalt)]">
+                            5 · Publishing &amp; Merchandising Badges
+                          </div>
+                          <div className="flex flex-wrap gap-4">
+                            {(
+                              [
+                                ['visible', 'Published / Visible on Website'],
+                                ['available', 'Available for Purchase'],
+                                ['featured', 'Featured'],
+                                ['trending', 'Trending'],
+                                ['bestseller', 'Bestseller'],
+                                ['isNew', 'New Arrival'],
+                                ['recommended', 'Recommended'],
+                              ] as const
+                            ).map(([key, label]) => (
+                              <label
+                                key={key}
+                                className="inline-flex items-center gap-1.5 text-[12.5px] cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={
+                                    key === 'visible' || key === 'available'
+                                      ? editingProduct[key] !== false
+                                      : Boolean(editingProduct[key])
+                                  }
+                                  onChange={(e) =>
+                                    setEditingProduct({
+                                      ...editingProduct,
+                                      [key]: e.target.checked,
+                                    })
+                                  }
+                                />
+                                <span>{label}</span>
+                              </label>
+                            ))}
+                          </div>
+                        </section>
+
+                        {/* SECTION 6: FEATURES, SPECS & DETAILS */}
+                        <section className="p-4 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-3">
+                          <div className="lbl text-[var(--cobalt)]">
+                            6 · Product Features, Contents &amp; Specifications
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Short Format Badge
+                              </label>
+                              <input
+                                type="text"
+                                value={editingProduct.shortFormat}
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    shortFormat: e.target.value,
+                                  })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Language (Optional)
+                              </label>
+                              <input
+                                type="text"
+                                value={editingProduct.language || ''}
+                                placeholder="e.g. English"
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    language: e.target.value,
+                                  })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Version
+                              </label>
+                              <input
+                                type="text"
+                                value={editingProduct.version}
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    version: e.target.value,
+                                  })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                File Size
+                              </label>
+                              <input
+                                type="text"
+                                value={editingProduct.fileSize}
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    fileSize: e.target.value,
+                                  })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Pages / Specs Summary
+                              </label>
+                              <input
+                                type="text"
+                                value={editingProduct.pagesOrSpecs}
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    pagesOrSpecs: e.target.value,
+                                  })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Format Info (Optional)
+                              </label>
+                              <input
+                                type="text"
+                                value={editingProduct.formatInfo || ''}
+                                placeholder="e.g. Notion + PDF + Figma"
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    formatInfo: e.target.value,
+                                  })
+                                }
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                          </div>
+
+                          <div>
+                            <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                              Edition Includes Summary Line
+                            </label>
+                            <input
+                              type="text"
+                              value={editingProduct.includes}
+                              onChange={(e) =>
+                                setEditingProduct({ ...editingProduct, includes: e.target.value })
+                              }
+                              className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                            />
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Key Highlights (one per line)
+                              </label>
+                              <textarea
+                                rows={3}
+                                value={highlightsText}
+                                onChange={(e) => setHighlightsText(e.target.value)}
+                                className="w-full p-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                What&apos;s Included List (one item per line, optional)
+                              </label>
+                              <textarea
+                                rows={3}
+                                value={whatsIncludedText}
+                                onChange={(e) => setWhatsIncludedText(e.target.value)}
+                                placeholder="e.g. Complete 140-page Ebook PDF&#10;3 interactive Notion calculators"
+                                className="w-full p-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Table of Contents / Modules (one per line, optional)
+                              </label>
+                              <textarea
+                                rows={3}
+                                value={tocText}
+                                onChange={(e) => setTocText(e.target.value)}
+                                placeholder="Chapter 1 — Foundations&#10;Chapter 2 — Pricing Engines"
+                                className="w-full p-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Search Tags (comma-separated, optional)
+                              </label>
+                              <textarea
+                                rows={3}
+                                value={tagsText}
+                                onChange={(e) => setTagsText(e.target.value)}
+                                placeholder="finance, template, notion, typography"
+                                className="w-full p-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                            </div>
+                          </div>
+
+                          {/* Specifications key/value pairs */}
+                          <div className="pt-2 border-t border-[var(--rule-soft)] space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="lbl text-[10px] text-[var(--ink)]">
+                                Specifications Table ({specsDraft.length})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSpecsDraft((prev) => [...prev, { label: '', value: '' }])
+                                }
+                                className="box lbl inline-flex items-center gap-1"
+                              >
+                                <Plus className="w-3 h-3" />
+                                <span>Add Spec</span>
+                              </button>
+                            </div>
+                            {specsDraft.map((spec, idx) => (
+                              <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                                <input
+                                  type="text"
+                                  value={spec.label}
+                                  placeholder="Label (e.g. License)"
+                                  onChange={(e) => {
+                                    const next = [...specsDraft];
+                                    next[idx] = { ...next[idx], label: e.target.value };
+                                    setSpecsDraft(next);
+                                  }}
+                                  className="sm:col-span-5 h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px]"
+                                />
+                                <input
+                                  type="text"
+                                  value={spec.value}
+                                  placeholder="Value (e.g. Single-User Commercial)"
+                                  onChange={(e) => {
+                                    const next = [...specsDraft];
+                                    next[idx] = { ...next[idx], value: e.target.value };
+                                    setSpecsDraft(next);
+                                  }}
+                                  className="sm:col-span-6 h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSpecsDraft((prev) => prev.filter((_, i) => i !== idx))
+                                  }
+                                  className="sm:col-span-1 h-8 border border-[var(--rule-soft)] text-[var(--vermilion)] bg-transparent lbl text-[9.5px] cursor-pointer"
+                                >
+                                  Del
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </section>
+
+                        {/* SECTION 7: TOROPAY FIXED PAYMENT LINK */}
+                        <section className="p-4 bg-[var(--sheet)] border border-[var(--cobalt)] space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="lbl text-[var(--cobalt)] inline-flex items-center gap-1.5">
+                              <CreditCard className="w-3.5 h-3.5" />
+                              <span>7 · ToroPay Fixed Payment Link</span>
+                            </span>
+                            {editingProduct.toropayPaymentLink?.trim() ? (
+                              toroCheck.valid ? (
+                                <span className="lbl text-[9px] px-2 py-0.5 bg-[#173A2B] text-[#E9F7EF]">
+                                  Valid HTTPS Link
+                                </span>
+                              ) : (
+                                <span className="lbl text-[9px] px-2 py-0.5 bg-[var(--vermilion)] text-white">
+                                  Invalid URL
+                                </span>
+                              )
+                            ) : (
+                              <span className="lbl text-[9px] px-2 py-0.5 border border-[var(--rule-soft)] text-[var(--muted)]">
+                                Not Configured
+                              </span>
+                            )}
+                          </div>
+
+                          <div>
+                            <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                              ToroPay Fixed Payment Link (https://...)
+                            </label>
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="url"
+                                value={editingProduct.toropayPaymentLink || ''}
+                                placeholder="https://www.toropay.co.in/pay/..."
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    toropayPaymentLink: e.target.value,
+                                  })
+                                }
+                                className="flex-1 h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                              />
+                              {editingProduct.toropayPaymentLink && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setEditingProduct({
+                                      ...editingProduct,
+                                      toropayPaymentLink: undefined,
+                                    })
+                                  }
+                                  className="box lbl"
+                                >
+                                  Clear
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {!toroCheck.valid && (
+                            <p role="alert" className="text-[12px] text-[var(--vermilion)] m-0">
+                              {toroCheck.error}
+                            </p>
+                          )}
+
+                          <p className="text-[11.5px] text-[var(--muted)] m-0 leading-relaxed">
+                            Customers purchasing this product will be redirected server-side after
+                            order creation to this exact ToroPay fixed-amount link (enforced to 1
+                            product, quantity 1 per checkout).
+                          </p>
+                        </section>
+
+                        {/* SECTION 8: DIGITAL DELIVERABLES */}
+                        <section className="p-4 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="lbl text-[var(--cobalt)] inline-flex items-center gap-1.5">
+                              <FileUp className="w-3.5 h-3.5" />
+                              <span>8 · Protected Digital Deliverables</span>
+                            </span>
+                            {deliverableLoading && (
+                              <span className="lbl text-[9.5px] text-[var(--muted)]">
+                                Checking protected vault...
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2">
+                              <div className="lbl text-[10px]">Upload Digital File Archive</div>
+                              <input
+                                type="file"
+                                onChange={(e) => handleDigitalFileUpload(e.target.files?.[0])}
+                                className="text-[11.5px] w-full"
+                              />
+                              {(editingProduct.digitalFileName || existingBinaryOnServer) &&
+                                !clearDigitalFile && (
+                                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--cobalt)]">
+                                    <span className="truncate">
+                                      Protected file:{' '}
+                                      {editingProduct.digitalFileName || 'Stored on server'}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setClearDigitalFile(true);
+                                        setExistingBinaryOnServer(false);
+                                        setEditingProduct({
+                                          ...editingProduct,
+                                          digitalFileName: undefined,
+                                          digitalFileDataUrl: undefined,
+                                        });
+                                      }}
+                                      className="underline bg-transparent border-0 cursor-pointer text-[var(--vermilion)] shrink-0"
+                                    >
+                                      Clear File
+                                    </button>
+                                  </div>
+                                )}
+                              {clearDigitalFile && (
+                                <div className="text-[11px] text-[var(--vermilion)]">
+                                  Existing binary deliverable will be cleared on Save.
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2">
+                              <label className="lbl text-[10px] inline-flex items-center gap-1.5">
+                                <Link2 className="w-3.5 h-3.5 text-[var(--cobalt)]" />
+                                <span>Protected External Download Link (Optional)</span>
+                              </label>
+                              <input
+                                type="url"
+                                value={editingProduct.deliverableExternalUrl || ''}
+                                placeholder="https://drive.google.com/... or Notion/CDN link"
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    deliverableExternalUrl: e.target.value,
+                                  })
+                                }
+                                className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                              />
+                              {!extDeliverableCheck.valid && (
+                                <p role="alert" className="text-[11px] text-[var(--vermilion)] m-0">
+                                  {extDeliverableCheck.error}
+                                </p>
+                              )}
+                              <p className="text-[11px] text-[var(--muted)] m-0">
+                                Stored privately in <code className="font-mono">product_deliverables</code>{' '}
+                                and unlocked only after payment confirmation.
+                              </p>
+                            </div>
+                          </div>
+
+                          <div>
+                            <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                              Delivery Note / Instructions (Optional, visible on Inspect sheet)
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={editingProduct.deliverableNote || ''}
+                              placeholder="e.g. Includes Notion workspace duplicate instructions inside the downloaded bundle."
+                              onChange={(e) =>
+                                setEditingProduct({
+                                  ...editingProduct,
+                                  deliverableNote: e.target.value,
+                                })
+                              }
+                              className="w-full p-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                            />
+                          </div>
+                        </section>
+
+                        {/* Action Bar */}
+                        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--rule-soft)]">
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            <button
+                              type="submit"
+                              disabled={cmsSaving || imageOptimizing}
+                              className="h-10 px-6 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)] inline-flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed"
+                            >
+                              {cmsSaving ? (
+                                <>
+                                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                  <span>Saving Changes...</span>
+                                </>
+                              ) : (
+                                <span>Save Changes</span>
+                              )}
+                            </button>
+
+                            {onPreviewProduct && (
+                              <button
+                                type="button"
+                                disabled={cmsSaving}
+                                onClick={handlePreviewDraft}
+                                className="h-10 px-4 border border-[var(--cobalt)] text-[var(--cobalt)] bg-transparent lbl cursor-pointer hover:bg-[var(--cobalt)] hover:text-white transition-colors"
+                              >
+                                Preview Product
+                              </button>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={cmsSaving}
+                            onClick={() => {
+                              editingIdRef.current = null;
+                              setEditingProduct(null);
+                              setProductEditorError('');
+                            }}
+                            className="box lbl"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </form>
+                    );
+                  })()
                 ) : (
                   <div className="divide-y divide-[var(--rule-soft)] border border-[var(--rule-soft)] bg-[var(--paper)]">
                     {products.map((p) => {
                       const effUsd = getEffectivePriceUsd(p);
                       const isHidden = p.visible === false;
+                      const hasToroLink = Boolean(p.toropayPaymentLink?.trim());
                       return (
                         <div
                           key={p.id}
@@ -1088,6 +2277,12 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                               <span className="lbl text-[9px] px-1.5 py-0.5 border border-[var(--rule-soft)]">
                                 {p.category}
                               </span>
+                              {p.bestseller && (
+                                <span className="lbl text-[9px] px-1.5 py-0.5 bg-[#D8B66B] text-[#151412] inline-flex items-center gap-0.5">
+                                  <Award className="w-2.5 h-2.5" />
+                                  <span>Bestseller</span>
+                                </span>
+                              )}
                               {p.discountPercent ? (
                                 <span className="lbl text-[9px] px-1.5 py-0.5 bg-[var(--vermilion)] text-white">
                                   -{p.discountPercent}%
@@ -1103,9 +2298,19 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                   Unavailable
                                 </span>
                               )}
+                              <span
+                                className={`lbl text-[9px] px-1.5 py-0.5 border ${
+                                  hasToroLink
+                                    ? 'border-[#173A2B] bg-[#173A2B] text-[#E9F7EF]'
+                                    : 'border-[var(--vermilion)] text-[var(--vermilion)] bg-transparent'
+                                }`}
+                              >
+                                {hasToroLink ? 'ToroPay Linked' : 'No Payment Link'}
+                              </span>
                             </div>
                             <div className="text-[12px] text-[var(--muted)] mt-0.5">
                               {formatPrice(effUsd, currency)} · {p.shortFormat}
+                              {p.author ? ` · ${p.author}` : ''}
                               {p.digitalFileName ? ` · File: ${p.digitalFileName}` : ''}
                             </div>
                           </div>
@@ -1116,14 +2321,16 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                               disabled={cmsSaving}
                               onClick={async () => {
                                 setActionError('');
+                                setCmsSaving(true);
                                 const res = await onSaveProduct({ ...p, visible: isHidden });
+                                setCmsSaving(false);
                                 if (!res.ok && res.error) setActionError(res.error);
                               }}
-                              title={isHidden ? 'Show on storefront' : 'Hide from storefront'}
-                              className="h-7 px-2 border border-[var(--rule-soft)] bg-[var(--sheet)] lbl text-[9.5px] inline-flex items-center gap-1 cursor-pointer hover:border-[var(--ink)]"
+                              title={isHidden ? 'Publish to storefront' : 'Unpublish / hide'}
+                              className="h-7 px-2 border border-[var(--rule-soft)] bg-[var(--sheet)] lbl text-[9.5px] inline-flex items-center gap-1 cursor-pointer hover:border-[var(--ink)] disabled:opacity-50"
                             >
                               {isHidden ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
-                              <span>{isHidden ? 'Show' : 'Hide'}</span>
+                              <span>{isHidden ? 'Publish' : 'Hide'}</span>
                             </button>
 
                             <button
@@ -1140,11 +2347,13 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                               disabled={cmsSaving}
                               onClick={async () => {
                                 setActionError('');
+                                setCmsSaving(true);
                                 const res = await onDeleteProduct(p.id);
+                                setCmsSaving(false);
                                 if (!res.ok && res.error) setActionError(res.error);
                               }}
                               aria-label={`Delete ${p.title}`}
-                              className="h-7 px-2 border border-[var(--rule-soft)] text-[var(--vermilion)] bg-transparent lbl text-[9.5px] inline-flex items-center cursor-pointer hover:bg-[var(--vermilion)] hover:text-white"
+                              className="h-7 px-2 border border-[var(--rule-soft)] text-[var(--vermilion)] bg-transparent lbl text-[9.5px] inline-flex items-center cursor-pointer hover:bg-[var(--vermilion)] hover:text-white disabled:opacity-50"
                             >
                               <Trash2 className="w-3 h-3" />
                             </button>
@@ -1170,9 +2379,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                   <div className="flex items-center gap-2">
                     <button
                       type="submit"
-                      className="h-9 px-5 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)]"
+                      disabled={cmsSaving}
+                      className="h-9 px-5 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)] disabled:opacity-60 disabled:cursor-not-allowed"
                     >
-                      Save & Publish Insights
+                      {cmsSaving ? 'Saving...' : 'Save & Publish Insights'}
                     </button>
                     {insightsSaved && (
                       <span className="lbl text-[var(--cobalt)]">Updated live!</span>
@@ -1551,9 +2761,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                 <div className="flex items-center gap-3">
                   <button
                     type="submit"
-                    className="h-10 px-6 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)]"
+                    disabled={cmsSaving}
+                    className="h-10 px-6 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)] disabled:opacity-60 disabled:cursor-not-allowed"
                   >
-                    Save & Publish Insights
+                    {cmsSaving ? 'Saving...' : 'Save & Publish Insights'}
                   </button>
                   {insightsSaved && (
                     <span className="lbl text-[var(--cobalt)]">Updated live on storefront!</span>
@@ -1562,57 +2773,252 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
               </form>
             )}
 
-            {/* 3. ORDERS & PAYMENTS */}
+            {/* 3. ORDERS & CONFIRMATIONS */}
             {activeTab === 'ORDERS' && (
               <div className="space-y-4">
-                <div className="lbl text-[var(--cobalt)]">Customer Orders & Fulfillment</div>
-                {orders.length === 0 ? (
-                  <p className="text-[13.5px] text-[var(--muted)]">No customer orders recorded yet.</p>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="lbl text-[var(--cobalt)]">
+                      Orders &amp; Payment Confirmation
+                    </div>
+                    <p className="text-[12.5px] text-[var(--muted)] m-0 mt-0.5">
+                      Live database records from <code className="font-mono">public.orders</code>. Confirmed Paid orders are locked &amp; automatically unlocked in Customer Library.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={ordersLoading}
+                    onClick={() => void loadAdminOrders()}
+                    className="h-8 px-3 border border-[var(--cobalt)] text-[var(--cobalt)] bg-transparent lbl text-[9.5px] inline-flex items-center gap-1.5 cursor-pointer hover:bg-[var(--cobalt)] hover:text-white transition-colors"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${ordersLoading ? 'animate-spin' : ''}`} />
+                    <span>{ordersLoading ? 'Loading...' : 'Refresh Orders'}</span>
+                  </button>
+                </div>
+
+                {ordersError && (
+                  <div
+                    role="alert"
+                    className="p-3 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12.5px] text-[var(--vermilion)] flex items-start gap-2"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{ordersError}</span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <input
+                    type="text"
+                    value={orderSearch}
+                    onChange={(e) => setOrderSearch(e.target.value)}
+                    placeholder="Search Order ID, customer, email, or reference..."
+                    aria-label="Search orders"
+                    className="sm:col-span-2 h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px] focus:border-[var(--cobalt)] focus:outline-none"
+                  />
+                  <select
+                    value={orderStatusFilter}
+                    onChange={(e) => setOrderStatusFilter(e.target.value as 'ALL' | OrderStatus)}
+                    aria-label="Filter orders by status"
+                    className="h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] lbl text-[10px]"
+                  >
+                    <option value="ALL">All Statuses ({effectiveOrders.length})</option>
+                    <option value="Pending">
+                      Pending ({effectiveOrders.filter((o) => o.status === 'Pending').length})
+                    </option>
+                    <option value="Paid">
+                      Paid ({effectiveOrders.filter((o) => o.status === 'Paid').length})
+                    </option>
+                    <option value="Rejected">
+                      Rejected ({effectiveOrders.filter((o) => o.status === 'Rejected').length})
+                    </option>
+                    <option value="Failed">
+                      Failed ({effectiveOrders.filter((o) => o.status === 'Failed').length})
+                    </option>
+                  </select>
+                </div>
+
+                {filteredAdminOrders.length === 0 ? (
+                  <p className="text-[13.5px] text-[var(--muted)]">
+                    {ordersLoading ? 'Loading orders from Supabase...' : 'No matching orders found.'}
+                  </p>
                 ) : (
                   <div className="space-y-3">
-                    {orders.map((order) => (
-                      <div
-                        key={order.id}
-                        className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                      >
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className="lbl text-[var(--cobalt)]">{order.id}</span>
-                            <span className="text-[12px] text-[var(--muted)]">
-                              {new Date(order.createdAt).toLocaleString()}
-                            </span>
-                          </div>
-                          <div className="text-[13.5px] font-medium mt-0.5">
-                            {order.customerName} ({order.customerEmail})
-                          </div>
-                          <div className="text-[12px] text-[var(--muted)] mt-1">
-                            {order.items.map((i) => `${i.title} ×${i.quantity}`).join(', ')} ·{' '}
-                            <strong className="text-[var(--ink)]">{order.totalFormatted}</strong>
-                          </div>
-                        </div>
+                    {filteredAdminOrders.map((order) => {
+                      const isPaid = order.status === 'Paid' || order.status === 'Fulfilled';
+                      const orderLogs = auditLogs.filter((l) => l.order_id === order.id);
+                      const isAuditOpen = expandedAuditOrderId === order.id;
+                      const busy = orderDecisionBusyId === order.id;
 
-                        <div className="flex flex-col items-end gap-1">
-                          <select
-                            value={order.status}
-                            onChange={(e) =>
-                              onUpdateOrderStatus(order.id, e.target.value as OrderStatus)
-                            }
-                            aria-label={`Order ${order.id} status`}
-                            className="h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule)] lbl text-[10px]"
-                          >
-                            <option value="Pending">Pending</option>
-                            {order.status === 'Paid' && <option value="Paid">Paid (Verified)</option>}
-                            {order.status === 'Fulfilled' && (
-                              <option value="Fulfilled">Fulfilled</option>
-                            )}
-                            <option value="Refunded">Refunded</option>
-                          </select>
-                          <span className="text-[10px] text-[var(--muted)]">
-                            Paid status requires payment gateway verification
-                          </span>
+                      return (
+                        <div
+                          key={order.id}
+                          className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-3"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="lbl text-[var(--cobalt)]">{order.id}</span>
+                                <span
+                                  className={`lbl text-[9px] px-2 py-0.5 border ${
+                                    isPaid
+                                      ? 'bg-[#173A2B] text-[#E9F7EF] border-[#173A2B]'
+                                      : order.status === 'Rejected' || order.status === 'Failed'
+                                        ? 'bg-[var(--vermilion)] text-white border-[var(--vermilion)]'
+                                        : 'bg-[var(--sheet)] text-[var(--cobalt)] border-[var(--cobalt)]'
+                                  }`}
+                                >
+                                  {order.status}
+                                </span>
+                                <span className="text-[11.5px] text-[var(--muted)]">
+                                  {new Date(order.createdAt).toLocaleString()}
+                                </span>
+                              </div>
+
+                              <div className="text-[13.5px] font-medium">
+                                {order.customerName} ({order.customerEmail})
+                              </div>
+
+                              <div className="text-[12px] text-[var(--muted)] space-y-0.5">
+                                <div>
+                                  {order.items.map((i) => `${i.title} ×${i.quantity}`).join(', ')}
+                                </div>
+                                <div className="flex flex-wrap gap-x-3 gap-y-0.5">
+                                  {order.originalPriceInr !== undefined && (
+                                    <span>Original: {formatInrAmount(order.originalPriceInr)}</span>
+                                  )}
+                                  {order.discountInr !== undefined && order.discountInr > 0 && (
+                                    <span className="text-[var(--vermilion)]">
+                                      Discount: -{formatInrAmount(order.discountInr)}
+                                    </span>
+                                  )}
+                                  <strong className="text-[var(--ink)]">
+                                    Final: {order.totalFormatted}
+                                  </strong>
+                                </div>
+                                {order.transactionReference && (
+                                  <div className="font-mono text-[11px]">
+                                    <span>Tx Ref: {order.transactionReference}</span>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedAuditOrderId(isAuditOpen ? null : order.id)
+                                }
+                                className="box lbl"
+                              >
+                                Audit ({orderLogs.length})
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Merchant Confirm / Reject Controls for unverified orders only */}
+                          {isPaid ? (
+                            <div className="pt-2 border-t border-[var(--rule-soft)] flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[#173A2B]">
+                              <span className="inline-flex items-center gap-1.5 font-medium">
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                                <span>
+                                  Verified Paid &amp; Locked
+                                  {order.paidAt
+                                    ? ` · Settled ${new Date(order.paidAt).toLocaleString()}`
+                                    : ''}
+                                </span>
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="pt-2 border-t border-[var(--rule-soft)] space-y-2">
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                <input
+                                  type="text"
+                                  value={orderTxRefs[order.id] || ''}
+                                  onChange={(e) =>
+                                    setOrderTxRefs((prev) => ({
+                                      ...prev,
+                                      [order.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Optional payment / transaction reference"
+                                  aria-label={`Transaction reference for ${order.id}`}
+                                  className="h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                                />
+                                <input
+                                  type="text"
+                                  value={orderNotes[order.id] || ''}
+                                  onChange={(e) =>
+                                    setOrderNotes((prev) => ({
+                                      ...prev,
+                                      [order.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Optional admin verification note"
+                                  aria-label={`Verification note for ${order.id}`}
+                                  className="h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                                />
+                              </div>
+
+                              <div className="flex flex-wrap gap-2">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleAdminDecision(order.id, 'confirm')}
+                                  className="h-8 px-3 bg-[#173A2B] text-[#E9F7EF] border-0 lbl text-[9.5px] cursor-pointer hover:bg-[var(--cobalt)] disabled:opacity-60"
+                                >
+                                  {busy ? 'Syncing...' : 'Confirm Payment & Unlock'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleAdminDecision(order.id, 'reject')}
+                                  className="h-8 px-3 bg-transparent border border-[var(--vermilion)] text-[var(--vermilion)] lbl text-[9.5px] cursor-pointer hover:bg-[var(--vermilion)] hover:text-white disabled:opacity-60"
+                                >
+                                  Reject Payment
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          {isAuditOpen && (
+                            <div className="pt-2 border-t border-[var(--rule-soft)] space-y-1.5">
+                              <div className="lbl text-[9.5px] text-[var(--muted)]">
+                                Order Audit Trail
+                              </div>
+                              {orderLogs.length === 0 ? (
+                                <p className="text-[11.5px] text-[var(--muted)] m-0">
+                                  No audit entries recorded yet.
+                                </p>
+                              ) : (
+                                <div className="space-y-1 max-h-40 overflow-y-auto">
+                                  {orderLogs.map((log) => (
+                                    <div
+                                      key={log.id}
+                                      className="p-2 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[11px] flex flex-wrap items-center justify-between gap-2"
+                                    >
+                                      <div>
+                                        <span className="font-mono text-[var(--cobalt)]">
+                                          {log.action}
+                                        </span>{' '}
+                                        · {log.actor_type}
+                                        {log.actor_id ? ` (${log.actor_id})` : ''}
+                                        {log.previous_status || log.new_status
+                                          ? ` · ${log.previous_status || 'new'} → ${log.new_status || '—'}`
+                                          : ''}
+                                      </div>
+                                      <span className="text-[var(--muted)] tabular-nums">
+                                        {new Date(log.created_at).toLocaleString()}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1931,9 +3337,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                 <div className="flex items-center gap-3">
                   <button
                     type="submit"
-                    className="h-10 px-6 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)]"
+                    disabled={cmsSaving}
+                    className="h-10 px-6 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)] disabled:opacity-60 disabled:cursor-not-allowed"
                   >
-                    Publish Content Changes
+                    {cmsSaving ? 'Publishing...' : 'Publish Content Changes'}
                   </button>
                   {contentSaved && (
                     <span className="lbl text-[var(--cobalt)]">Saved & updated live!</span>
@@ -2059,9 +3466,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="submit"
-                      className="h-9 px-5 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)]"
+                      disabled={cmsSaving}
+                      className="h-9 px-5 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)] disabled:opacity-60 disabled:cursor-not-allowed"
                     >
-                      {editingReviewId ? 'Update Review' : 'Add Review'}
+                      {cmsSaving ? 'Saving...' : editingReviewId ? 'Update Review' : 'Add Review'}
                     </button>
                     {editingReviewId && (
                       <button type="button" onClick={resetReviewForm} className="box lbl">
@@ -2224,9 +3632,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     <div className="flex gap-2">
                       <button
                         type="submit"
-                        className="h-9 px-4 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer"
+                        disabled={cmsSaving}
+                        className="h-9 px-4 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                       >
-                        {editingFaqId ? 'Update FAQ' : 'Add FAQ'}
+                        {cmsSaving ? 'Saving...' : editingFaqId ? 'Update FAQ' : 'Add FAQ'}
                       </button>
                       {editingFaqId && (
                         <button

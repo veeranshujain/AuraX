@@ -622,7 +622,7 @@ export function generateAllTextures(
   const sig = `${currency}:${products
     .map(
       (p) =>
-        `${p.id}|${p.title}|${p.category}|${p.priceUsd}|${p.discountPercent || 0}|${p.accent}|${p.coverBgColor || ''}`,
+        `${p.id}|${p.title}|${p.editionLine}|${p.subtitle || ''}|${p.author || ''}|${p.category}|${p.shortFormat}|${p.version}|${p.pagesOrSpecs}|${p.priceUsd}|${p.discountPercent || 0}|${p.accent}|${p.coverBgColor || ''}|${Boolean(p.bestseller)}`,
     )
     .join(';')}`;
 

@@ -121,9 +121,31 @@ html, body {
   gap: 14px;
 }
 
+.mobile-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--rule);
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  transition: background-color .2s var(--ease), color .2s var(--ease);
+}
+
+.mobile-menu-btn:hover {
+  background: var(--ink);
+  color: var(--paper);
+}
+
 @media (min-width: 1024px) {
   .top-nav {
     display: inline-flex;
+  }
+  .mobile-menu-btn {
+    display: none;
   }
 }
 
@@ -258,9 +280,10 @@ html, body {
   left: 50%;
   transform: translateX(-50%);
   top: max(68px, calc(50% - var(--H) / 2 - 118px));
+  width: min(92vw, 680px);
   max-width: min(92vw, 760px);
   z-index: 20;
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 10px;
   padding: 5px 12px;
@@ -269,7 +292,59 @@ html, body {
   backdrop-filter: blur(8px);
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+}
+
+.hero-banner.is-editing {
+  overflow: visible;
+}
+
+.hero-marquee-viewport {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0%,
+    #000 16px,
+    #000 calc(100% - 16px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent 0%,
+    #000 16px,
+    #000 calc(100% - 16px),
+    transparent 100%
+  );
+}
+
+.hero-marquee-track {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+}
+
+.hero-marquee-group {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.hero-marquee-unit {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 22px;
+  padding-right: 22px;
+}
+
+.hero-marquee-item {
+  white-space: nowrap;
+}
+
+.hero-marquee-sep {
+  color: var(--vermilion);
+  opacity: 0.72;
 }
 
 /* Category tabs */
@@ -1230,13 +1305,36 @@ html, body {
   }
   .hero-banner {
     top: max(96px, calc(50% - var(--H) / 2 - 116px));
+    width: calc(100vw - 24px);
     max-width: calc(100vw - 24px);
     padding: 4px 10px;
     font-size: 8.5px;
   }
   .tabs {
     top: max(128px, calc(50% - var(--H) / 2 - 80px));
-    max-width: calc(100vw - 20px);
+    width: fit-content;
+    max-width: 100%;
+    padding: 0 0 0 14px;
+    touch-action: pan-x;
+    overscroll-behavior-x: contain;
+    scroll-padding-inline: 14px;
+    scroll-snap-type: x proximity;
+  }
+  .tabs::after {
+    content: "";
+    flex: 0 0 14px;
+  }
+  .tabs[data-fade-left="true"][data-fade-right="false"] {
+    -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 22px, #000 100%);
+    mask-image: linear-gradient(to right, transparent 0%, #000 22px, #000 100%);
+  }
+  .tabs[data-fade-left="false"][data-fade-right="true"] {
+    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 28px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 28px), transparent 100%);
+  }
+  .tabs[data-fade-left="true"][data-fade-right="true"] {
+    -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 22px, #000 calc(100% - 28px), transparent 100%);
+    mask-image: linear-gradient(to right, transparent 0%, #000 22px, #000 calc(100% - 28px), transparent 100%);
   }
   .shelf-cat-heading {
     top: max(166px, calc(50% - var(--H) / 2 - 42px));
@@ -1255,12 +1353,13 @@ html, body {
     color: #E7C983;
   }
   .tab {
-    height: 27px;
-    padding: 0 9px;
+    height: 28px;
+    padding: 0 11px;
     font-size: 9.5px;
+    scroll-snap-align: center;
   }
   .tab-ind {
-    height: 27px;
+    height: 28px;
   }
   .caption {
     top: min(calc(100% - 128px), calc(50% + var(--H) / 2 + 80px));
@@ -1315,11 +1414,11 @@ html, body {
 
 @media (max-width: 639px) {
   .top {
-    grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+    grid-template-columns: auto minmax(0, 1fr) auto;
     gap: 6px 8px;
   }
   .top-left {
-    display: none;
+    display: flex;
   }
   .logo {
     align-items: flex-start;

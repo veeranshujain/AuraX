@@ -1,0 +1,10 @@
+# Supabase Project Configuration for Edge Functions
+
+[functions.create-order]
+verify_jwt = true
+
+[functions.admin-orders]
+verify_jwt = true
+
+[functions.product-deliverable]
+verify_jwt = true

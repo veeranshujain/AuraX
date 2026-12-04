@@ -47,6 +47,127 @@ function easeInOut2(x: number) {
   return x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2;
 }
 
+const MARQUEE_SPEED_PX_PER_SEC = 44;
+
+const AnnouncementMarquee: React.FC<{ text: string }> = ({ text }) => {
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const group1Ref = useRef<HTMLDivElement | null>(null);
+  const firstUnitRef = useRef<HTMLSpanElement | null>(null);
+  const offsetRef = useRef(0);
+  const groupWidthRef = useRef(0);
+  const [repeatCount, setRepeatCount] = useState(4);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const measure = () => {
+      if (cancelled) return;
+      const viewportEl = viewportRef.current;
+      const firstUnitEl = firstUnitRef.current;
+      const groupEl = group1Ref.current;
+      if (!viewportEl || !firstUnitEl || !groupEl) return;
+
+      const viewportW = viewportEl.clientWidth;
+      const unitW = firstUnitEl.getBoundingClientRect().width;
+      if (viewportW > 0 && unitW > 0) {
+        const needed = Math.min(24, Math.max(2, Math.ceil((viewportW + unitW) / unitW)));
+        setRepeatCount((prev) => (prev === needed ? prev : needed));
+      }
+
+      const groupW = groupEl.getBoundingClientRect().width;
+      if (groupW > 0) {
+        groupWidthRef.current = groupW;
+        offsetRef.current = offsetRef.current % groupW;
+        if (trackRef.current) {
+          trackRef.current.style.transform = `translate3d(${(-offsetRef.current).toFixed(2)}px, 0, 0)`;
+        }
+      }
+    };
+
+    measure();
+    const rafMeasure = requestAnimationFrame(measure);
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            measure();
+          })
+        : null;
+    if (ro) {
+      if (viewportRef.current) ro.observe(viewportRef.current);
+      if (group1Ref.current) ro.observe(group1Ref.current);
+    }
+
+    window.addEventListener('resize', measure);
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      document.fonts.ready.then(() => {
+        if (!cancelled) measure();
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafMeasure);
+      ro?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [text, repeatCount]);
+
+  useEffect(() => {
+    let rafId = 0;
+    let lastTime = performance.now();
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0, (now - lastTime) / 1000));
+      lastTime = now;
+
+      const groupW =
+        groupWidthRef.current || group1Ref.current?.getBoundingClientRect().width || 0;
+      if (groupW > 0 && trackRef.current) {
+        groupWidthRef.current = groupW;
+        const next = (offsetRef.current + MARQUEE_SPEED_PX_PER_SEC * dt) % groupW;
+        offsetRef.current = next;
+        trackRef.current.style.transform = `translate3d(${(-next).toFixed(2)}px, 0, 0)`;
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+
+  const units = useMemo(() => Array.from({ length: repeatCount }, (_, i) => i), [repeatCount]);
+
+  return (
+    <div ref={viewportRef} className="hero-marquee-viewport" aria-label={text}>
+      <div ref={trackRef} className="hero-marquee-track">
+        <div ref={group1Ref} className="hero-marquee-group">
+          {units.map((idx) => (
+            <span
+              key={`g1-${idx}`}
+              ref={idx === 0 ? firstUnitRef : undefined}
+              className="hero-marquee-unit"
+            >
+              <span className="hero-marquee-item">{text}</span>
+              <span className="hero-marquee-sep" aria-hidden="true">•</span>
+            </span>
+          ))}
+        </div>
+        <div className="hero-marquee-group" aria-hidden="true">
+          {units.map((idx) => (
+            <span key={`g2-${idx}`} className="hero-marquee-unit">
+              <span className="hero-marquee-item">{text}</span>
+              <span className="hero-marquee-sep">•</span>
+            </span>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export const ShelfHero: React.FC<ShelfHeroProps> = ({
   products,
   textures,
@@ -93,6 +214,10 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
   const capMetaRef = useRef<HTMLDivElement>(null);
 
   const [activeCategory, setActiveCategory] = useState<Category>('ALL');
+  const [tabsScrollState, setTabsScrollState] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
   const materials = useMemo(() => getMaterialTextures(), []);
 
   const productsRef = useRef(orderedProducts);
@@ -143,6 +268,18 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
     animRef.current.hoverAmts = new Float32Array(total + 16);
   }
 
+  const updateTabsScrollFade = () => {
+    const wrap = tabsWrapRef.current;
+    if (!wrap) return;
+    const maxScroll = Math.max(0, wrap.scrollWidth - wrap.clientWidth);
+    const hasOverflow = maxScroll > 4;
+    const left = hasOverflow && wrap.scrollLeft > 4;
+    const right = hasOverflow && wrap.scrollLeft < maxScroll - 4;
+    setTabsScrollState((prev) =>
+      prev.left === left && prev.right === right ? prev : { left, right },
+    );
+  };
+
   // Position category sliding indicator
   const positionTabIndicator = (cat: Category, instant = false) => {
     const ind = tabIndRef.current;
@@ -155,6 +292,7 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
       void ind.offsetWidth;
       ind.classList.remove('no-anim');
     }
+    updateTabsScrollFade();
   };
 
   // Masked caption slide helper (WAAPI)
@@ -306,9 +444,15 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
     const btn = tabBtnRefs.current[activeCategory];
     const wrap = tabsWrapRef.current;
     if (btn && wrap && wrap.scrollWidth > wrap.clientWidth) {
-      const targetLeft = btn.offsetLeft - wrap.clientWidth / 2 + btn.offsetWidth / 2;
-      wrap.scrollTo({ left: Math.max(0, targetLeft), behavior: 'smooth' });
+      const maxScroll = Math.max(0, wrap.scrollWidth - wrap.clientWidth);
+      const targetLeft = clamp(
+        btn.offsetLeft - wrap.clientWidth / 2 + btn.offsetWidth / 2,
+        0,
+        maxScroll,
+      );
+      wrap.scrollTo({ left: targetLeft, behavior: 'smooth' });
     }
+    updateTabsScrollFade();
   }, [activeCategory]);
 
   useEffect(() => {
@@ -701,29 +845,45 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
       <div ref={probeRef} className="probe" aria-hidden="true" />
 
       {/* Live Announcement Banner */}
-      {(announcementBanner || heroTagline) && (
-        <div className="hero-banner lbl text-[var(--ink)]">
-          <span className="text-[var(--vermilion)]">●</span>
-          <EditableWrapper
-            active={editMode}
-            label="Announcement Banner"
-            badgePosition="inline"
-            onEdit={() =>
-              onEditTarget?.({
-                kind: 'SITE_CONTENT',
-                field: 'announcementBanner',
-                label: 'Hero Announcement Banner',
-                value: announcementBanner || '',
-              })
-            }
-          >
-            <span className="truncate min-w-0">{announcementBanner || heroTagline}</span>
-          </EditableWrapper>
-        </div>
-      )}
+      {(announcementBanner || heroTagline) && (() => {
+        const bannerText = announcementBanner || heroTagline || '';
+        return (
+          <div className={`hero-banner lbl text-[var(--ink)] ${editMode ? 'is-editing' : ''}`}>
+            <span className="text-[var(--vermilion)] shrink-0" aria-hidden="true">●</span>
+            <EditableWrapper
+              active={editMode}
+              label="Announcement Banner"
+              badgePosition="inline"
+              className="min-w-0 flex-1 flex items-center"
+              onEdit={() =>
+                onEditTarget?.({
+                  kind: 'SITE_CONTENT',
+                  field: 'announcementBanner',
+                  label: 'Hero Announcement Banner',
+                  value: announcementBanner || '',
+                })
+              }
+            >
+              {editMode ? (
+                <span className="truncate min-w-0">{bannerText}</span>
+              ) : (
+                <AnnouncementMarquee text={bannerText} />
+              )}
+            </EditableWrapper>
+          </div>
+        );
+      })()}
 
       {/* 9-Category Filter Tabs */}
-      <div ref={tabsWrapRef} className="tabs" role="tablist" aria-label="Product Categories">
+      <div
+        ref={tabsWrapRef}
+        onScroll={updateTabsScrollFade}
+        data-fade-left={tabsScrollState.left ? 'true' : 'false'}
+        data-fade-right={tabsScrollState.right ? 'true' : 'false'}
+        className="tabs"
+        role="tablist"
+        aria-label="Product Categories"
+      >
         <div
           ref={tabIndRef}
           className={`tab-ind ${activeCategory === 'PREMIUM' ? 'is-premium' : ''}`}

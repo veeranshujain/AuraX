@@ -43,18 +43,33 @@ export interface OrderItem {
   title: string;
   quantity: number;
   unitPriceUsd: number;
+  originalUnitPriceInr?: number;
+  finalUnitPriceInr?: number;
+  lineTotalInr?: number;
+  discountPercent?: number;
 }
 
-export type OrderStatus = 'Pending' | 'Paid' | 'Fulfilled' | 'Refunded';
+export type OrderStatus =
+  | 'Pending'
+  | 'Paid'
+  | 'Failed'
+  | 'Rejected'
+  | 'Fulfilled'
+  | 'Refunded';
 
 export interface OrderRecord {
   id: string;
   createdAt: string;
+  paidAt?: string;
   customerName: string;
   customerEmail: string;
   currency: Currency;
   totalFormatted: string;
+  originalPriceInr?: number;
+  discountInr?: number;
+  finalAmountInr?: number;
   status: OrderStatus;
+  transactionReference?: string;
   items: OrderItem[];
 }
 
@@ -110,23 +125,20 @@ export function loadStoreState(): StoreState {
     const parsed = JSON.parse(raw) as Partial<StoreState>;
     const currency: Currency = 'INR';
 
-    const orders: OrderRecord[] = Array.isArray(parsed.orders)
-      ? parsed.orders.map((o) => {
-          const totalUsd = Array.isArray(o.items)
-            ? o.items.reduce((sum, it) => sum + it.unitPriceUsd * it.quantity, 0)
-            : 0;
-          return {
-            ...o,
-            currency: 'INR',
-            totalFormatted: formatPrice(totalUsd, 'INR'),
-            status: o.status || 'Pending',
-          };
-        })
-      : [];
+    // Never trust localStorage as the authoritative source of orders or unlocked digital editions
+    const orders: OrderRecord[] = [];
+    const library: OwnedEdition[] = [];
 
     let products: Product[] =
       Array.isArray(parsed.products) && parsed.products.length > 0
-        ? parsed.products
+        ? parsed.products.map((p) => {
+            const {
+              digitalFileDataUrl: _stripped,
+              deliverableExternalUrl: _strippedExt,
+              ...rest
+            } = p;
+            return rest as Product;
+          })
         : DEFAULT_PRODUCTS;
 
     if (!products.some((p) => p.category === 'BUNDLES')) {
@@ -177,15 +189,12 @@ export function loadStoreState(): StoreState {
 
     return {
       currency,
-      user:
-        parsed.user && typeof parsed.user.email === 'string' && typeof parsed.user.name === 'string'
-          ? parsed.user
-          : null,
+      user: null,
       bag: parsed.bag && typeof parsed.bag === 'object' ? parsed.bag : {},
       wishlist: Array.isArray(parsed.wishlist) ? parsed.wishlist : [],
-      library: Array.isArray(parsed.library) ? parsed.library : [],
+      library,
       orders,
-      registeredUsers: Array.isArray(parsed.registeredUsers) ? parsed.registeredUsers : [],
+      registeredUsers: [],
       products,
       siteContent: loadedSiteContent,
       insights: loadedInsights,
@@ -208,7 +217,22 @@ export function loadStoreState(): StoreState {
 
 export function saveStoreState(state: StoreState): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    const sanitizedState: StoreState = {
+      ...state,
+      user: null,
+      orders: [],
+      library: [],
+      registeredUsers: [],
+      products: state.products.map((p) => {
+        const {
+          digitalFileDataUrl: _stripped,
+          deliverableExternalUrl: _strippedExt,
+          ...rest
+        } = p;
+        return rest as Product;
+      }),
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizedState));
   } catch {
     // Ignore storage quota errors gracefully
   }
@@ -260,6 +284,10 @@ export function downloadEditionBundle(
     '----------------------------------------------------',
     product ? product.includes : edition.shortFormat,
     ...(product?.digitalFileName ? [`Attached File : ${product.digitalFileName}`] : []),
+    ...(product?.deliverableExternalUrl
+      ? [`Access Link   : ${product.deliverableExternalUrl}`]
+      : []),
+    ...(product?.deliverableNote ? [`Delivery Note : ${product.deliverableNote}`] : []),
     '',
     ...(product ? product.highlights.map((h) => `• ${h}`) : []),
     '',

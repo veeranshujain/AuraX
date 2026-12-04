@@ -12,32 +12,62 @@ export type ProductCategory =
 
 export type Category = 'ALL' | ProductCategory;
 
+export interface ProductCustomSection {
+  id: string;
+  heading: string;
+  content: string;
+}
+
+export interface ProductSpecification {
+  label: string;
+  value: string;
+}
+
 export interface Product {
   id: string;
   title: string;
   editionLine: string;
+  subtitle?: string;
+  author?: string;
   category: ProductCategory;
+  subcategory?: string;
   categoryLabel: string;
   shortFormat: string;
+  formatInfo?: string;
+  language?: string;
   priceUsd: number;
   discountPercent?: number;
+  originalPriceLabel?: string;
   version: string;
   fileSize: string;
   pagesOrSpecs: string;
   synopsis: string;
+  shortDescription?: string;
+  fullDescription?: string;
+  detailsOverview?: string;
   includes: string;
+  whatsIncluded?: string[];
+  tableOfContents?: string[];
+  specifications?: ProductSpecification[];
   highlights: string[];
+  tags?: string[];
+  customSections?: ProductCustomSection[];
   accent: 'cobalt' | 'vermilion';
   coverImageUrl?: string;
   coverBgColor?: string;
+  additionalImages?: string[];
   featured?: boolean;
   trending?: boolean;
+  bestseller?: boolean;
   isNew?: boolean;
   recommended?: boolean;
   visible?: boolean;
   available?: boolean;
+  toropayPaymentLink?: string;
+  deliverableNote?: string;
   digitalFileName?: string;
   digitalFileDataUrl?: string;
+  deliverableExternalUrl?: string;
 }
 
 export interface SiteContent {
@@ -106,6 +136,97 @@ export function formatPrice(usd: number, _currency: Currency = 'INR'): string {
   }).format(converted);
 }
 
+function isDisallowedHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^0\./.test(host)
+  ) {
+    return true;
+  }
+  const m172 = host.match(/^172\.(\d+)\./);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  const m100 = host.match(/^100\.(\d+)\./);
+  if (m100) {
+    const second = Number(m100[1]);
+    if (second >= 64 && second <= 127) return true;
+  }
+  // IPv6 unique local (fc00::/7 -> fc.. / fd..), link-local (fe80::/10), IPv4-mapped (::ffff:)
+  if (
+    host.includes(':') &&
+    (/^(fc|fd)[0-9a-f]{2}:/i.test(host) ||
+      /^fe[89ab][0-9a-f]:/i.test(host) ||
+      /^::ffff:/i.test(host))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function validateSafeHttpsUrl(raw: string | undefined): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    return { valid: true, normalized: '' };
+  }
+  if (trimmed.length > 2048) {
+    return { valid: false, normalized: '', error: 'URL exceeds maximum allowed length.' };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') {
+      return { valid: false, normalized: '', error: 'URL must start with https://' };
+    }
+    if (!parsed.hostname || !parsed.hostname.includes('.') || isDisallowedHostname(parsed.hostname)) {
+      return { valid: false, normalized: '', error: 'Please enter a valid public https:// domain.' };
+    }
+    return { valid: true, normalized: parsed.toString() };
+  } catch {
+    return { valid: false, normalized: '', error: 'Please enter a valid URL starting with https://' };
+  }
+}
+
+export function validateToroPayPaymentLink(raw: string | undefined): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  return validateSafeHttpsUrl(raw);
+}
+
+export function formatDynamicCopyright(template?: string): string {
+  const currentYear = String(new Date().getFullYear());
+  const base = (template || '').trim();
+  if (!base) {
+    return `© ${currentYear} AuraX · Beyond Digital. Beyond Ordinary.`;
+  }
+  if (/©\s*20\d{2}/.test(base)) {
+    return base.replace(/©\s*20\d{2}/, `© ${currentYear}`);
+  }
+  return base;
+}
+
 export const CATEGORY_DEFINITIONS: { id: Category; label: string }[] = [
   { id: 'ALL', label: 'All' },
   { id: 'EBOOKS', label: 'Ebooks' },
@@ -166,7 +287,7 @@ export const DEFAULT_PRODUCTS: Product[] = [
       'Includes 3 ready-to-use Notion & spreadsheet bonus calculators',
     ],
     accent: 'vermilion',
-    coverImageUrl: '/assets/aistudio/Cover_Portrait_1080x1350_ec9a3ba7.png',
+    coverImageUrl: '/assets/aistudio/Cover_Portrait_1080x1350_ec9a3ba7.webp',
     coverBgColor: '#ffc83d',
     featured: true,
     trending: true,
@@ -628,7 +749,7 @@ export const DEFAULT_SITE_CONTENT: SiteContent = {
     'Need help with a license key, INR invoice, or missing bundle download? Reach out below or check our instant vault recovery answers.',
   footerDescription:
     'Curated ebooks, notes, templates, courses, software, certificates & reserve editions.',
-  footerCopyright: '© 2020 AuraX · Beyond Digital. Beyond Ordinary.',
+  footerCopyright: `© ${new Date().getFullYear()} AuraX · Beyond Digital. Beyond Ordinary.`,
   workWithUsEyebrow: 'Work With Us',
   workWithUsHeading: 'Work With Us & Get Paid',
   workWithUsDescription:
@@ -722,7 +843,7 @@ export const DEFAULT_REVIEWS: ProductReview[] = [
   },
   {
     id: 'rev-editorial-os-1',
-    productId: 'editorial-os',
+    productId: 'editorialos',
     author: 'Kabir Sharma',
     rating: 5,
     comment:

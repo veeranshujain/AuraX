@@ -4,6 +4,7 @@ import type { FaqItem, Product, SiteContent } from '../data/products';
 import type { HomepageInsightsConfig } from '../data/insights';
 import type { EditTarget } from './EditableOverlay';
 import { type CmsWriteResult, isSupabaseConfigured } from '../utils/supabaseCms';
+import { compressImageToWebpDataUrl } from '../utils/imageOptimize';
 
 interface ContextualEditModalProps {
   target: EditTarget | null;
@@ -36,6 +37,7 @@ export const ContextualEditModal: React.FC<ContextualEditModalProps> = ({
   const [numPrimary, setNumPrimary] = useState<number>(0);
   const [numSecondary, setNumSecondary] = useState<number>(0);
   const [imageData, setImageData] = useState<string>('');
+  const [imageOptimizing, setImageOptimizing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -82,23 +84,30 @@ export const ContextualEditModal: React.FC<ContextualEditModalProps> = ({
       }
     }
     setErrorMsg('');
+    setImageOptimizing(false);
   }, [target, products, siteContent, insights, faqs]);
 
   if (!target) return null;
 
-  const handleImageUpload = (file: File | undefined) => {
+  const handleImageUpload = async (file: File | undefined) => {
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setImageData(reader.result);
+    setImageOptimizing(true);
+    setErrorMsg('');
+    try {
+      const optimized = await compressImageToWebpDataUrl(file, 1400, 0.85);
+      if (optimized) {
+        setImageData(optimized);
+      } else {
+        setErrorMsg('Unable to read uploaded image file.');
       }
-    };
-    reader.readAsDataURL(file);
+    } finally {
+      setImageOptimizing(false);
+    }
   };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving || imageOptimizing) return;
     setSaving(true);
     setErrorMsg('');
     try {
@@ -172,7 +181,9 @@ export const ContextualEditModal: React.FC<ContextualEditModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label={`Edit ${target.label}`}
-      onClick={onClose}
+      onClick={() => {
+        if (!saving) onClose();
+      }}
     >
       <form
         onSubmit={handleSave}
@@ -187,7 +198,12 @@ export const ContextualEditModal: React.FC<ContextualEditModalProps> = ({
             </div>
             <h3 className="font-serif-editorial text-2xl m-0">{target.label}</h3>
           </div>
-          <button type="button" onClick={onClose} className="box lbl">
+          <button
+            type="button"
+            disabled={saving}
+            onClick={onClose}
+            className="box lbl disabled:opacity-50"
+          >
             <X className="w-3 h-3 mr-1" />
             Close
           </button>
@@ -244,9 +260,12 @@ export const ContextualEditModal: React.FC<ContextualEditModalProps> = ({
               <input
                 type="file"
                 accept="image/*"
-                onChange={(e) => handleImageUpload(e.target.files?.[0])}
+                onChange={(e) => void handleImageUpload(e.target.files?.[0])}
                 className="text-[12px] w-full"
               />
+              {imageOptimizing && (
+                <div className="text-[11px] text-[var(--cobalt)]">Optimizing cover to WebP...</div>
+              )}
               {imageData && (
                 <button
                   type="button"
@@ -467,8 +486,8 @@ export const ContextualEditModal: React.FC<ContextualEditModalProps> = ({
 
           <button
             type="submit"
-            disabled={saving}
-            className="h-9 px-5 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)] inline-flex items-center gap-1.5"
+            disabled={saving || imageOptimizing}
+            className="h-9 px-5 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)] inline-flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <Check className="w-3.5 h-3.5" />
             <span>{saving ? 'Saving...' : 'Save & Update Live'}</span>
