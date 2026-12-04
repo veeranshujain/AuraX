@@ -31,9 +31,11 @@ import { CustomerUser, OrderRecord, OrderStatus, OwnedEdition } from '../utils/s
 import { ProductTextures } from '../utils/textures';
 import {
   isSupabaseConfigured,
+  requestCustomerPasswordReset,
   signInCustomerGoogle,
   signInCustomerWithPassword,
   signUpCustomerWithPassword,
+  updateCustomerPassword,
 } from '../utils/supabaseCms';
 import { formatInrAmount } from '../utils/supabaseOrders';
 
@@ -53,28 +55,51 @@ function getOrderStatusBadgeClasses(status: OrderStatus): string {
   }
 }
 
+export type CustomerAuthMode = 'SIGNIN' | 'SIGNUP' | 'FORGOT' | 'RECOVERY';
+
 interface CustomerAuthPanelProps {
   returnDrawer: 'BAG' | 'LIBRARY';
+  initialMode?: CustomerAuthMode;
+  modeNonce?: number;
   title: string;
   subtitle: string;
   onAuthSuccess: (user: CustomerUser) => Promise<void> | void;
+  onPasswordRecoveryComplete?: () => void;
+  onCancelRecovery?: () => void;
 }
 
 const CustomerAuthPanel: React.FC<CustomerAuthPanelProps> = ({
   returnDrawer,
+  initialMode = 'SIGNIN',
+  modeNonce = 0,
   title,
   subtitle,
   onAuthSuccess,
+  onPasswordRecoveryComplete,
+  onCancelRecovery,
 }) => {
-  const [mode, setMode] = useState<'SIGNIN' | 'SIGNUP'>('SIGNIN');
+  const [mode, setMode] = useState<CustomerAuthMode>(initialMode);
   const [nameInput, setNameInput] = useState('');
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [confirmNewPasswordInput, setConfirmNewPasswordInput] = useState('');
+  const [recoveryCompleted, setRecoveryCompleted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [noticeMsg, setNoticeMsg] = useState('');
 
   const supabaseReady = isSupabaseConfigured();
+
+  useEffect(() => {
+    setMode(initialMode);
+    setErrorMsg('');
+    setNoticeMsg('');
+    if (initialMode !== 'RECOVERY') {
+      setRecoveryCompleted(false);
+    }
+  }, [initialMode, modeNonce]);
 
   const handleGoogle = async () => {
     setErrorMsg('');
@@ -87,13 +112,69 @@ const CustomerAuthPanel: React.FC<CustomerAuthPanelProps> = ({
     }
   };
 
+  const handleRecoverySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    if (newPasswordInput.length < 6) {
+      setErrorMsg('New password must be at least 6 characters.');
+      return;
+    }
+    if (newPasswordInput !== confirmNewPasswordInput) {
+      setErrorMsg('Passwords do not match.');
+      return;
+    }
+
+    setBusy(true);
+    const res = await updateCustomerPassword(newPasswordInput);
+    setBusy(false);
+    if (!res.ok) {
+      setErrorMsg(res.error || 'Unable to update password.');
+      return;
+    }
+
+    setNewPasswordInput('');
+    setConfirmNewPasswordInput('');
+    setRecoveryCompleted(true);
+    setNoticeMsg('Your password has been updated. You can continue using your account.');
+  };
+
+  const handleForgotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    const cleanEmail = emailInput.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setErrorMsg('Please enter a valid email address.');
+      return;
+    }
+
+    setBusy(true);
+    const res = await requestCustomerPasswordReset(cleanEmail);
+    setBusy(false);
+    if (!res.ok) {
+      setErrorMsg(res.error || 'Unable to send password reset email.');
+      return;
+    }
+
+    setNoticeMsg(
+      `Password reset link sent to ${cleanEmail}. Check your inbox and open the link to set a new password.`,
+    );
+  };
+
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
     setNoticeMsg('');
 
     const cleanEmail = emailInput.trim();
-    if (!cleanEmail.includes('@')) {
+    if (mode === 'SIGNUP' && nameInput.trim().length < 2) {
+      setErrorMsg('Please enter your full name (at least 2 characters).');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       setErrorMsg('Please enter a valid email address.');
       return;
     }
@@ -101,8 +182,8 @@ const CustomerAuthPanel: React.FC<CustomerAuthPanelProps> = ({
       setErrorMsg('Password must be at least 6 characters.');
       return;
     }
-    if (mode === 'SIGNUP' && nameInput.trim().length < 2) {
-      setErrorMsg('Please enter your full name.');
+    if (mode === 'SIGNUP' && passwordInput !== confirmPasswordInput) {
+      setErrorMsg('Passwords do not match.');
       return;
     }
 
@@ -114,6 +195,7 @@ const CustomerAuthPanel: React.FC<CustomerAuthPanelProps> = ({
         setErrorMsg(res.error || 'Unable to sign in.');
         return;
       }
+      setPasswordInput('');
       await onAuthSuccess({ name: res.user.name, email: res.user.email });
     } else {
       const res = await signUpCustomerWithPassword(nameInput.trim(), cleanEmail, passwordInput);
@@ -122,8 +204,12 @@ const CustomerAuthPanel: React.FC<CustomerAuthPanelProps> = ({
         setErrorMsg(res.error || 'Unable to create account.');
         return;
       }
+      setPasswordInput('');
+      setConfirmPasswordInput('');
       if (res.needsEmailConfirmation) {
-        setNoticeMsg('Account created! Please check your email inbox to confirm your account, then sign in.');
+        setNoticeMsg(
+          'Account created! Please check your email inbox to confirm your email address, then sign in.',
+        );
         setMode('SIGNIN');
         return;
       }
@@ -133,11 +219,31 @@ const CustomerAuthPanel: React.FC<CustomerAuthPanelProps> = ({
     }
   };
 
+  const headingTitle =
+    mode === 'RECOVERY'
+      ? 'Set New Password'
+      : mode === 'FORGOT'
+        ? 'Reset Your Password'
+        : mode === 'SIGNUP'
+          ? title === 'Sign In to Your Account'
+            ? 'Create Your Account'
+            : title
+          : title === 'Create Your Account'
+            ? 'Sign In to Your Account'
+            : title;
+
+  const headingSubtitle =
+    mode === 'RECOVERY'
+      ? 'Choose and confirm a new password for your AuraX customer account.'
+      : mode === 'FORGOT'
+        ? 'Enter your account email and we will send you a password reset link.'
+        : subtitle;
+
   return (
     <div className="space-y-3">
       <div>
-        <div className="lbl text-[var(--cobalt)]">{title}</div>
-        <p className="text-[12px] text-[var(--muted)] m-0 mt-1">{subtitle}</p>
+        <div className="lbl text-[var(--cobalt)]">{headingTitle}</div>
+        <p className="text-[12px] text-[var(--muted)] m-0 mt-1">{headingSubtitle}</p>
       </div>
 
       {!supabaseReady && (
@@ -158,93 +264,220 @@ const CustomerAuthPanel: React.FC<CustomerAuthPanelProps> = ({
         </div>
       )}
 
-      <button
-        type="button"
-        disabled={!supabaseReady || busy}
-        onClick={() => void handleGoogle()}
-        className={`w-full h-9 lbl border-0 inline-flex items-center justify-center gap-2 transition-colors ${
-          !supabaseReady || busy
-            ? 'bg-[var(--rule-soft)] text-[var(--muted)] cursor-not-allowed'
-            : 'bg-[var(--cobalt)] text-white hover:bg-[var(--ink)] cursor-pointer'
-        }`}
-      >
-        <Cloud className="w-3.5 h-3.5" />
-        <span>{busy ? 'Connecting...' : 'Continue with Google'}</span>
-      </button>
-
-      <div className="flex items-center gap-2 text-[10px] lbl text-[var(--muted)]">
-        <span className="flex-1 h-px bg-[var(--rule-soft)]" />
-        <span>or email</span>
-        <span className="flex-1 h-px bg-[var(--rule-soft)]" />
-      </div>
-
-      <form onSubmit={handleEmailSubmit} className="space-y-2">
-        <div className="grid grid-cols-2 border border-[var(--rule-soft)] bg-[var(--sheet)]">
+      {mode === 'RECOVERY' ? (
+        recoveryCompleted ? (
+          <button
+            type="button"
+            onClick={() => onPasswordRecoveryComplete?.()}
+            className="w-full h-9 bg-[var(--cobalt)] text-white lbl border-0 hover:bg-[var(--ink)] cursor-pointer transition-colors"
+          >
+            Continue to My Account
+          </button>
+        ) : (
+          <form onSubmit={handleRecoverySubmit} className="space-y-2">
+            <input
+              type="password"
+              value={newPasswordInput}
+              onChange={(e) => setNewPasswordInput(e.target.value)}
+              placeholder="New password (min 6 chars)"
+              aria-label="New password"
+              autoComplete="new-password"
+              required
+              minLength={6}
+              className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
+            />
+            <input
+              type="password"
+              value={confirmNewPasswordInput}
+              onChange={(e) => setConfirmNewPasswordInput(e.target.value)}
+              placeholder="Confirm new password"
+              aria-label="Confirm new password"
+              autoComplete="new-password"
+              required
+              minLength={6}
+              className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
+            />
+            <div className="flex items-center gap-2 pt-0.5">
+              <button
+                type="submit"
+                disabled={!supabaseReady || busy}
+                className="flex-1 h-8 bg-[var(--cobalt)] text-white lbl border-0 hover:bg-[var(--ink)] cursor-pointer transition-colors disabled:opacity-60"
+              >
+                {busy ? 'Updating...' : 'Update Password'}
+              </button>
+              {onCancelRecovery && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onCancelRecovery}
+                  className="h-8 px-3 bg-transparent border border-[var(--rule-soft)] text-[var(--ink)] lbl text-[9.5px] hover:border-[var(--ink)] cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+          </form>
+        )
+      ) : mode === 'FORGOT' ? (
+        <form onSubmit={handleForgotSubmit} className="space-y-2">
+          <input
+            type="email"
+            value={emailInput}
+            onChange={(e) => setEmailInput(e.target.value)}
+            placeholder="you@domain.com"
+            aria-label="Account email address"
+            autoComplete="email"
+            required
+            className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={!supabaseReady || busy}
+            className="w-full h-8 bg-[var(--cobalt)] text-white lbl border-0 hover:bg-[var(--ink)] cursor-pointer transition-colors disabled:opacity-60"
+          >
+            {busy ? 'Sending Reset Link...' : 'Send Password Reset Link'}
+          </button>
           <button
             type="button"
             onClick={() => {
               setMode('SIGNIN');
               setErrorMsg('');
+              setNoticeMsg('');
             }}
-            className={`h-7 lbl text-[9.5px] border-0 cursor-pointer ${
-              mode === 'SIGNIN' ? 'bg-[var(--ink)] text-[var(--paper)]' : 'bg-transparent text-[var(--ink)]'
-            }`}
+            className="w-full h-7 bg-transparent border border-[var(--rule-soft)] text-[var(--ink)] lbl text-[9.5px] hover:border-[var(--ink)] cursor-pointer"
           >
-            Sign In
+            Back to Sign In
           </button>
+        </form>
+      ) : (
+        <>
           <button
             type="button"
-            onClick={() => {
-              setMode('SIGNUP');
-              setErrorMsg('');
-            }}
-            className={`h-7 lbl text-[9.5px] border-0 border-l border-[var(--rule-soft)] cursor-pointer ${
-              mode === 'SIGNUP' ? 'bg-[var(--ink)] text-[var(--paper)]' : 'bg-transparent text-[var(--ink)]'
+            disabled={!supabaseReady || busy}
+            onClick={() => void handleGoogle()}
+            className={`w-full h-9 lbl border-0 inline-flex items-center justify-center gap-2 transition-colors ${
+              !supabaseReady || busy
+                ? 'bg-[var(--rule-soft)] text-[var(--muted)] cursor-not-allowed'
+                : 'bg-[var(--cobalt)] text-white hover:bg-[var(--ink)] cursor-pointer'
             }`}
           >
-            Create Account
+            <Cloud className="w-3.5 h-3.5" />
+            <span>{busy ? 'Connecting...' : 'Continue with Google'}</span>
           </button>
-        </div>
 
-        {mode === 'SIGNUP' && (
-          <input
-            type="text"
-            value={nameInput}
-            onChange={(e) => setNameInput(e.target.value)}
-            placeholder="Full name"
-            aria-label="Full name"
-            className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
-          />
-        )}
-        <input
-          type="email"
-          value={emailInput}
-          onChange={(e) => setEmailInput(e.target.value)}
-          placeholder="you@domain.com"
-          aria-label="Email address"
-          className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
-        />
-        <input
-          type="password"
-          value={passwordInput}
-          onChange={(e) => setPasswordInput(e.target.value)}
-          placeholder="Password (min 6 chars)"
-          aria-label="Password"
-          className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
-        />
+          <div className="flex items-center gap-2 text-[10px] lbl text-[var(--muted)]">
+            <span className="flex-1 h-px bg-[var(--rule-soft)]" />
+            <span>or email</span>
+            <span className="flex-1 h-px bg-[var(--rule-soft)]" />
+          </div>
 
-        <button
-          type="submit"
-          disabled={!supabaseReady || busy}
-          className="w-full h-8 bg-[var(--ink)] text-[var(--paper)] lbl border-0 hover:bg-[var(--cobalt)] cursor-pointer transition-colors disabled:opacity-60"
-        >
-          {busy
-            ? 'Please wait...'
-            : mode === 'SIGNIN'
-              ? 'Sign In with Email'
-              : 'Create Customer Account'}
-        </button>
-      </form>
+          <form onSubmit={handleEmailSubmit} className="space-y-2">
+            <div className="grid grid-cols-2 border border-[var(--rule-soft)] bg-[var(--sheet)]">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('SIGNIN');
+                  setErrorMsg('');
+                  setNoticeMsg('');
+                }}
+                className={`h-7 lbl text-[9.5px] border-0 cursor-pointer ${
+                  mode === 'SIGNIN' ? 'bg-[var(--ink)] text-[var(--paper)]' : 'bg-transparent text-[var(--ink)]'
+                }`}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('SIGNUP');
+                  setErrorMsg('');
+                  setNoticeMsg('');
+                }}
+                className={`h-7 lbl text-[9.5px] border-0 border-l border-[var(--rule-soft)] cursor-pointer ${
+                  mode === 'SIGNUP' ? 'bg-[var(--ink)] text-[var(--paper)]' : 'bg-transparent text-[var(--ink)]'
+                }`}
+              >
+                Create Account
+              </button>
+            </div>
+
+            {mode === 'SIGNUP' && (
+              <input
+                type="text"
+                value={nameInput}
+                onChange={(e) => setNameInput(e.target.value)}
+                placeholder="Full name"
+                aria-label="Full name"
+                autoComplete="name"
+                required
+                className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
+              />
+            )}
+            <input
+              type="email"
+              value={emailInput}
+              onChange={(e) => setEmailInput(e.target.value)}
+              placeholder="you@domain.com"
+              aria-label="Email address"
+              autoComplete="email"
+              required
+              className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
+            />
+            <input
+              type="password"
+              value={passwordInput}
+              onChange={(e) => setPasswordInput(e.target.value)}
+              placeholder="Password (min 6 chars)"
+              aria-label="Password"
+              autoComplete={mode === 'SIGNUP' ? 'new-password' : 'current-password'}
+              required
+              minLength={6}
+              className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
+            />
+            {mode === 'SIGNUP' && (
+              <input
+                type="password"
+                value={confirmPasswordInput}
+                onChange={(e) => setConfirmPasswordInput(e.target.value)}
+                placeholder="Confirm password"
+                aria-label="Confirm password"
+                autoComplete="new-password"
+                required
+                minLength={6}
+                className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
+              />
+            )}
+
+            {mode === 'SIGNIN' && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('FORGOT');
+                    setErrorMsg('');
+                    setNoticeMsg('');
+                  }}
+                  className="bg-transparent border-0 p-0 text-[11px] text-[var(--cobalt)] hover:underline cursor-pointer"
+                >
+                  Forgot Password?
+                </button>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={!supabaseReady || busy}
+              className="w-full h-8 bg-[var(--ink)] text-[var(--paper)] lbl border-0 hover:bg-[var(--cobalt)] cursor-pointer transition-colors disabled:opacity-60"
+            >
+              {busy
+                ? 'Please wait...'
+                : mode === 'SIGNIN'
+                  ? 'Sign In with Email'
+                  : 'Create Customer Account'}
+            </button>
+          </form>
+        </>
+      )}
     </div>
   );
 };
@@ -1017,6 +1250,9 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
 interface LibraryDrawerProps {
   open: boolean;
   initialTab?: 'LIBRARY' | 'ORDERS';
+  initialAuthMode?: CustomerAuthMode;
+  authModeNonce?: number;
+  passwordRecoveryActive?: boolean;
   user: CustomerUser | null;
   library: OwnedEdition[];
   orders: OrderRecord[];
@@ -1025,6 +1261,8 @@ interface LibraryDrawerProps {
   products: Product[];
   onClose: () => void;
   onCustomerAuthSuccess: (user: CustomerUser) => Promise<void> | void;
+  onPasswordRecoveryComplete?: () => void;
+  onCancelPasswordRecovery?: () => void;
   onSignOut: () => Promise<void> | void;
   onRefreshOrders: () => Promise<void>;
   onDownloadOwned: (edition: OwnedEdition) => Promise<{
@@ -1037,6 +1275,9 @@ interface LibraryDrawerProps {
 export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   open,
   initialTab = 'LIBRARY',
+  initialAuthMode = 'SIGNIN',
+  authModeNonce = 0,
+  passwordRecoveryActive = false,
   user,
   library,
   orders,
@@ -1044,6 +1285,8 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   ordersError = null,
   onClose,
   onCustomerAuthSuccess,
+  onPasswordRecoveryComplete,
+  onCancelPasswordRecovery,
   onSignOut,
   onRefreshOrders,
   onDownloadOwned,
@@ -1106,7 +1349,18 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
 
       {/* Customer Account Section */}
       <div className="px-4 sm:px-6 py-4 border-b border-[var(--rule-soft)] bg-[var(--paper)]">
-        {user ? (
+        {passwordRecoveryActive ? (
+          <CustomerAuthPanel
+            returnDrawer="LIBRARY"
+            initialMode="RECOVERY"
+            modeNonce={authModeNonce}
+            title="Set New Password"
+            subtitle="Choose and confirm a new password for your AuraX customer account."
+            onAuthSuccess={onCustomerAuthSuccess}
+            onPasswordRecoveryComplete={onPasswordRecoveryComplete}
+            onCancelRecovery={onCancelPasswordRecovery}
+          />
+        ) : user ? (
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-8 h-8 border border-[var(--cobalt)] text-[var(--cobalt)] flex items-center justify-center shrink-0">
@@ -1141,7 +1395,9 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
         ) : (
           <CustomerAuthPanel
             returnDrawer="LIBRARY"
-            title="Sign In to Your Account"
+            initialMode={initialAuthMode}
+            modeNonce={authModeNonce}
+            title={initialAuthMode === 'SIGNUP' ? 'Create Your Account' : 'Sign In to Your Account'}
             subtitle="Access your orders, payment receipts, and protected downloads."
             onAuthSuccess={onCustomerAuthSuccess}
           />

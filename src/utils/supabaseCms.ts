@@ -1,4 +1,9 @@
-import { createClient, type Session, type SupabaseClient } from '@supabase/supabase-js';
+import {
+  createClient,
+  type AuthChangeEvent,
+  type Session,
+  type SupabaseClient,
+} from '@supabase/supabase-js';
 import {
   DEFAULT_FAQS,
   DEFAULT_PRODUCTS,
@@ -119,6 +124,7 @@ export function isSupabaseConfigured(): boolean {
 export interface OAuthCallbackInspection {
   hasCallbackParams: boolean;
   wantsAdminDrawer: boolean;
+  isPasswordRecovery: boolean;
   oauthError: string | null;
 }
 
@@ -128,6 +134,7 @@ const PENDING_CUSTOMER_RETURN_KEY = 'aurax_pending_customer_drawer';
 const OAUTH_QUERY_PARAMS = [
   'code',
   'state',
+  'type',
   'error',
   'error_code',
   'error_description',
@@ -140,6 +147,7 @@ const OAUTH_HASH_PARAMS = [
   'expires_in',
   'expires_at',
   'token_type',
+  'type',
   'provider_token',
   'provider_refresh_token',
   'error',
@@ -154,7 +162,12 @@ export function getOAuthRedirectUrl(): string {
 
 export function inspectUrlOAuthAndAdminTrigger(): OAuthCallbackInspection {
   if (typeof window === 'undefined') {
-    return { hasCallbackParams: false, wantsAdminDrawer: false, oauthError: null };
+    return {
+      hasCallbackParams: false,
+      wantsAdminDrawer: false,
+      isPasswordRecovery: false,
+      oauthError: null,
+    };
   }
 
   const searchParams = new URLSearchParams(window.location.search);
@@ -164,10 +177,15 @@ export function inspectUrlOAuthAndAdminTrigger(): OAuthCallbackInspection {
   const hashIsParams = rawHash.includes('=');
   const hashParams = new URLSearchParams(hashIsParams ? rawHash : '');
 
+  const isPasswordRecovery =
+    searchParams.get('type') === 'recovery' ||
+    hashParams.get('type') === 'recovery';
+
   const hasCallbackParams =
     searchParams.has('code') ||
     searchParams.has('error') ||
     searchParams.has('error_description') ||
+    isPasswordRecovery ||
     hashParams.has('access_token') ||
     hashParams.has('refresh_token') ||
     hashParams.has('error') ||
@@ -186,10 +204,10 @@ export function inspectUrlOAuthAndAdminTrigger(): OAuthCallbackInspection {
   let oauthError: string | null = null;
   if (errorDesc || errorCode) {
     const formatted = (errorDesc || errorCode || '').replace(/\+/g, ' ').trim();
-    oauthError = `Google sign-in failed: ${formatted}`;
+    oauthError = `Authentication failed: ${formatted}`;
   }
 
-  return { hasCallbackParams, wantsAdminDrawer, oauthError };
+  return { hasCallbackParams, wantsAdminDrawer, isPasswordRecovery, oauthError };
 }
 
 export function clearUrlOAuthAndAdminParams(): void {
@@ -304,7 +322,12 @@ export async function verifySupabaseAdminAccess(): Promise<AdminAuthResult> {
     try {
       const { data: sessionData, error: sessionError } = await client.auth.getSession();
 
-      if (urlInspection.hasCallbackParams || urlInspection.wantsAdminDrawer) {
+      // Clear callback/admin URL params only after getSession() finishes PKCE/recovery processing
+      if (
+        (urlInspection.hasCallbackParams &&
+          (!urlInspection.isPasswordRecovery || Boolean(sessionData.session))) ||
+        urlInspection.wantsAdminDrawer
+      ) {
         clearUrlOAuthAndAdminParams();
       }
 
@@ -375,12 +398,12 @@ export async function verifySupabaseAdminAccess(): Promise<AdminAuthResult> {
 }
 
 export function onSupabaseAuthStateChange(
-  callback: () => void,
+  callback: (event: AuthChangeEvent, session: Session | null) => void,
 ): () => void {
   const client = getSupabaseClient();
   if (!client) return () => {};
-  const { data } = client.auth.onAuthStateChange(() => {
-    callback();
+  const { data } = client.auth.onAuthStateChange((event, session) => {
+    callback(event, session);
   });
   return () => {
     data.subscription.unsubscribe();
@@ -542,6 +565,45 @@ export async function signUpCustomerWithPassword(
     };
   }
   return { ok: false, error: 'Unable to create account.' };
+}
+
+export async function requestCustomerPasswordReset(
+  email: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const configErr = getSupabaseConfigError();
+  if (configErr) return { ok: false, error: configErr };
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase client is unavailable.' };
+  const cleanEmail = email.trim();
+  if (!cleanEmail) return { ok: false, error: 'Please enter your email address.' };
+  setPendingAdminOAuthFlag(false);
+  const redirectTo = getOAuthRedirectUrl();
+  const { error } = await client.auth.resetPasswordForEmail(cleanEmail, {
+    redirectTo: redirectTo || undefined,
+  });
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+  return { ok: true };
+}
+
+export async function updateCustomerPassword(
+  newPassword: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const configErr = getSupabaseConfigError();
+  if (configErr) return { ok: false, error: configErr };
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase client is unavailable.' };
+  if (newPassword.length < 6) {
+    return { ok: false, error: 'Password must be at least 6 characters.' };
+  }
+  const { error } = await client.auth.updateUser({
+    password: newPassword,
+  });
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+  return { ok: true };
 }
 
 export async function getAuthenticatedCustomerProfile(): Promise<{

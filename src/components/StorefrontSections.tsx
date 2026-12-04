@@ -32,7 +32,7 @@ import {
   getEffectivePriceUsd,
 } from '../data/products';
 import { HomepageInsightsConfig } from '../data/insights';
-import { OwnedEdition } from '../utils/storage';
+import { CustomerUser, OwnedEdition } from '../utils/storage';
 import { ProductTextures } from '../utils/textures';
 import { EditTarget, EditableWrapper } from './EditableOverlay';
 
@@ -87,6 +87,7 @@ interface StorefrontSectionsProps {
   faqs: FaqItem[];
   editMode?: boolean;
   isAdmin?: boolean;
+  user?: CustomerUser | null;
   onEditTarget?: (target: EditTarget) => void;
   onInspect: (productId: string, originRect: DOMRect | null) => void;
   onFocusOnShelf: (productId: string) => void;
@@ -102,6 +103,9 @@ interface StorefrontSectionsProps {
   onNavigateSection?: (sectionId: string) => void;
   onOpenWishlist: () => void;
   onOpenLibrary: () => void;
+  onOpenOrders?: () => void;
+  onOpenAuth?: (mode: 'SIGNIN' | 'SIGNUP') => void;
+  onSignOut?: () => void;
   onOpenBag: () => void;
   onOpenAdmin: () => void;
 }
@@ -121,6 +125,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
   faqs,
   editMode = false,
   isAdmin = false,
+  user = null,
   onEditTarget,
   onInspect,
   onFocusOnShelf,
@@ -131,6 +136,9 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
   onNavigateSection,
   onOpenWishlist,
   onOpenLibrary,
+  onOpenOrders,
+  onOpenAuth,
+  onSignOut,
   onOpenBag,
   onOpenAdmin,
 }) => {
@@ -2025,11 +2033,47 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
             </nav>
 
             <div className="flex flex-wrap items-center gap-2.5">
+              {user ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => (onOpenOrders ? onOpenOrders() : onOpenLibrary())}
+                    className="box lbl"
+                  >
+                    My Orders
+                  </button>
+                  <button type="button" onClick={onOpenLibrary} className="box lbl">
+                    My Library
+                  </button>
+                  {onSignOut && (
+                    <button type="button" onClick={onSignOut} className="box lbl">
+                      Log Out
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => (onOpenAuth ? onOpenAuth('SIGNIN') : onOpenLibrary())}
+                    className="auth-btn-secondary auth-btn-footer"
+                  >
+                    Login
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => (onOpenAuth ? onOpenAuth('SIGNUP') : onOpenLibrary())}
+                    className="auth-btn-primary auth-btn-footer"
+                  >
+                    Sign Up
+                  </button>
+                  <button type="button" onClick={onOpenLibrary} className="box lbl">
+                    My Library
+                  </button>
+                </>
+              )}
               <button type="button" onClick={onOpenWishlist} className="box lbl">
                 Wishlist ({wishlist.length})
-              </button>
-              <button type="button" onClick={onOpenLibrary} className="box lbl">
-                My Library
               </button>
               <button
                 type="button"

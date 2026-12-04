@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, ArrowLeft, BookOpen, CheckCircle2, Menu, Pencil, X } from 'lucide-react';
+import { AlertCircle, ArrowLeft, BookOpen, CheckCircle2, LogOut, Menu, Pencil, User, X } from 'lucide-react';
 import { ShelfHero } from './components/ShelfHero';
 import { DetailSheet } from './components/DetailSheet';
 import { StorefrontSections } from './components/StorefrontSections';
 import {
   BagDrawer,
+  type CustomerAuthMode,
   LibraryDrawer,
   WishlistDrawer,
 } from './components/Drawers';
@@ -95,6 +96,9 @@ export default function App() {
   const returnToAdminAfterPreviewRef = useRef(false);
   const [drawer, setDrawer] = useState<ActiveDrawer>('NONE');
   const [libraryInitialTab, setLibraryInitialTab] = useState<'LIBRARY' | 'ORDERS'>('LIBRARY');
+  const [libraryAuthMode, setLibraryAuthMode] = useState<CustomerAuthMode>('SIGNIN');
+  const [libraryAuthNonce, setLibraryAuthNonce] = useState(0);
+  const [passwordRecoveryActive, setPasswordRecoveryActive] = useState(false);
   const [ordersLoading, setOrdersLoading] = useState(false);
   const [ordersError, setOrdersError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
@@ -186,13 +190,18 @@ export default function App() {
     return result;
   }, []);
 
-  // Verify Supabase session, DB is_admin(), and customer orders
+  // Verify Supabase session, DB is_admin(), password recovery events, and customer orders
   useEffect(() => {
     const urlTrigger = inspectUrlOAuthAndAdminTrigger();
     const pendingAdminOAuth = consumePendingAdminOAuthFlag();
     const pendingCustomerDrawer = consumePendingCustomerDrawerFlag();
 
-    if (
+    if (urlTrigger.isPasswordRecovery) {
+      setPasswordRecoveryActive(true);
+      setLibraryAuthMode('RECOVERY');
+      setLibraryAuthNonce((n) => n + 1);
+      setDrawer('LIBRARY');
+    } else if (
       urlTrigger.wantsAdminDrawer ||
       (urlTrigger.hasCallbackParams && pendingAdminOAuth) ||
       pendingAdminOAuth
@@ -202,15 +211,27 @@ export default function App() {
       setDrawer(pendingCustomerDrawer);
     }
 
-    void refreshAdminAuth();
-    void syncCustomerSessionAndOrders();
+    if (urlTrigger.oauthError && !pendingAdminOAuth && !urlTrigger.wantsAdminDrawer) {
+      showToast(urlTrigger.oauthError, 'error');
+    }
 
-    const unsubscribe = onSupabaseAuthStateChange(() => {
+    const unsubscribe = onSupabaseAuthStateChange((event) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setPasswordRecoveryActive(true);
+        setLibraryAuthMode('RECOVERY');
+        setLibraryAuthNonce((n) => n + 1);
+        setLibraryInitialTab('LIBRARY');
+        setDrawer('LIBRARY');
+      }
       void refreshAdminAuth();
       void syncCustomerSessionAndOrders();
     });
+
+    void refreshAdminAuth();
+    void syncCustomerSessionAndOrders();
+
     return unsubscribe;
-  }, [refreshAdminAuth, syncCustomerSessionAndOrders]);
+  }, [refreshAdminAuth, showToast, syncCustomerSessionAndOrders]);
 
   const loadRemoteCms = useCallback(async () => {
     setCmsStatus((prev) => ({ ...prev, loading: true, error: null }));
@@ -597,8 +618,17 @@ export default function App() {
     [showToast],
   );
 
+  const openCustomerAuth = useCallback((mode: 'SIGNIN' | 'SIGNUP') => {
+    setPasswordRecoveryActive(false);
+    setLibraryAuthMode(mode);
+    setLibraryAuthNonce((n) => n + 1);
+    setLibraryInitialTab('LIBRARY');
+    setDrawer('LIBRARY');
+  }, []);
+
   const handleCustomerAuthSuccess = useCallback(
     async (user: CustomerUser) => {
+      setPasswordRecoveryActive(false);
       setStore((prev) => ({ ...prev, user }));
       await syncCustomerSessionAndOrders();
     },
@@ -607,6 +637,7 @@ export default function App() {
 
   const handleSignOut = useCallback(async () => {
     await signOutSupabase();
+    setPasswordRecoveryActive(false);
     setEditMode(false);
     setEditTarget(null);
     setStore((prev) => ({
@@ -616,7 +647,8 @@ export default function App() {
       library: [],
     }));
     await refreshAdminAuth();
-  }, [refreshAdminAuth]);
+    showToast('Signed out.');
+  }, [refreshAdminAuth, showToast]);
 
   const handleSubmitSupportTicket = useCallback(
     (ticket: { name: string; email: string; topic: string; message: string }) => {
@@ -1013,6 +1045,42 @@ export default function App() {
             Cart ({bagCount})
           </button>
 
+          <div className="auth-cta-group desktop-auth-btn">
+            {store.user ? (
+              <button
+                type="button"
+                className={`auth-btn-account ${drawer === 'LIBRARY' ? 'is-active' : ''}`}
+                onClick={() => {
+                  setLibraryInitialTab('LIBRARY');
+                  setDrawer('LIBRARY');
+                }}
+                title={`${store.user.name} (${store.user.email})`}
+              >
+                <User className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span className="max-w-[92px] truncate">
+                  {store.user.name.split(/\s+/)[0] || 'Account'}
+                </span>
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="auth-btn-secondary"
+                  onClick={() => openCustomerAuth('SIGNIN')}
+                >
+                  Login
+                </button>
+                <button
+                  type="button"
+                  className="auth-btn-primary"
+                  onClick={() => openCustomerAuth('SIGNUP')}
+                >
+                  Sign Up
+                </button>
+              </>
+            )}
+          </div>
+
           {!adminAuth.checking && adminAuth.isAdmin && (
             <button
               type="button"
@@ -1117,6 +1185,7 @@ export default function App() {
               faqs={store.faqs}
               editMode={editMode && adminAuth.isAdmin}
               isAdmin={!adminAuth.checking && adminAuth.isAdmin}
+              user={store.user}
               onEditTarget={setEditTarget}
               onInspect={handleInspect}
               onFocusOnShelf={handleFocusOnShelf}
@@ -1130,6 +1199,12 @@ export default function App() {
                 setLibraryInitialTab('LIBRARY');
                 setDrawer('LIBRARY');
               }}
+              onOpenOrders={() => {
+                setLibraryInitialTab('ORDERS');
+                setDrawer('LIBRARY');
+              }}
+              onOpenAuth={openCustomerAuth}
+              onSignOut={() => void handleSignOut()}
               onOpenBag={() => setDrawer('BAG')}
               onOpenAdmin={() => setDrawer('ADMIN')}
             />
@@ -1220,6 +1295,57 @@ export default function App() {
           ))}
 
           <div className="pt-4 mt-4 border-t border-[var(--rule-soft)] space-y-2">
+            {store.user ? (
+              <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2.5">
+                <div className="flex items-center gap-2 min-w-0">
+                  <User className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium truncate">{store.user.name}</div>
+                    <div className="text-[11px] text-[var(--muted)] truncate">{store.user.email}</div>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLibraryInitialTab('ORDERS');
+                      setDrawer('LIBRARY');
+                    }}
+                    className="h-8 px-2 border border-[var(--rule-soft)] bg-[var(--sheet)] text-[var(--ink)] lbl text-[9.5px] cursor-pointer hover:border-[var(--ink)]"
+                  >
+                    My Orders
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDrawer('NONE');
+                      void handleSignOut();
+                    }}
+                    className="h-8 px-2 border border-[var(--rule-soft)] bg-transparent text-[var(--ink)] lbl text-[9.5px] inline-flex items-center justify-center gap-1 cursor-pointer hover:border-[var(--vermilion)] hover:text-[var(--vermilion)]"
+                  >
+                    <LogOut className="w-3 h-3" />
+                    <span>Sign Out</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => openCustomerAuth('SIGNIN')}
+                  className="auth-btn-secondary auth-btn-drawer"
+                >
+                  Login
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openCustomerAuth('SIGNUP')}
+                  className="auth-btn-primary auth-btn-drawer"
+                >
+                  Sign Up
+                </button>
+              </div>
+            )}
             <button
               type="button"
               onClick={() => setDrawer('WISHLIST')}
@@ -1295,6 +1421,9 @@ export default function App() {
       <LibraryDrawer
         open={drawer === 'LIBRARY'}
         initialTab={libraryInitialTab}
+        initialAuthMode={libraryAuthMode}
+        authModeNonce={libraryAuthNonce}
+        passwordRecoveryActive={passwordRecoveryActive}
         user={store.user}
         library={store.library}
         orders={store.orders}
@@ -1303,6 +1432,16 @@ export default function App() {
         products={store.products}
         onClose={() => setDrawer('NONE')}
         onCustomerAuthSuccess={handleCustomerAuthSuccess}
+        onPasswordRecoveryComplete={() => {
+          setPasswordRecoveryActive(false);
+          setLibraryAuthMode('SIGNIN');
+          void syncCustomerSessionAndOrders();
+          showToast('Password updated successfully.');
+        }}
+        onCancelPasswordRecovery={() => {
+          setPasswordRecoveryActive(false);
+          setLibraryAuthMode('SIGNIN');
+        }}
         onSignOut={handleSignOut}
         onRefreshOrders={syncCustomerSessionAndOrders}
         onDownloadOwned={handleDownloadOwned}

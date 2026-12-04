@@ -1072,7 +1072,9 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
         aria-label="Inspect edition details"
         onClick={handlePlayClick}
       >
-        <Eye className="w-4 h-4" strokeWidth={1.6} />
+        <span className="play-inner">
+          <Eye className="w-4 h-4" strokeWidth={1.6} />
+        </span>
       </button>
 
       {/* Previous / Next Shelf Arrows */}
