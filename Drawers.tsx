@@ -1,0 +1,1634 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  Clock,
+  Cloud,
+  Copy,
+  Download,
+  ExternalLink,
+  Heart,
+  Lock,
+  LogOut,
+  Minus,
+  Plus,
+  RefreshCw,
+  ShoppingBag,
+  Trash2,
+  User,
+  X,
+  XCircle,
+} from 'lucide-react';
+import {
+  Currency,
+  Product,
+  formatPrice,
+  getEffectivePriceUsd,
+} from '../data/products';
+import { CustomerUser, OrderRecord, OrderStatus, OwnedEdition } from '../utils/storage';
+import { ProductTextures } from '../utils/textures';
+import {
+  isSupabaseConfigured,
+  requestCustomerPasswordReset,
+  signInCustomerGoogle,
+  signInCustomerWithPassword,
+  signUpCustomerWithPassword,
+  updateCustomerPassword,
+} from '../utils/supabaseCms';
+import { formatInrAmount } from '../utils/supabaseOrders';
+
+function getOrderStatusBadgeClasses(status: OrderStatus): string {
+  switch (status) {
+    case 'Paid':
+    case 'Fulfilled':
+      return 'bg-[#173A2B] text-[#E9F7EF] border-[#173A2B]';
+    case 'Failed':
+    case 'Rejected':
+      return 'bg-[var(--vermilion)] text-white border-[var(--vermilion)]';
+    case 'Refunded':
+      return 'bg-[var(--ink)] text-[var(--paper)] border-[var(--ink)]';
+    case 'Pending':
+    default:
+      return 'bg-[var(--sheet)] text-[var(--cobalt)] border-[var(--cobalt)]';
+  }
+}
+
+export type CustomerAuthMode = 'SIGNIN' | 'SIGNUP' | 'FORGOT' | 'RECOVERY';
+
+interface CustomerAuthPanelProps {
+  returnDrawer: 'BAG' | 'LIBRARY';
+  initialMode?: CustomerAuthMode;
+  modeNonce?: number;
+  title: string;
+  subtitle: string;
+  onAuthSuccess: (user: CustomerUser) => Promise<void> | void;
+  onPasswordRecoveryComplete?: () => void;
+  onCancelRecovery?: () => void;
+}
+
+const CustomerAuthPanel: React.FC<CustomerAuthPanelProps> = ({
+  returnDrawer,
+  initialMode = 'SIGNIN',
+  modeNonce = 0,
+  title,
+  subtitle,
+  onAuthSuccess,
+  onPasswordRecoveryComplete,
+  onCancelRecovery,
+}) => {
+  const [mode, setMode] = useState<CustomerAuthMode>(initialMode);
+  const [nameInput, setNameInput] = useState('');
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [confirmNewPasswordInput, setConfirmNewPasswordInput] = useState('');
+  const [recoveryCompleted, setRecoveryCompleted] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [noticeMsg, setNoticeMsg] = useState('');
+
+  const supabaseReady = isSupabaseConfigured();
+
+  useEffect(() => {
+    setMode(initialMode);
+    setErrorMsg('');
+    setNoticeMsg('');
+    if (initialMode !== 'RECOVERY') {
+      setRecoveryCompleted(false);
+    }
+  }, [initialMode, modeNonce]);
+
+  const handleGoogle = async () => {
+    setErrorMsg('');
+    setNoticeMsg('');
+    setBusy(true);
+    const res = await signInCustomerGoogle(returnDrawer);
+    if (!res.ok) {
+      setErrorMsg(res.error || 'Google sign-in failed.');
+      setBusy(false);
+    }
+  };
+
+  const handleRecoverySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    if (newPasswordInput.length < 6) {
+      setErrorMsg('New password must be at least 6 characters.');
+      return;
+    }
+    if (newPasswordInput !== confirmNewPasswordInput) {
+      setErrorMsg('Passwords do not match.');
+      return;
+    }
+
+    setBusy(true);
+    const res = await updateCustomerPassword(newPasswordInput);
+    setBusy(false);
+    if (!res.ok) {
+      setErrorMsg(res.error || 'Unable to update password.');
+      return;
+    }
+
+    setNewPasswordInput('');
+    setConfirmNewPasswordInput('');
+    setRecoveryCompleted(true);
+    setNoticeMsg('Your password has been updated. You can continue using your account.');
+  };
+
+  const handleForgotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    const cleanEmail = emailInput.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setErrorMsg('Please enter a valid email address.');
+      return;
+    }
+
+    setBusy(true);
+    const res = await requestCustomerPasswordReset(cleanEmail);
+    setBusy(false);
+    if (!res.ok) {
+      setErrorMsg(res.error || 'Unable to send password reset email.');
+      return;
+    }
+
+    setNoticeMsg(
+      `Password reset link sent to ${cleanEmail}. Check your inbox and open the link to set a new password.`,
+    );
+  };
+
+  const handleEmailSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    const cleanEmail = emailInput.trim();
+    if (mode === 'SIGNUP' && nameInput.trim().length < 2) {
+      setErrorMsg('Please enter your full name (at least 2 characters).');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setErrorMsg('Please enter a valid email address.');
+      return;
+    }
+    if (passwordInput.length < 6) {
+      setErrorMsg('Password must be at least 6 characters.');
+      return;
+    }
+    if (mode === 'SIGNUP' && passwordInput !== confirmPasswordInput) {
+      setErrorMsg('Passwords do not match.');
+      return;
+    }
+
+    setBusy(true);
+    if (mode === 'SIGNIN') {
+      const res = await signInCustomerWithPassword(cleanEmail, passwordInput);
+      setBusy(false);
+      if (!res.ok || !res.user) {
+        setErrorMsg(res.error || 'Unable to sign in.');
+        return;
+      }
+      setPasswordInput('');
+      await onAuthSuccess({ name: res.user.name, email: res.user.email });
+    } else {
+      const res = await signUpCustomerWithPassword(nameInput.trim(), cleanEmail, passwordInput);
+      setBusy(false);
+      if (!res.ok) {
+        setErrorMsg(res.error || 'Unable to create account.');
+        return;
+      }
+      setPasswordInput('');
+      setConfirmPasswordInput('');
+      if (res.needsEmailConfirmation) {
+        setNoticeMsg(
+          'Account created! Please check your email inbox to confirm your email address, then sign in.',
+        );
+        setMode('SIGNIN');
+        return;
+      }
+      if (res.user) {
+        await onAuthSuccess({ name: res.user.name, email: res.user.email });
+      }
+    }
+  };
+
+  const headingTitle =
+    mode === 'RECOVERY'
+      ? 'Set New Password'
+      : mode === 'FORGOT'
+        ? 'Reset Your Password'
+        : mode === 'SIGNUP'
+          ? title === 'Sign In to Your Account'
+            ? 'Create Your Account'
+            : title
+          : title === 'Create Your Account'
+            ? 'Sign In to Your Account'
+            : title;
+
+  const headingSubtitle =
+    mode === 'RECOVERY'
+      ? 'Choose and confirm a new password for your AuraX customer account.'
+      : mode === 'FORGOT'
+        ? 'Enter your account email and we will send you a password reset link.'
+        : subtitle;
+
+  return (
+    <div className="space-y-3">
+      <div>
+        <div className="lbl text-[var(--cobalt)]">{headingTitle}</div>
+        <p className="text-[12px] text-[var(--muted)] m-0 mt-1">{headingSubtitle}</p>
+      </div>
+
+      {!supabaseReady && (
+        <div className="p-2.5 bg-[var(--sheet)] border border-[var(--vermilion)] text-[11.5px] text-[var(--vermilion)]">
+          Supabase environment variables are required for customer authentication.
+        </div>
+      )}
+
+      {errorMsg && (
+        <div role="alert" className="p-2.5 bg-[var(--sheet)] border border-[var(--vermilion)] text-[11.5px] text-[var(--vermilion)]">
+          {errorMsg}
+        </div>
+      )}
+
+      {noticeMsg && (
+        <div role="status" className="p-2.5 bg-[var(--sheet)] border border-[var(--cobalt)] text-[11.5px] text-[var(--cobalt)]">
+          {noticeMsg}
+        </div>
+      )}
+
+      {mode === 'RECOVERY' ? (
+        recoveryCompleted ? (
+          <button
+            type="button"
+            onClick={() => onPasswordRecoveryComplete?.()}
+            className="w-full h-9 bg-[var(--cobalt)] text-white lbl border-0 hover:bg-[var(--ink)] cursor-pointer transition-colors"
+          >
+            Continue to My Account
+          </button>
+        ) : (
+          <form onSubmit={handleRecoverySubmit} className="space-y-2">
+            <input
+              type="password"
+              value={newPasswordInput}
+              onChange={(e) => setNewPasswordInput(e.target.value)}
+              placeholder="New password (min 6 chars)"
+              aria-label="New password"
+              autoComplete="new-password"
+              required
+              minLength={6}
+              className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
+            />
+            <input
+              type="password"
+              value={confirmNewPasswordInput}
+              onChange={(e) => setConfirmNewPasswordInput(e.target.value)}
+              placeholder="Confirm new password"
+              aria-label="Confirm new password"
+              autoComplete="new-password"
+              required
+              minLength={6}
+              className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
+            />
+            <div className="flex items-center gap-2 pt-0.5">
+              <button
+                type="submit"
+                disabled={!supabaseReady || busy}
+                className="flex-1 h-8 bg-[var(--cobalt)] text-white lbl border-0 hover:bg-[var(--ink)] cursor-pointer transition-colors disabled:opacity-60"
+              >
+                {busy ? 'Updating...' : 'Update Password'}
+              </button>
+              {onCancelRecovery && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onCancelRecovery}
+                  className="h-8 px-3 bg-transparent border border-[var(--rule-soft)] text-[var(--ink)] lbl text-[9.5px] hover:border-[var(--ink)] cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+          </form>
+        )
+      ) : mode === 'FORGOT' ? (
+        <form onSubmit={handleForgotSubmit} className="space-y-2">
+          <input
+            type="email"
+            value={emailInput}
+            onChange={(e) => setEmailInput(e.target.value)}
+            placeholder="you@domain.com"
+            aria-label="Account email address"
+            autoComplete="email"
+            required
+            className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={!supabaseReady || busy}
+            className="w-full h-8 bg-[var(--cobalt)] text-white lbl border-0 hover:bg-[var(--ink)] cursor-pointer transition-colors disabled:opacity-60"
+          >
+            {busy ? 'Sending Reset Link...' : 'Send Password Reset Link'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMode('SIGNIN');
+              setErrorMsg('');
+              setNoticeMsg('');
+            }}
+            className="w-full h-7 bg-transparent border border-[var(--rule-soft)] text-[var(--ink)] lbl text-[9.5px] hover:border-[var(--ink)] cursor-pointer"
+          >
+            Back to Sign In
+          </button>
+        </form>
+      ) : (
+        <>
+          <button
+            type="button"
+            disabled={!supabaseReady || busy}
+            onClick={() => void handleGoogle()}
+            className={`w-full h-9 lbl border-0 inline-flex items-center justify-center gap-2 transition-colors ${
+              !supabaseReady || busy
+                ? 'bg-[var(--rule-soft)] text-[var(--muted)] cursor-not-allowed'
+                : 'bg-[var(--cobalt)] text-white hover:bg-[var(--ink)] cursor-pointer'
+            }`}
+          >
+            <Cloud className="w-3.5 h-3.5" />
+            <span>{busy ? 'Connecting...' : 'Continue with Google'}</span>
+          </button>
+
+          <div className="flex items-center gap-2 text-[10px] lbl text-[var(--muted)]">
+            <span className="flex-1 h-px bg-[var(--rule-soft)]" />
+            <span>or email</span>
+            <span className="flex-1 h-px bg-[var(--rule-soft)]" />
+          </div>
+
+          <form onSubmit={handleEmailSubmit} className="space-y-2">
+            <div className="grid grid-cols-2 border border-[var(--rule-soft)] bg-[var(--sheet)]">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('SIGNIN');
+                  setErrorMsg('');
+                  setNoticeMsg('');
+                }}
+                className={`h-7 lbl text-[9.5px] border-0 cursor-pointer ${
+                  mode === 'SIGNIN' ? 'bg-[var(--ink)] text-[var(--paper)]' : 'bg-transparent text-[var(--ink)]'
+                }`}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('SIGNUP');
+                  setErrorMsg('');
+                  setNoticeMsg('');
+                }}
+                className={`h-7 lbl text-[9.5px] border-0 border-l border-[var(--rule-soft)] cursor-pointer ${
+                  mode === 'SIGNUP' ? 'bg-[var(--ink)] text-[var(--paper)]' : 'bg-transparent text-[var(--ink)]'
+                }`}
+              >
+                Create Account
+              </button>
+            </div>
+
+            {mode === 'SIGNUP' && (
+              <input
+                type="text"
+                value={nameInput}
+                onChange={(e) => setNameInput(e.target.value)}
+                placeholder="Full name"
+                aria-label="Full name"
+                autoComplete="name"
+                required
+                className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
+              />
+            )}
+            <input
+              type="email"
+              value={emailInput}
+              onChange={(e) => setEmailInput(e.target.value)}
+              placeholder="you@domain.com"
+              aria-label="Email address"
+              autoComplete="email"
+              required
+              className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
+            />
+            <input
+              type="password"
+              value={passwordInput}
+              onChange={(e) => setPasswordInput(e.target.value)}
+              placeholder="Password (min 6 chars)"
+              aria-label="Password"
+              autoComplete={mode === 'SIGNUP' ? 'new-password' : 'current-password'}
+              required
+              minLength={6}
+              className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
+            />
+            {mode === 'SIGNUP' && (
+              <input
+                type="password"
+                value={confirmPasswordInput}
+                onChange={(e) => setConfirmPasswordInput(e.target.value)}
+                placeholder="Confirm password"
+                aria-label="Confirm password"
+                autoComplete="new-password"
+                required
+                minLength={6}
+                className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] focus:border-[var(--cobalt)] focus:outline-none"
+              />
+            )}
+
+            {mode === 'SIGNIN' && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('FORGOT');
+                    setErrorMsg('');
+                    setNoticeMsg('');
+                  }}
+                  className="bg-transparent border-0 p-0 text-[11px] text-[var(--cobalt)] hover:underline cursor-pointer"
+                >
+                  Forgot Password?
+                </button>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={!supabaseReady || busy}
+              className="w-full h-8 bg-[var(--ink)] text-[var(--paper)] lbl border-0 hover:bg-[var(--cobalt)] cursor-pointer transition-colors disabled:opacity-60"
+            >
+              {busy
+                ? 'Please wait...'
+                : mode === 'SIGNIN'
+                  ? 'Sign In with Email'
+                  : 'Create Customer Account'}
+            </button>
+          </form>
+        </>
+      )}
+    </div>
+  );
+};
+
+interface WishlistDrawerProps {
+  open: boolean;
+  products: Product[];
+  textures: Record<string, ProductTextures>;
+  currency: Currency;
+  wishlist: string[];
+  onClose: () => void;
+  onRemoveFromWishlist: (productId: string) => void;
+  onMoveToCart: (productId: string) => void;
+  onInspectProduct: (productId: string) => void;
+}
+
+export const WishlistDrawer: React.FC<WishlistDrawerProps> = ({
+  open,
+  products,
+  textures,
+  currency,
+  wishlist,
+  onClose,
+  onRemoveFromWishlist,
+  onMoveToCart,
+  onInspectProduct,
+}) => {
+  const savedItems = wishlist
+    .map((id) => products.find((p) => p.id === id))
+    .filter((p): p is Product => Boolean(p));
+
+  return (
+    <aside
+      className={`drawer drawer-right ${open ? 'is-open' : ''}`}
+      aria-label="Saved Wishlist"
+      aria-hidden={!open}
+    >
+      <div className="px-4 sm:px-6 py-4 sm:py-5 border-b border-[var(--rule)] flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="lbl text-[var(--vermilion)]">Saved For Later</div>
+          <h2 className="font-serif-editorial text-2xl m-0 mt-0.5">
+            Wishlist ({savedItems.length})
+          </h2>
+        </div>
+        <button type="button" className="box lbl shrink-0" onClick={onClose}>
+          <X className="w-3 h-3 mr-1" />
+          Close
+        </button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5">
+        {savedItems.length === 0 ? (
+          <div className="py-16 text-center space-y-3">
+            <Heart className="w-7 h-7 mx-auto text-[var(--muted)]" strokeWidth={1.3} />
+            <p className="font-serif-editorial text-2xl m-0">Your wishlist is empty.</p>
+            <p className="text-[13.5px] text-[var(--muted)] m-0">
+              Tap the heart icon on any edition card or inside the detail sheet to bookmark items for later.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-5">
+            {savedItems.map((product) => {
+              const tex = textures[product.id];
+              const effUsd = getEffectivePriceUsd(product);
+              const isAvailable = product.available !== false;
+              const isPremium = product.category === 'PREMIUM';
+
+              return (
+                <div
+                  key={product.id}
+                  className={`flex gap-3.5 pb-4 border-b ${
+                    isPremium
+                      ? 'p-3.5 bg-[#171614] text-[#F4EFE4] border-[#D8B66B]/45'
+                      : 'border-[var(--rule-soft)]'
+                  }`}
+                >
+                  {(product.coverImageUrl || tex?.coverUrl) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onInspectProduct(product.id);
+                      }}
+                      className="p-0 bg-transparent border-0 cursor-pointer shrink-0"
+                    >
+                      <img
+                        src={product.coverImageUrl || tex.coverUrl}
+                        alt={product.title}
+                        style={{ backgroundColor: product.coverBgColor || undefined }}
+                        className={`w-12 h-22 border border-[var(--rule-soft)] ${
+                          product.coverImageUrl ? 'object-contain' : 'object-cover'
+                        }`}
+                      />
+                    </button>
+                  )}
+
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div
+                          className={`lbl text-[9.5px] ${
+                            isPremium ? 'text-[#D8B66B]' : 'text-[var(--cobalt)]'
+                          }`}
+                        >
+                          {product.categoryLabel} · {product.shortFormat}
+                        </div>
+                        <div className="font-serif-editorial text-xl leading-tight mt-0.5 truncate">
+                          {product.title}
+                        </div>
+                      </div>
+                      <span className="font-serif-editorial text-lg tabular-nums shrink-0">
+                        {formatPrice(effUsd, currency)}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 mt-3">
+                      <button
+                        type="button"
+                        disabled={!isAvailable}
+                        onClick={() => onMoveToCart(product.id)}
+                        className={`h-8 px-3 lbl inline-flex items-center gap-1.5 border transition-colors ${
+                          !isAvailable
+                            ? 'border-[var(--rule-soft)] text-[var(--muted)] cursor-not-allowed'
+                            : isPremium
+                              ? 'bg-[#D8B66B] border-[#D8B66B] text-[#151412] hover:bg-[#F4EFE4] cursor-pointer'
+                              : 'bg-[var(--cobalt)] border-[var(--cobalt)] text-white hover:bg-[var(--ink)] hover:border-[var(--ink)] cursor-pointer'
+                        }`}
+                      >
+                        <span>{isAvailable ? 'Move to Cart' : 'Unavailable'}</span>
+                        {isAvailable && <ArrowRight className="w-3 h-3" />}
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-label={`Remove ${product.title} from wishlist`}
+                        onClick={() => onRemoveFromWishlist(product.id)}
+                        className={`h-8 px-2.5 lbl inline-flex items-center gap-1 bg-transparent border cursor-pointer transition-colors ${
+                          isPremium
+                            ? 'border-[#D8B66B]/40 text-[#B6AF9F] hover:text-[#F4EFE4]'
+                            : 'border-[var(--rule-soft)] text-[var(--muted)] hover:text-[var(--vermilion)] hover:border-[var(--vermilion)]'
+                        }`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Remove</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+};
+
+interface BagDrawerProps {
+  open: boolean;
+  products: Product[];
+  textures: Record<string, ProductTextures>;
+  currency: Currency;
+  bag: Record<string, number>;
+  user: CustomerUser | null;
+  orders: OrderRecord[];
+  onClose: () => void;
+  onSetQty: (productId: string, qty: number) => void;
+  onCreateOrder: (
+    name: string,
+    email: string,
+    idempotencyKey?: string,
+  ) => Promise<{
+    ok: boolean;
+    order?: OrderRecord;
+    paymentUrl?: string | null;
+    paymentUrlError?: string | null;
+    error?: string;
+  }>;
+  onRefreshOrders: () => Promise<void>;
+  onCustomerAuthSuccess: (user: CustomerUser) => Promise<void> | void;
+  onDownloadOrder: (order: OrderRecord) => Promise<{
+    ok?: boolean;
+    externalUrls?: { title: string; url: string }[];
+    error?: string;
+  } | void> | void;
+  onOpenLibrary: (initialTab?: 'LIBRARY' | 'ORDERS') => void;
+}
+
+export const BagDrawer: React.FC<BagDrawerProps> = ({
+  open,
+  products,
+  textures,
+  currency,
+  bag,
+  user,
+  orders,
+  onClose,
+  onSetQty,
+  onCreateOrder,
+  onRefreshOrders,
+  onCustomerAuthSuccess,
+  onDownloadOrder,
+  onOpenLibrary,
+}) => {
+  const [name, setName] = useState(user?.name || '');
+  const [email, setEmail] = useState(user?.email || '');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [paymentRedirectError, setPaymentRedirectError] = useState('');
+  const [pendingPaymentUrl, setPendingPaymentUrl] = useState<string | null>(null);
+  const [paidDownloadLinks, setPaidDownloadLinks] = useState<{ title: string; url: string }[]>([]);
+  const [paidDownloadError, setPaidDownloadError] = useState('');
+  const [checkoutBusy, setCheckoutBusy] = useState(false);
+  const [checkingStatus, setCheckingStatus] = useState(false);
+  const [statusNotice, setStatusNotice] = useState('');
+  const [receipt, setReceipt] = useState<OrderRecord | null>(null);
+  const checkoutLockRef = useRef(false);
+  const idempotencyKeyRef = useRef<{ sig: string; key: string } | null>(null);
+
+  useEffect(() => {
+    if (user) {
+      setName((prev) => prev || user.name);
+      setEmail((prev) => prev || user.email);
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (!open) {
+      setErrorMsg('');
+      setStatusNotice('');
+      setPaymentRedirectError('');
+      setPaidDownloadError('');
+    }
+  }, [open]);
+
+  // Keep receipt synced if order status updates in Supabase orders list
+  const activeReceipt = receipt
+    ? orders.find((o) => o.id === receipt.id) || receipt
+    : null;
+
+  const items = products
+    .filter((p) => (bag[p.id] || 0) > 0)
+    .map((p) => ({ product: p, qty: bag[p.id] }));
+
+  useEffect(() => {
+    if (items.length > 0) {
+      setReceipt(null);
+      setPendingPaymentUrl(null);
+      setPaidDownloadLinks([]);
+      setPaidDownloadError('');
+    }
+  }, [items.length]);
+
+  const hasMultipleProducts = items.length > 1;
+  const hasMultipleQty = items.some((entry) => entry.qty > 1);
+  const singleProductViolation = hasMultipleProducts || hasMultipleQty;
+  const singleActiveProduct = !singleProductViolation && items.length === 1 ? items[0].product : null;
+
+  const bagSignature = items.map((e) => `${e.product.id}:${e.qty}`).join('|');
+
+  const originalTotalUsd = items.reduce(
+    (sum, entry) => sum + entry.product.priceUsd * entry.qty,
+    0,
+  );
+  const subtotalUsd = items.reduce(
+    (sum, entry) => sum + getEffectivePriceUsd(entry.product) * entry.qty,
+    0,
+  );
+  const savingsUsd = Math.max(0, originalTotalUsd - subtotalUsd);
+
+  const handleKeepSingleProduct = (targetId: string) => {
+    items.forEach((entry) => {
+      if (entry.product.id === targetId) {
+        if (entry.qty !== 1) onSetQty(entry.product.id, 1);
+      } else {
+        onSetQty(entry.product.id, 0);
+      }
+    });
+    setErrorMsg('');
+  };
+
+  const handleCheckout = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (checkoutLockRef.current || checkoutBusy) return;
+    if (singleProductViolation) {
+      setErrorMsg(
+        'Fixed ToroPay payment links support one edition (quantity 1) per checkout. Please adjust your cart below.',
+      );
+      return;
+    }
+    if (!user) {
+      setErrorMsg('Please sign in first to place your order.');
+      return;
+    }
+    const trimmedName = name.trim();
+    const trimmedEmail = email.trim();
+    if (!trimmedName || !trimmedEmail.includes('@')) {
+      setErrorMsg('Please enter your name and a valid email for your license receipt.');
+      return;
+    }
+
+    if (!idempotencyKeyRef.current || idempotencyKeyRef.current.sig !== bagSignature) {
+      const randKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `ax_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      idempotencyKeyRef.current = { sig: bagSignature, key: randKey };
+    }
+
+    checkoutLockRef.current = true;
+    setErrorMsg('');
+    setStatusNotice('');
+    setPaymentRedirectError('');
+    setCheckoutBusy(true);
+
+    let res: {
+      ok: boolean;
+      order?: OrderRecord;
+      paymentUrl?: string | null;
+      paymentUrlError?: string | null;
+      error?: string;
+    };
+    try {
+      res = await onCreateOrder(
+        trimmedName,
+        trimmedEmail,
+        idempotencyKeyRef.current.key,
+      );
+    } finally {
+      checkoutLockRef.current = false;
+      setCheckoutBusy(false);
+    }
+
+    if (!res.ok || !res.order) {
+      setErrorMsg(res.error || 'Could not record your order right now.');
+      return;
+    }
+
+    idempotencyKeyRef.current = null;
+    setReceipt(res.order);
+
+    if (res.paymentUrl) {
+      setPendingPaymentUrl(res.paymentUrl);
+      setStatusNotice('Order saved safely. Redirecting to ToroPay checkout...');
+      window.location.assign(res.paymentUrl);
+      return;
+    }
+
+    setPendingPaymentUrl(null);
+    setPaymentRedirectError(
+      res.paymentUrlError ||
+        'No valid ToroPay Fixed Payment Link is configured for this edition yet. Your order is preserved safely as Pending.',
+    );
+  };
+
+  const handleRefreshReceipt = async () => {
+    if (!activeReceipt) return;
+    setCheckingStatus(true);
+    setStatusNotice('');
+    try {
+      await onRefreshOrders();
+      setStatusNotice('Order list synced with Supabase.');
+    } finally {
+      setCheckingStatus(false);
+    }
+  };
+
+  const isPaidReceipt =
+    activeReceipt?.status === 'Paid' || activeReceipt?.status === 'Fulfilled';
+
+  return (
+    <aside
+      className={`drawer drawer-right ${open ? 'is-open' : ''}`}
+      aria-label="Shopping Cart and Checkout"
+      aria-hidden={!open}
+    >
+      <div className="px-4 sm:px-6 py-4 sm:py-5 border-b border-[var(--rule)] flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="lbl text-[var(--cobalt)]">Checkout</div>
+          <h2 className="font-serif-editorial text-2xl m-0 mt-0.5">
+            {activeReceipt && items.length === 0
+              ? isPaidReceipt
+                ? 'Order Confirmed'
+                : 'Order Recorded'
+              : 'Your Cart'}
+          </h2>
+        </div>
+        <button type="button" className="box lbl shrink-0" onClick={onClose}>
+          <X className="w-3 h-3 mr-1" />
+          Close
+        </button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5">
+        {activeReceipt && items.length === 0 ? (
+          <div className="space-y-4">
+            <div
+              className={`p-4 sm:p-5 bg-[var(--paper)] border ${
+                isPaidReceipt ? 'border-[#173A2B]' : 'border-[var(--cobalt)]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <span className="lbl text-[var(--cobalt)]">{activeReceipt.id}</span>
+                <span
+                  className={`lbl text-[9px] px-2 py-0.5 border ${getOrderStatusBadgeClasses(
+                    activeReceipt.status,
+                  )}`}
+                >
+                  {activeReceipt.status}
+                </span>
+              </div>
+
+              <h3 className="font-serif-editorial text-2xl m-0 mb-2">
+                {isPaidReceipt
+                  ? 'Order Confirmed & Editions Unlocked'
+                  : activeReceipt.status === 'Rejected' || activeReceipt.status === 'Failed'
+                    ? `Order ${activeReceipt.status}`
+                    : 'Order Recorded · Pending Confirmation'}
+              </h3>
+
+              <p className="text-[13px] text-[var(--muted)] m-0 mb-4 leading-relaxed">
+                {isPaidReceipt
+                  ? `Issued to ${activeReceipt.customerName} (${activeReceipt.customerEmail}). Your license keys and downloadable files are unlocked in your Library.`
+                  : activeReceipt.status === 'Rejected' || activeReceipt.status === 'Failed'
+                    ? 'Order was not confirmed. Digital editions remain locked until confirmed.'
+                    : `Order saved for ${activeReceipt.customerName} (${activeReceipt.customerEmail}) with server-calculated INR pricing. Your editions will unlock in your Library once confirmed.`}
+              </p>
+
+              <div className="border-t border-[var(--rule-soft)] pt-3 space-y-2">
+                {activeReceipt.items.map((it) => (
+                  <div key={it.productId} className="flex items-center justify-between gap-2 text-[13px]">
+                    <span className="min-w-0">
+                      {it.title} × {it.quantity}
+                    </span>
+                    <span className="tabular-nums font-medium shrink-0">
+                      {it.lineTotalInr !== undefined
+                        ? formatInrAmount(it.lineTotalInr)
+                        : formatPrice(it.unitPriceUsd * it.quantity, activeReceipt.currency)}
+                    </span>
+                  </div>
+                ))}
+
+                {activeReceipt.originalPriceInr !== undefined &&
+                  activeReceipt.discountInr !== undefined &&
+                  activeReceipt.discountInr > 0 && (
+                    <div className="flex items-center justify-between text-[12px] text-[var(--vermilion)] pt-1">
+                      <span className="lbl">Edition Savings</span>
+                      <span className="tabular-nums">-{formatInrAmount(activeReceipt.discountInr)}</span>
+                    </div>
+                  )}
+
+                <div className="flex items-center justify-between pt-2 border-t border-[var(--rule-soft)] font-semibold">
+                  <span className="lbl">{isPaidReceipt ? 'Total Paid' : 'Order Total'}</span>
+                  <span className="font-serif-editorial text-xl tabular-nums">
+                    {activeReceipt.totalFormatted}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {paymentRedirectError && (
+              <div
+                role="alert"
+                className="p-3.5 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12.5px] text-[var(--vermilion)] flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div>
+                  <div className="lbl text-[9.5px] mb-1">Payment Link Unavailable</div>
+                  <p className="m-0 leading-relaxed">{paymentRedirectError}</p>
+                </div>
+              </div>
+            )}
+
+            {statusNotice && (
+              <div
+                role="status"
+                className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] text-[var(--ink)]"
+              >
+                {statusNotice}
+              </div>
+            )}
+
+            <div className="flex flex-col gap-2.5">
+              {pendingPaymentUrl && !isPaidReceipt && activeReceipt.status === 'Pending' && (
+                <a
+                  href={pendingPaymentUrl}
+                  className="h-10 px-4 bg-[var(--cobalt)] text-white lbl inline-flex items-center justify-center gap-2 border border-[var(--cobalt)] hover:bg-[var(--ink)] hover:border-[var(--ink)] transition-colors no-underline"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Continue to ToroPay Payment</span>
+                </a>
+              )}
+
+              {!isPaidReceipt && (
+                <button
+                  type="button"
+                  disabled={checkingStatus}
+                  onClick={() => void handleRefreshReceipt()}
+                  className="h-10 px-4 bg-[var(--paper)] border border-[var(--cobalt)] text-[var(--cobalt)] lbl inline-flex items-center justify-center gap-2 hover:bg-[var(--cobalt)] hover:text-white cursor-pointer transition-colors disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingStatus ? 'animate-spin' : ''}`} />
+                  <span>{checkingStatus ? 'Syncing...' : 'Refresh Order Status'}</span>
+                </button>
+              )}
+
+              {isPaidReceipt && (
+                <>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setPaidDownloadError('');
+                      const res = await onDownloadOrder(activeReceipt);
+                      if (res && typeof res === 'object') {
+                        if (Array.isArray(res.externalUrls)) {
+                          setPaidDownloadLinks(res.externalUrls);
+                        }
+                        if (res.error) {
+                          setPaidDownloadError(res.error);
+                        }
+                      }
+                    }}
+                    className="h-10 px-4 bg-[var(--cobalt)] text-white lbl inline-flex items-center justify-center gap-2 border border-[var(--cobalt)] hover:bg-[var(--ink)] hover:border-[var(--ink)] cursor-pointer transition-colors"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Download Edition Bundles</span>
+                  </button>
+
+                  {paidDownloadLinks.map((lnk) => (
+                    <a
+                      key={lnk.url}
+                      href={lnk.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="h-9 px-4 bg-[var(--paper)] text-[var(--cobalt)] lbl inline-flex items-center justify-center gap-2 border border-[var(--cobalt)] hover:bg-[var(--cobalt)] hover:text-white transition-colors no-underline"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Open External Access ({lnk.title})</span>
+                    </a>
+                  ))}
+
+                  {paidDownloadError && (
+                    <div
+                      role="alert"
+                      className="p-2.5 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12px] text-[var(--vermilion)]"
+                    >
+                      {paidDownloadError}
+                    </div>
+                  )}
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setReceipt(null);
+                  onClose();
+                  onOpenLibrary(isPaidReceipt ? 'LIBRARY' : 'ORDERS');
+                }}
+                className="h-10 px-4 border border-[var(--rule)] bg-transparent text-[var(--ink)] lbl hover:bg-[var(--ink)] hover:text-[var(--paper)] cursor-pointer transition-colors"
+              >
+                {isPaidReceipt ? 'Open My Library' : 'View My Orders'}
+              </button>
+            </div>
+          </div>
+        ) : items.length === 0 ? (
+          <div className="py-16 text-center space-y-3">
+            <ShoppingBag className="w-7 h-7 mx-auto text-[var(--muted)]" strokeWidth={1.3} />
+            <p className="font-serif-editorial text-2xl m-0">Your cart is empty.</p>
+            <p className="text-[13.5px] text-[var(--muted)] m-0">
+              Select any ebook, template, course, software utility, or reserve edition from the 3D shelf or storefront catalog.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-5">
+            {items.map(({ product, qty }) => {
+              const tex = textures[product.id];
+              const effUsd = getEffectivePriceUsd(product);
+              return (
+                <div
+                  key={product.id}
+                  className="flex gap-3.5 pb-4 border-b border-[var(--rule-soft)]"
+                >
+                  {(product.coverImageUrl || tex?.coverUrl) && (
+                    <img
+                      src={product.coverImageUrl || tex.coverUrl}
+                      alt={product.title}
+                      style={{ backgroundColor: product.coverBgColor || undefined }}
+                      className={`w-12 h-22 border border-[var(--rule-soft)] shrink-0 ${
+                        product.coverImageUrl ? 'object-contain' : 'object-cover'
+                      }`}
+                    />
+                  )}
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="lbl text-[9.5px] text-[var(--cobalt)]">
+                          {product.categoryLabel} · {product.shortFormat}
+                        </div>
+                        <div className="font-serif-editorial text-xl leading-tight mt-0.5">
+                          {product.title}
+                        </div>
+                      </div>
+                      <span className="font-serif-editorial text-lg tabular-nums shrink-0">
+                        {formatPrice(effUsd * qty, currency)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 mt-3">
+                      <div className="inline-flex items-center border border-[var(--rule-soft)] h-7">
+                        <button
+                          type="button"
+                          aria-label={`Decrease ${product.title} quantity`}
+                          onClick={() => onSetQty(product.id, qty - 1)}
+                          className="w-7 h-full flex items-center justify-center bg-transparent border-0 text-[var(--ink)] hover:bg-[var(--paper)] cursor-pointer"
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                        <span className="px-2.5 lbl tabular-nums">{qty}</span>
+                        <button
+                          type="button"
+                          aria-label={`Increase ${product.title} quantity`}
+                          onClick={() => onSetQty(product.id, qty + 1)}
+                          className="w-7 h-full flex items-center justify-center bg-transparent border-0 text-[var(--ink)] hover:bg-[var(--paper)] cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {hasMultipleProducts && (
+                          <button
+                            type="button"
+                            onClick={() => handleKeepSingleProduct(product.id)}
+                            className="h-7 px-2 border border-[var(--cobalt)] text-[var(--cobalt)] bg-transparent lbl text-[9px] hover:bg-[var(--cobalt)] hover:text-white cursor-pointer transition-colors"
+                          >
+                            Keep Only This
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={`Remove ${product.title}`}
+                          onClick={() => onSetQty(product.id, 0)}
+                          className="text-[var(--muted)] hover:text-[var(--vermilion)] bg-transparent border-0 p-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {items.length > 0 && (
+        <div className="px-4 sm:px-6 py-4 sm:py-5 border-t border-[var(--rule)] bg-[var(--paper)] space-y-3">
+          {singleProductViolation && (
+            <div
+              role="alert"
+              className="p-3 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12px] text-[var(--ink)] space-y-2"
+            >
+              <div className="flex items-start gap-2 text-[var(--vermilion)]">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div>
+                  <div className="lbl text-[9.5px] mb-0.5">Single-Edition Checkout Required</div>
+                  <p className="m-0 leading-snug text-[var(--ink)]">
+                    Fixed-amount ToroPay links cover one digital edition (quantity 1) per order.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {items[0] && (
+                  <button
+                    type="button"
+                    onClick={() => handleKeepSingleProduct(items[0].product.id)}
+                    className="h-7 px-2.5 bg-[var(--cobalt)] text-white border-0 lbl text-[9px] cursor-pointer hover:bg-[var(--ink)]"
+                  >
+                    {hasMultipleProducts
+                      ? `Checkout "${items[0].product.title}" Only`
+                      : 'Set Quantity to 1'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {savingsUsd > 0 && (
+            <div className="flex items-center justify-between text-[12px] text-[var(--vermilion)]">
+              <span className="lbl">Edition Savings</span>
+              <span className="tabular-nums font-medium">
+                -{formatPrice(savingsUsd, currency)}
+              </span>
+            </div>
+          )}
+
+          <div className="flex items-baseline justify-between">
+            <span className="lbl text-[var(--muted)]">Total (INR · Server Verified)</span>
+            <span className="font-serif-editorial text-3xl tabular-nums">
+              {formatPrice(subtotalUsd, currency)}
+            </span>
+          </div>
+
+          {!user ? (
+            <div className="p-3.5 bg-[var(--sheet)] border border-[var(--rule-soft)]">
+              <CustomerAuthPanel
+                returnDrawer="BAG"
+                title="Sign In to Checkout"
+                subtitle="Your orders, license keys, and downloads stay linked securely to your account."
+                onAuthSuccess={onCustomerAuthSuccess}
+              />
+            </div>
+          ) : (
+            <form onSubmit={handleCheckout} className="space-y-2.5">
+              <div className="grid grid-cols-1 gap-2">
+                <input
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Customer full name"
+                  aria-label="Customer full name"
+                  className="h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px] text-[var(--ink)] focus:border-[var(--cobalt)] focus:outline-none"
+                />
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="Receipt & license email"
+                  aria-label="Receipt email"
+                  className="h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px] text-[var(--ink)] focus:border-[var(--cobalt)] focus:outline-none"
+                />
+              </div>
+
+              {errorMsg && (
+                <div
+                  role="alert"
+                  className="p-2.5 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12px] text-[var(--vermilion)] flex items-start gap-2"
+                >
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={checkoutBusy || singleProductViolation}
+                className="w-full h-11 bg-[var(--cobalt)] text-white lbl border border-[var(--cobalt)] hover:bg-[var(--ink)] hover:border-[var(--ink)] cursor-pointer transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>
+                  {checkoutBusy
+                    ? 'Preparing Payment...'
+                    : singleActiveProduct?.toropayPaymentLink
+                      ? `Pay with ToroPay · ${formatPrice(subtotalUsd, currency)}`
+                      : `Place Order · ${formatPrice(subtotalUsd, currency)}`}
+                </span>
+              </button>
+
+              <p className="text-[11px] text-[var(--muted)] m-0 text-center">
+                Total is verified in INR. Editions unlock in your Library once payment is confirmed.
+              </p>
+            </form>
+          )}
+        </div>
+      )}
+    </aside>
+  );
+};
+
+interface LibraryDrawerProps {
+  open: boolean;
+  initialTab?: 'LIBRARY' | 'ORDERS';
+  initialAuthMode?: CustomerAuthMode;
+  authModeNonce?: number;
+  passwordRecoveryActive?: boolean;
+  user: CustomerUser | null;
+  library: OwnedEdition[];
+  orders: OrderRecord[];
+  ordersLoading?: boolean;
+  ordersError?: string | null;
+  products: Product[];
+  onClose: () => void;
+  onCustomerAuthSuccess: (user: CustomerUser) => Promise<void> | void;
+  onPasswordRecoveryComplete?: () => void;
+  onCancelPasswordRecovery?: () => void;
+  onSignOut: () => Promise<void> | void;
+  onRefreshOrders: () => Promise<void>;
+  onDownloadOwned: (edition: OwnedEdition) => Promise<{
+    ok?: boolean;
+    externalUrl?: string | null;
+    error?: string;
+  } | void> | void;
+}
+
+export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
+  open,
+  initialTab = 'LIBRARY',
+  initialAuthMode = 'SIGNIN',
+  authModeNonce = 0,
+  passwordRecoveryActive = false,
+  user,
+  library,
+  orders,
+  ordersLoading = false,
+  ordersError = null,
+  onClose,
+  onCustomerAuthSuccess,
+  onPasswordRecoveryComplete,
+  onCancelPasswordRecovery,
+  onSignOut,
+  onRefreshOrders,
+  onDownloadOwned,
+}) => {
+  const [tab, setTab] = useState<'LIBRARY' | 'ORDERS'>(initialTab);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [unlockedExternalLinks, setUnlockedExternalLinks] = useState<Record<string, string>>({});
+  const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab);
+    }
+  }, [open, initialTab]);
+
+  const copyKey = (key: string) => {
+    navigator.clipboard?.writeText(key).catch(() => {});
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey(null), 1500);
+  };
+
+  const handleDownloadClick = async (item: OwnedEdition) => {
+    setDownloadingId(item.productId);
+    setDownloadErrors((prev) => ({ ...prev, [item.productId]: '' }));
+    try {
+      const res = await onDownloadOwned(item);
+      if (res && typeof res === 'object') {
+        if (res.externalUrl) {
+          setUnlockedExternalLinks((prev) => ({
+            ...prev,
+            [item.productId]: res.externalUrl as string,
+          }));
+        }
+        if (res.error) {
+          setDownloadErrors((prev) => ({ ...prev, [item.productId]: res.error as string }));
+        }
+      }
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
+  return (
+    <aside
+      className={`drawer drawer-right ${open ? 'is-open' : ''}`}
+      aria-label="Customer Account, Library, and Orders"
+      aria-hidden={!open}
+    >
+      <div className="px-4 sm:px-6 py-4 sm:py-5 border-b border-[var(--rule)] flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="lbl text-[var(--cobalt)]">Customer Vault</div>
+          <h2 className="font-serif-editorial text-2xl m-0 mt-0.5">Library &amp; My Orders</h2>
+        </div>
+        <button type="button" className="box lbl shrink-0" onClick={onClose}>
+          <X className="w-3 h-3 mr-1" />
+          Close
+        </button>
+      </div>
+
+      {/* Customer Account Section */}
+      <div className="px-4 sm:px-6 py-4 border-b border-[var(--rule-soft)] bg-[var(--paper)]">
+        {passwordRecoveryActive ? (
+          <CustomerAuthPanel
+            returnDrawer="LIBRARY"
+            initialMode="RECOVERY"
+            modeNonce={authModeNonce}
+            title="Set New Password"
+            subtitle="Choose and confirm a new password for your AuraX customer account."
+            onAuthSuccess={onCustomerAuthSuccess}
+            onPasswordRecoveryComplete={onPasswordRecoveryComplete}
+            onCancelRecovery={onCancelPasswordRecovery}
+          />
+        ) : user ? (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 border border-[var(--cobalt)] text-[var(--cobalt)] flex items-center justify-center shrink-0">
+                <User className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[13.5px] font-medium truncate">{user.name}</div>
+                <div className="text-[11.5px] text-[var(--muted)] truncate">{user.email}</div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={ordersLoading}
+                onClick={() => void onRefreshOrders()}
+                className="box lbl inline-flex items-center gap-1"
+                title="Refresh orders and library"
+              >
+                <RefreshCw className={`w-3 h-3 ${ordersLoading ? 'animate-spin' : ''}`} />
+                <span>Sync</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void onSignOut()}
+                className="box lbl inline-flex items-center gap-1"
+              >
+                <LogOut className="w-3 h-3" />
+                <span>Sign Out</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <CustomerAuthPanel
+            returnDrawer="LIBRARY"
+            initialMode={initialAuthMode}
+            modeNonce={authModeNonce}
+            title={initialAuthMode === 'SIGNUP' ? 'Create Your Account' : 'Sign In to Your Account'}
+            subtitle="Access your orders, payment receipts, and protected downloads."
+            onAuthSuccess={onCustomerAuthSuccess}
+          />
+        )}
+      </div>
+
+      {/* Tabs */}
+      <div className="grid grid-cols-2 border-b border-[var(--rule)]">
+        <button
+          type="button"
+          onClick={() => setTab('LIBRARY')}
+          className={`h-10 lbl border-0 cursor-pointer transition-colors ${
+            tab === 'LIBRARY'
+              ? 'bg-[var(--cobalt)] text-white'
+              : 'bg-transparent text-[var(--ink)] hover:bg-[var(--paper)]'
+          }`}
+        >
+          Library ({library.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('ORDERS')}
+          className={`h-10 lbl border-0 border-l border-[var(--rule-soft)] cursor-pointer transition-colors ${
+            tab === 'ORDERS'
+              ? 'bg-[var(--cobalt)] text-white'
+              : 'bg-transparent text-[var(--ink)] hover:bg-[var(--paper)]'
+          }`}
+        >
+          My Orders ({orders.length})
+        </button>
+      </div>
+
+      {ordersError && (
+        <div
+          role="alert"
+          className="px-4 sm:px-6 py-2.5 bg-[var(--sheet)] border-b border-[var(--vermilion)] text-[12px] text-[var(--vermilion)]"
+        >
+          {ordersError}
+        </div>
+      )}
+
+      {/* Vault Content */}
+      <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5">
+        {!user ? (
+          <div className="py-12 text-center space-y-2">
+            <Lock className="w-6 h-6 mx-auto text-[var(--muted)]" strokeWidth={1.4} />
+            <p className="font-serif-editorial text-2xl m-0">Protected Customer Vault</p>
+            <p className="text-[13px] text-[var(--muted)] m-0">
+              Sign in above to view your order history and download paid editions.
+            </p>
+          </div>
+        ) : tab === 'LIBRARY' ? (
+          library.length === 0 ? (
+            <div className="py-14 text-center space-y-2">
+              <p className="font-serif-editorial text-2xl m-0">No editions unlocked yet.</p>
+              <p className="text-[13px] text-[var(--muted)] m-0">
+                Editions unlock automatically once your order is confirmed as Paid.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {library.map((item) => (
+                <div
+                  key={`${item.productId}-${item.orderId}`}
+                  className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="lbl text-[9.5px] text-[var(--cobalt)]">
+                        {item.categoryLabel} · {item.shortFormat} · {item.version}
+                      </div>
+                      <h3 className="font-serif-editorial text-xl m-0 mt-0.5">{item.title}</h3>
+                    </div>
+                    <span className="lbl text-[9.5px] text-[var(--muted)]">{item.orderId}</span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-[var(--sheet)] border border-[var(--rule-soft)]">
+                    <code className="text-[11.5px] tracking-wider font-mono text-[var(--ink)] break-all">
+                      {item.licenseKey}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => copyKey(item.licenseKey)}
+                      className="lbl text-[9.5px] text-[var(--cobalt)] bg-transparent border-0 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedKey === item.licenseKey ? (
+                        <>
+                          <Check className="w-3 h-3" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>Copy Key</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={downloadingId === item.productId}
+                    onClick={() => void handleDownloadClick(item)}
+                    className="w-full h-9 bg-[var(--ink)] text-[var(--paper)] lbl border-0 inline-flex items-center justify-center gap-2 hover:bg-[var(--cobalt)] cursor-pointer transition-colors disabled:opacity-60"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {downloadingId === item.productId
+                        ? 'Preparing Download...'
+                        : 'Download Edition Bundle'}
+                    </span>
+                  </button>
+
+                  {unlockedExternalLinks[item.productId] && (
+                    <a
+                      href={unlockedExternalLinks[item.productId]}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full h-9 bg-[var(--cobalt)] text-white lbl inline-flex items-center justify-center gap-2 hover:bg-[var(--ink)] transition-colors no-underline"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Open External Download Link</span>
+                    </a>
+                  )}
+
+                  {downloadErrors[item.productId] && (
+                    <div
+                      role="alert"
+                      className="p-2 bg-[var(--sheet)] border border-[var(--vermilion)] text-[11.5px] text-[var(--vermilion)]"
+                    >
+                      {downloadErrors[item.productId]}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )
+        ) : orders.length === 0 ? (
+          <div className="py-14 text-center space-y-2">
+            <p className="font-serif-editorial text-2xl m-0">No orders yet.</p>
+            <p className="text-[13px] text-[var(--muted)] m-0">
+              Your checkout orders and receipts will appear here.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {orders.map((order) => {
+              const isPaid = order.status === 'Paid' || order.status === 'Fulfilled';
+              const isPending = order.status === 'Pending';
+
+              return (
+                <div
+                  key={order.id}
+                  className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="lbl text-[var(--cobalt)]">{order.id}</span>
+                    <span
+                      className={`lbl text-[9px] px-2 py-0.5 border inline-flex items-center gap-1 ${getOrderStatusBadgeClasses(
+                        order.status,
+                      )}`}
+                    >
+                      {isPaid ? (
+                        <CheckCircle2 className="w-3 h-3" />
+                      ) : isPending ? (
+                        <Clock className="w-3 h-3" />
+                      ) : (
+                        <XCircle className="w-3 h-3" />
+                      )}
+                      <span>{order.status}</span>
+                    </span>
+                  </div>
+
+                  <div className="text-[11.5px] text-[var(--muted)] flex flex-wrap gap-x-2 gap-y-0.5">
+                    <span>{new Date(order.createdAt).toLocaleString()}</span>
+                    {order.transactionReference && (
+                      <span className="font-mono">· Ref {order.transactionReference}</span>
+                    )}
+                  </div>
+
+                  <div className="border-t border-[var(--rule-soft)] pt-2 space-y-1">
+                    {order.items.map((it) => (
+                      <div key={it.productId} className="flex justify-between gap-2 text-[13px]">
+                        <span className="min-w-0">
+                          {it.title} × {it.quantity}
+                        </span>
+                        <span className="tabular-nums shrink-0">
+                          {it.lineTotalInr !== undefined
+                            ? formatInrAmount(it.lineTotalInr)
+                            : formatPrice(it.unitPriceUsd * it.quantity, order.currency)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+
+                  {order.originalPriceInr !== undefined &&
+                    order.discountInr !== undefined &&
+                    order.discountInr > 0 && (
+                      <div className="flex items-center justify-between text-[11.5px] text-[var(--vermilion)]">
+                        <span>Discount saved</span>
+                        <span className="tabular-nums">-{formatInrAmount(order.discountInr)}</span>
+                      </div>
+                    )}
+
+                  <div className="flex items-center justify-between pt-2 border-t border-[var(--rule-soft)]">
+                    <span className="lbl text-[var(--muted)]">
+                      {isPaid ? 'Amount Paid' : 'Order Total'}
+                    </span>
+                    <span className="font-serif-editorial text-xl tabular-nums">
+                      {order.totalFormatted}
+                    </span>
+                  </div>
+
+                  {isPaid && (
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setTab('LIBRARY')}
+                        className="w-full h-8 bg-[#173A2B] text-[#E9F7EF] lbl text-[9.5px] border-0 inline-flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--cobalt)] transition-colors"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>Unlocked · Open Library to Download</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+};
