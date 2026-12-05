@@ -36,6 +36,11 @@ export async function fulfillPaidOrder(
   const alreadyPaid = order.payment_status === 'paid';
 
   if (!alreadyPaid) {
+    if (order.payment_status !== 'pending') {
+      throw new Error(
+        `Order ${order.id} has status "${order.payment_status}" and cannot be confirmed without an explicit recovery flow.`,
+      );
+    }
     const updatePatch: Record<string, unknown> = {
       payment_status: 'paid',
       paid_at: order.paid_at || nowIso,
@@ -44,13 +49,19 @@ export async function fulfillPaidOrder(
       updatePatch.provider_transaction_id = input.transactionReference;
     }
 
-    const { error: updErr } = await serviceClient
+    const { data: updatedRow, error: updErr } = await serviceClient
       .from('orders')
       .update(updatePatch)
-      .eq('id', order.id);
+      .eq('id', order.id)
+      .eq('payment_status', 'pending')
+      .select('id')
+      .maybeSingle();
 
     if (updErr) {
       throw new Error(`Failed to mark order ${order.id} paid: ${updErr.message}`);
+    }
+    if (!updatedRow) {
+      throw new Error(`Order ${order.id} status changed concurrently.`);
     }
   }
 

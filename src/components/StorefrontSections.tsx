@@ -28,11 +28,12 @@ import {
   SiteContent,
   TESTIMONIALS,
   formatDynamicCopyright,
-  formatPrice,
-  getEffectivePriceUsd,
+  formatInrPrice,
+  getBasePriceInr,
+  getEffectivePriceInr,
 } from '../data/products';
 import { HomepageInsightsConfig } from '../data/insights';
-import { CustomerUser, OwnedEdition } from '../utils/storage';
+import { OwnedEdition } from '../utils/storage';
 import { ProductTextures } from '../utils/textures';
 import { EditTarget, EditableWrapper } from './EditableOverlay';
 
@@ -86,8 +87,6 @@ interface StorefrontSectionsProps {
   insights: HomepageInsightsConfig;
   faqs: FaqItem[];
   editMode?: boolean;
-  isAdmin?: boolean;
-  user?: CustomerUser | null;
   onEditTarget?: (target: EditTarget) => void;
   onInspect: (productId: string, originRect: DOMRect | null) => void;
   onFocusOnShelf: (productId: string) => void;
@@ -101,13 +100,6 @@ interface StorefrontSectionsProps {
     message: string;
   }) => void;
   onNavigateSection?: (sectionId: string) => void;
-  onOpenWishlist: () => void;
-  onOpenLibrary: () => void;
-  onOpenOrders?: () => void;
-  onOpenAuth?: (mode: 'SIGNIN' | 'SIGNUP') => void;
-  onSignOut?: () => void;
-  onOpenBag: () => void;
-  onOpenAdmin: () => void;
 }
 
 type SortMode = 'FEATURED' | 'PRICE_ASC' | 'PRICE_DESC';
@@ -116,7 +108,7 @@ type HighlightLane = 'FEATURED' | 'TRENDING' | 'NEW' | 'RECOMMENDED' | 'PREMIUM'
 export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
   products,
   textures,
-  currency,
+  currency: _currency,
   bag,
   wishlist,
   library,
@@ -124,8 +116,6 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
   insights,
   faqs,
   editMode = false,
-  isAdmin = false,
-  user = null,
   onEditTarget,
   onInspect,
   onFocusOnShelf,
@@ -134,13 +124,6 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
   onDownloadOwned,
   onSubmitSupportTicket,
   onNavigateSection,
-  onOpenWishlist,
-  onOpenLibrary,
-  onOpenOrders,
-  onOpenAuth,
-  onSignOut,
-  onOpenBag,
-  onOpenAdmin,
 }) => {
   const [highlightLane, setHighlightLane] = useState<HighlightLane>('FEATURED');
   const [filterCat, setFilterCat] = useState<Category>('ALL');
@@ -232,10 +215,10 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
       );
     });
     if (sortMode === 'PRICE_ASC') {
-      return [...list].sort((a, b) => getEffectivePriceUsd(a) - getEffectivePriceUsd(b));
+      return [...list].sort((a, b) => getEffectivePriceInr(a) - getEffectivePriceInr(b));
     }
     if (sortMode === 'PRICE_DESC') {
-      return [...list].sort((a, b) => getEffectivePriceUsd(b) - getEffectivePriceUsd(a));
+      return [...list].sort((a, b) => getEffectivePriceInr(b) - getEffectivePriceInr(a));
     }
     return list;
   }, [products, filterCat, searchQuery, sortMode]);
@@ -341,6 +324,51 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
     };
   }, [insights.purchasedTodayCount]);
 
+  // Smooth GPU-composited scroll reveals for section blocks & product cards
+  useEffect(() => {
+    const targets = Array.from(document.querySelectorAll<HTMLElement>('.reveal-on-scroll'));
+    if (targets.length === 0) return;
+
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    if (prefersReduced || typeof IntersectionObserver === 'undefined') {
+      targets.forEach((el) => el.classList.add('is-revealed'));
+      return;
+    }
+
+    const viewportH = window.innerHeight || 800;
+    const toObserve: HTMLElement[] = [];
+
+    targets.forEach((el) => {
+      if (el.classList.contains('is-revealed')) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.top < viewportH * 0.96) {
+        el.classList.add('is-revealed');
+      } else {
+        toObserve.push(el);
+      }
+    });
+
+    if (toObserve.length === 0) return;
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('is-revealed');
+            io.unobserve(entry.target);
+          }
+        });
+      },
+      { threshold: 0.08, rootMargin: '0px 0px -24px 0px' },
+    );
+
+    toObserve.forEach((el) => io.observe(el));
+    return () => io.disconnect();
+  }, [displayedProducts.length, highlightLane, filterCat, searchQuery, sortMode]);
+
   const handleQuickAdd = (productId: string) => {
     onAddToBag(productId);
     setJustAddedId(productId);
@@ -391,13 +419,14 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
     const isSaved = wishlistSet.has(product.id);
     const isPremium = product.category === 'PREMIUM';
     const isAvailable = product.available !== false;
-    const effectiveUsd = getEffectivePriceUsd(product);
-    const hasDiscount = Boolean(product.discountPercent && product.discountPercent > 0);
+    const effectiveInr = getEffectivePriceInr(product);
+    const baseInr = getBasePriceInr(product);
+    const hasDiscount = Boolean(product.discountPercent && product.discountPercent > 0 && baseInr > effectiveInr);
 
     return (
       <article
         key={product.id}
-        className={`group flex flex-col justify-between ${
+        className={`group flex flex-col justify-between reveal-on-scroll ${
           isPremium
             ? 'premium-card'
             : 'card-3d pb-6 border-b border-[var(--rule-soft)]'
@@ -524,7 +553,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                     isPremium ? 'text-[#9b9384]' : 'text-[var(--muted)]'
                   }`}
                 >
-                  {formatPrice(product.priceUsd, currency)}
+                  {formatInrPrice(baseInr)}
                 </span>
               )}
               <span
@@ -532,7 +561,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                   isPremium ? 'text-[#F4EFE4]' : 'text-[var(--ink)]'
                 }`}
               >
-                {formatPrice(effectiveUsd, currency)}
+                {formatInrPrice(effectiveInr)}
               </span>
             </div>
           </div>
@@ -827,7 +856,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
               const tex = textures[product.id];
               const isPremium = product.category === 'PREMIUM';
               const isAvailable = product.available !== false;
-              const effectiveUsd = getEffectivePriceUsd(product);
+              const effectiveInr = getEffectivePriceInr(product);
               const inBagQty = bag[product.id] || 0;
               const justAdded = justAddedId === product.id;
 
@@ -926,7 +955,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                             isPremium ? 'text-[#E7C983]' : 'text-[var(--ink)]'
                           }`}
                         >
-                          {formatPrice(effectiveUsd, currency)}
+                          {formatInrPrice(effectiveInr)}
                         </div>
                       </div>
                     </div>
@@ -1132,7 +1161,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                     <div>
                       <div className="lbl text-[#B6AF9F] mb-1">Edition Price</div>
                       <div className="font-serif-editorial text-3xl text-[#F4EFE4] tabular-nums">
-                        {formatPrice(getEffectivePriceUsd(bestsellerProduct), currency)}
+                        {formatInrPrice(getEffectivePriceInr(bestsellerProduct))}
                       </div>
                     </div>
 
@@ -1683,14 +1712,6 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                   </div>
                 </EditableWrapper>
               </div>
-              <div className="flex flex-wrap gap-2 pt-1">
-                <button type="button" onClick={onOpenLibrary} className="box lbl">
-                  Open My Vault & Downloads
-                </button>
-                <button type="button" onClick={onOpenWishlist} className="box lbl">
-                  Saved Wishlist
-                </button>
-              </div>
             </div>
           </div>
 
@@ -1733,11 +1754,13 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                             }`}
                           />
                         </button>
-                        {isOpen && (
-                          <div className="pb-5 pr-2 sm:pr-8 text-[14.5px] leading-relaxed text-[var(--muted)]">
-                            {renderTextWithLinks(faq.a)}
+                        <div className={`faq-accordion ${isOpen ? 'is-open' : ''}`}>
+                          <div className="faq-accordion-inner">
+                            <div className="pb-5 pr-2 sm:pr-8 text-[14.5px] leading-relaxed text-[var(--muted)]">
+                              {renderTextWithLinks(faq.a)}
+                            </div>
                           </div>
-                        )}
+                        </div>
                       </div>
                     </EditableWrapper>
                   );
@@ -1920,6 +1943,9 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                 {workWithUsEmail ? (
                   <a
                     href={`mailto:${workWithUsEmail}?subject=${encodeURIComponent('Collaborate with AuraX')}`}
+                    onClick={(e) => {
+                      if (editMode) e.preventDefault();
+                    }}
                     className="h-11 px-6 bg-[#D8B66B] text-[#151412] border border-[#D8B66B] lbl inline-flex items-center gap-2 no-underline hover:bg-[#F4EFE4] hover:border-[#F4EFE4] transition-colors"
                   >
                     <Mail className="w-3.5 h-3.5" />
@@ -2012,83 +2038,17 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
             </EditableWrapper>
           </div>
 
-          <div className="flex flex-col items-start lg:items-end gap-4">
-            <nav aria-label="Footer Navigation" className="flex flex-wrap items-center gap-x-5 gap-y-2">
-              {[
-                { id: 'home', label: 'Home' },
-                { id: 'catalog-grid', label: 'All Editions' },
-                { id: 'about-us', label: 'About Us' },
-                { id: 'help-support', label: 'Help & FAQs' },
-                { id: 'work-with-us', label: 'Work With Us' },
-              ].map((link) => (
-                <button
-                  key={link.id}
-                  type="button"
-                  onClick={() => onNavigateSection?.(link.id)}
-                  className="nav-link lbl text-[10px]"
-                >
-                  {link.label}
-                </button>
-              ))}
-            </nav>
-
-            <div className="flex flex-wrap items-center gap-2.5">
-              {user ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => (onOpenOrders ? onOpenOrders() : onOpenLibrary())}
-                    className="box lbl"
-                  >
-                    My Orders
-                  </button>
-                  <button type="button" onClick={onOpenLibrary} className="box lbl">
-                    My Library
-                  </button>
-                  {onSignOut && (
-                    <button type="button" onClick={onSignOut} className="box lbl">
-                      Log Out
-                    </button>
-                  )}
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => (onOpenAuth ? onOpenAuth('SIGNIN') : onOpenLibrary())}
-                    className="auth-btn-secondary auth-btn-footer"
-                  >
-                    Login
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => (onOpenAuth ? onOpenAuth('SIGNUP') : onOpenLibrary())}
-                    className="auth-btn-primary auth-btn-footer"
-                  >
-                    Sign Up
-                  </button>
-                  <button type="button" onClick={onOpenLibrary} className="box lbl">
-                    My Library
-                  </button>
-                </>
-              )}
-              <button type="button" onClick={onOpenWishlist} className="box lbl">
-                Wishlist ({wishlist.length})
-              </button>
-              <button
-                type="button"
-                onClick={onOpenBag}
-                className="box lbl inline-flex items-center gap-1.5"
-              >
-                <ShoppingBag className="w-3 h-3" />
-                <span>Cart</span>
-              </button>
-              {isAdmin && (
-                <button type="button" onClick={onOpenAdmin} className="box lbl admin-btn">
-                  Admin
-                </button>
-              )}
-            </div>
+          <div className="flex flex-col items-start lg:items-end gap-2">
+            <span className="lbl text-[10px] text-[var(--cobalt)]">Direct Store Support</span>
+            <a
+              href={`mailto:${siteContent.supportEmail}`}
+              onClick={(e) => {
+                if (editMode) e.preventDefault();
+              }}
+              className="text-[13px] font-medium text-[var(--ink)] underline decoration-[var(--cobalt)]/45 hover:text-[var(--cobalt)] break-all"
+            >
+              {siteContent.supportEmail}
+            </a>
           </div>
         </div>
 

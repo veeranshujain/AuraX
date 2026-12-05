@@ -512,16 +512,34 @@ export async function signInCustomerWithPassword(
 ): Promise<{ ok: boolean; user?: { id: string; name: string; email: string }; error?: string }> {
   const client = getSupabaseClient();
   if (!client) return { ok: false, error: 'Supabase client is unavailable.' };
+  const cleanEmail = email.trim();
   const { data, error } = await client.auth.signInWithPassword({
-    email: email.trim(),
+    email: cleanEmail,
     password,
   });
   if (error || !data.user) {
-    return { ok: false, error: error?.message || 'Invalid email or password.' };
+    const rawMsg = (error?.message || '').trim();
+    const lower = rawMsg.toLowerCase();
+    if (lower.includes('invalid login credentials') || lower.includes('invalid_credentials')) {
+      return {
+        ok: false,
+        error:
+          'Invalid email or password. Double-check your email and password, use "Forgot Password?" below if you created this account with Google or forgot your password, or sign in with Google.',
+      };
+    }
+    if (lower.includes('email not confirmed')) {
+      return {
+        ok: false,
+        error:
+          'Your email is not confirmed yet. Open the verification link sent to your inbox, then sign in.',
+      };
+    }
+    return { ok: false, error: rawMsg || 'Invalid email or password.' };
   }
-  const userEmail = data.user.email || email.trim();
+  const userEmail = data.user.email || cleanEmail;
   const fullName =
     (data.user.user_metadata?.full_name as string | undefined)?.trim() ||
+    (data.user.user_metadata?.name as string | undefined)?.trim() ||
     userEmail.split('@')[0];
   return { ok: true, user: { id: data.user.id, name: fullName, email: userEmail } };
 }
@@ -704,9 +722,31 @@ export async function fetchRemoteCmsPayload(): Promise<CmsFetchResult> {
           })
         : DEFAULT_PRODUCTS,
       siteContent: hasSiteContent
-        ? { ...DEFAULT_SITE_CONTENT, ...raw.siteContent }
+        ? {
+            ...DEFAULT_SITE_CONTENT,
+            ...raw.siteContent,
+            supportEmail:
+              !raw.siteContent?.supportEmail?.trim() ||
+              raw.siteContent.supportEmail === 'support@aurax.editions' ||
+              raw.siteContent.supportEmail === 'AuraX.supports@gmail.com'
+                ? DEFAULT_SITE_CONTENT.supportEmail
+                : raw.siteContent.supportEmail.trim(),
+            workWithUsEmail:
+              !raw.siteContent?.workWithUsEmail?.trim() ||
+              raw.siteContent.workWithUsEmail === 'support@aurax.editions' ||
+              raw.siteContent.workWithUsEmail === 'AuraX.supports@gmail.com' ||
+              raw.siteContent.workWithUsEmail === 'devrajoberoi@gmail.com'
+                ? DEFAULT_SITE_CONTENT.workWithUsEmail
+                : raw.siteContent.workWithUsEmail.trim(),
+          }
         : DEFAULT_SITE_CONTENT,
-      faqs: hasFaqs ? raw.faqs! : DEFAULT_FAQS,
+      faqs: hasFaqs
+        ? raw.faqs!.map((f) =>
+            f.id === 'faq-help' && f.a.includes('AuraX.supports@gmail.com')
+              ? { ...f, a: f.a.replace(/AuraX\.supports@gmail\.com/g, DEFAULT_SITE_CONTENT.supportEmail) }
+              : f,
+          )
+        : DEFAULT_FAQS,
       insights: hasInsights
         ? {
             ...DEFAULT_HOMEPAGE_INSIGHTS,
@@ -813,6 +853,299 @@ export async function publishRemoteCmsPayload(
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Supabase CMS write failed.',
+    };
+  }
+}
+
+export async function syncCustomerProfile(): Promise<{
+  ok: boolean;
+  tableMissing?: boolean;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase is not configured.' };
+  const { data: sessionData } = await client.auth.getSession();
+  const user = sessionData.session?.user;
+  if (!user || !user.email) return { ok: false };
+
+  try {
+    const { data, error } = await client.rpc('sync_my_customer_profile');
+
+    if (error) {
+      const msg = (error.message || '').toLowerCase();
+      if (
+        error.code === 'PGRST202' ||
+        error.code === 'PGRST205' ||
+        error.code === '42883' ||
+        error.code === '42P01' ||
+        msg.includes('sync_my_customer_profile') ||
+        msg.includes('customer_profiles')
+      ) {
+        return { ok: false, tableMissing: true };
+      }
+      return { ok: false, error: error.message };
+    }
+
+    const resObj = data as { ok?: boolean; error?: string } | null;
+    if (resObj && resObj.ok === false) {
+      return { ok: false, error: resObj.error || 'Unable to sync customer profile.' };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to sync customer profile.',
+    };
+  }
+}
+
+interface DbProductReviewRow {
+  id: string;
+  product_id: string;
+  customer_id: string | null;
+  author: string;
+  rating: number;
+  comment: string;
+  is_admin_curated: boolean;
+  created_at: string;
+}
+
+function mapDbReview(row: DbProductReviewRow): ProductReview {
+  return {
+    id: row.id,
+    productId: row.product_id,
+    customerId: row.customer_id || undefined,
+    isAdminCurated: Boolean(row.is_admin_curated),
+    author: row.author,
+    rating: Number(row.rating) || 5,
+    comment: row.comment,
+    createdAt: row.created_at,
+  };
+}
+
+export async function fetchProductReviews(): Promise<{
+  ok: boolean;
+  reviews: ProductReview[];
+  tableMissing?: boolean;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { ok: false, reviews: [], error: 'Supabase is not configured.' };
+  }
+  try {
+    const { data, error } = await client
+      .from('product_reviews')
+      .select('id, product_id, customer_id, author, rating, comment, is_admin_curated, created_at')
+      .order('created_at', { ascending: false })
+      .limit(500);
+
+    if (error) {
+      const msg = (error.message || '').toLowerCase();
+      if (error.code === 'PGRST205' || error.code === '42P01' || msg.includes('product_reviews')) {
+        return { ok: false, reviews: [], tableMissing: true };
+      }
+      return { ok: false, reviews: [], error: error.message };
+    }
+
+    return {
+      ok: true,
+      reviews: ((data || []) as DbProductReviewRow[]).map(mapDbReview),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reviews: [],
+      error: err instanceof Error ? err.message : 'Failed to load reviews.',
+    };
+  }
+}
+
+export async function submitProductReview(input: {
+  id?: string;
+  productId: string;
+  author: string;
+  rating: number;
+  comment: string;
+  isAdminCurated?: boolean;
+}): Promise<{
+  ok: boolean;
+  review?: ProductReview;
+  authRequired?: boolean;
+  tableMissing?: boolean;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase is not configured.' };
+
+  const reviewId = input.id || `rev-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const cleanAuthor = input.author.trim().slice(0, 120);
+  const cleanComment = input.comment.trim().slice(0, 3000);
+  const clampedRating = Math.min(5, Math.max(1, Math.round(input.rating)));
+
+  if (!cleanAuthor || !cleanComment) {
+    return { ok: false, error: 'Please provide both your name and review comment.' };
+  }
+
+  try {
+    const { data: userData, error: userErr } = await client.auth.getUser();
+    if (userErr || !userData?.user) {
+      return {
+        ok: false,
+        authRequired: true,
+        error: 'Please sign in to your AuraX account before submitting a review.',
+      };
+    }
+
+    const { data, error } = await client
+      .from('product_reviews')
+      .insert({
+        id: reviewId,
+        product_id: input.productId,
+        customer_id: userData.user.id,
+        author: cleanAuthor,
+        rating: clampedRating,
+        comment: cleanComment,
+        is_admin_curated: Boolean(input.isAdminCurated),
+      })
+      .select('id, product_id, customer_id, author, rating, comment, is_admin_curated, created_at')
+      .single();
+
+    if (error) {
+      const msg = (error.message || '').toLowerCase();
+      if (error.code === '23505' || msg.includes('uidx_product_reviews_one_per_customer')) {
+        return {
+          ok: false,
+          error: 'You have already submitted a review for this edition.',
+        };
+      }
+      if (error.code === 'PGRST205' || error.code === '42P01' || msg.includes('product_reviews')) {
+        return { ok: false, tableMissing: true, error: error.message };
+      }
+      return { ok: false, error: error.message };
+    }
+
+    return { ok: true, review: mapDbReview(data as DbProductReviewRow) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to save review.',
+    };
+  }
+}
+
+export async function adminSaveProductReview(input: {
+  id: string;
+  productId: string;
+  author: string;
+  rating: number;
+  comment: string;
+  createdAt?: string;
+}): Promise<{
+  ok: boolean;
+  review?: ProductReview;
+  tableMissing?: boolean;
+  error?: string;
+}> {
+  const authCheck = await verifySupabaseAdminAccess();
+  if (!authCheck.session || !authCheck.isAdmin) {
+    return { ok: false, error: 'Verified admin authentication is required to manage reviews.' };
+  }
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase is not configured.' };
+
+  const cleanAuthor = input.author.trim().slice(0, 120);
+  const cleanComment = input.comment.trim().slice(0, 3000);
+  const clampedRating = Math.min(5, Math.max(1, Math.round(input.rating)));
+
+  try {
+    const { data: existing, error: selErr } = await client
+      .from('product_reviews')
+      .select('id')
+      .eq('id', input.id)
+      .maybeSingle();
+
+    if (selErr) {
+      const msg = (selErr.message || '').toLowerCase();
+      if (selErr.code === 'PGRST205' || selErr.code === '42P01' || msg.includes('product_reviews')) {
+        return { ok: false, tableMissing: true, error: selErr.message };
+      }
+      return { ok: false, error: selErr.message };
+    }
+
+    const query = existing
+      ? client
+          .from('product_reviews')
+          .update({
+            product_id: input.productId,
+            author: cleanAuthor,
+            rating: clampedRating,
+            comment: cleanComment,
+            is_admin_curated: true,
+          })
+          .eq('id', input.id)
+      : client.from('product_reviews').insert({
+          id: input.id,
+          product_id: input.productId,
+          customer_id: authCheck.session.user.id,
+          author: cleanAuthor,
+          rating: clampedRating,
+          comment: cleanComment,
+          is_admin_curated: true,
+          created_at: input.createdAt || new Date().toISOString(),
+        });
+
+    const { data, error } = await query
+      .select('id, product_id, customer_id, author, rating, comment, is_admin_curated, created_at')
+      .single();
+
+    if (error) {
+      const msg = (error.message || '').toLowerCase();
+      if (error.code === 'PGRST205' || error.code === '42P01' || msg.includes('product_reviews')) {
+        return { ok: false, tableMissing: true, error: error.message };
+      }
+      return { ok: false, error: error.message };
+    }
+
+    return { ok: true, review: mapDbReview(data as DbProductReviewRow) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to save review.',
+    };
+  }
+}
+
+export async function adminDeleteProductReview(reviewId: string): Promise<{
+  ok: boolean;
+  tableMissing?: boolean;
+  error?: string;
+}> {
+  const authCheck = await verifySupabaseAdminAccess();
+  if (!authCheck.session || !authCheck.isAdmin) {
+    return { ok: false, error: 'Verified admin authentication is required to delete reviews.' };
+  }
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase is not configured.' };
+
+  try {
+    const { error } = await client
+      .from('product_reviews')
+      .delete()
+      .eq('id', reviewId);
+
+    if (error) {
+      const msg = (error.message || '').toLowerCase();
+      if (error.code === 'PGRST205' || error.code === '42P01' || msg.includes('product_reviews')) {
+        return { ok: false, tableMissing: true, error: error.message };
+      }
+      return { ok: false, error: error.message };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to delete review.',
     };
   }
 }

@@ -24,8 +24,10 @@ import {
 import {
   Currency,
   Product,
-  formatPrice,
-  getEffectivePriceUsd,
+  formatInrPrice,
+  getBasePriceInr,
+  getEffectivePriceInr,
+  validateToroPayPaymentLink,
 } from '../data/products';
 import { CustomerUser, OrderRecord, OrderStatus, OwnedEdition } from '../utils/storage';
 import { ProductTextures } from '../utils/textures';
@@ -541,7 +543,7 @@ export const WishlistDrawer: React.FC<WishlistDrawerProps> = ({
           <div className="space-y-5">
             {savedItems.map((product) => {
               const tex = textures[product.id];
-              const effUsd = getEffectivePriceUsd(product);
+              const effInr = getEffectivePriceInr(product);
               const isAvailable = product.available !== false;
               const isPremium = product.category === 'PREMIUM';
 
@@ -589,7 +591,7 @@ export const WishlistDrawer: React.FC<WishlistDrawerProps> = ({
                         </div>
                       </div>
                       <span className="font-serif-editorial text-lg tabular-nums shrink-0">
-                        {formatPrice(effUsd, currency)}
+                        {formatInrPrice(effInr)}
                       </span>
                     </div>
 
@@ -643,6 +645,7 @@ interface BagDrawerProps {
   bag: Record<string, number>;
   user: CustomerUser | null;
   orders: OrderRecord[];
+  supportEmail?: string;
   onClose: () => void;
   onSetQty: (productId: string, qty: number) => void;
   onCreateOrder: (
@@ -674,6 +677,7 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
   bag,
   user,
   orders,
+  supportEmail = 'devrajoberoi@gmail.com',
   onClose,
   onSetQty,
   onCreateOrder,
@@ -687,6 +691,7 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [paymentRedirectError, setPaymentRedirectError] = useState('');
   const [pendingPaymentUrl, setPendingPaymentUrl] = useState<string | null>(null);
+  const [openedPaymentLink, setOpenedPaymentLink] = useState(false);
   const [paidDownloadLinks, setPaidDownloadLinks] = useState<{ title: string; url: string }[]>([]);
   const [paidDownloadError, setPaidDownloadError] = useState('');
   const [checkoutBusy, setCheckoutBusy] = useState(false);
@@ -725,6 +730,7 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
     if (items.length > 0) {
       setReceipt(null);
       setPendingPaymentUrl(null);
+      setOpenedPaymentLink(false);
       setPaidDownloadLinks([]);
       setPaidDownloadError('');
     }
@@ -734,18 +740,22 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
   const hasMultipleQty = items.some((entry) => entry.qty > 1);
   const singleProductViolation = hasMultipleProducts || hasMultipleQty;
   const singleActiveProduct = !singleProductViolation && items.length === 1 ? items[0].product : null;
+  const rawToroUrl = singleActiveProduct?.toropayPaymentLink?.trim() || '';
+  const toroValidation = validateToroPayPaymentLink(rawToroUrl);
+  const missingPaymentConfiguration =
+    Boolean(singleActiveProduct) && (!rawToroUrl || !toroValidation.valid);
 
   const bagSignature = items.map((e) => `${e.product.id}:${e.qty}`).join('|');
 
-  const originalTotalUsd = items.reduce(
-    (sum, entry) => sum + entry.product.priceUsd * entry.qty,
+  const originalTotalInr = items.reduce(
+    (sum, entry) => sum + getBasePriceInr(entry.product) * entry.qty,
     0,
   );
-  const subtotalUsd = items.reduce(
-    (sum, entry) => sum + getEffectivePriceUsd(entry.product) * entry.qty,
+  const subtotalInr = items.reduce(
+    (sum, entry) => sum + getEffectivePriceInr(entry.product) * entry.qty,
     0,
   );
-  const savingsUsd = Math.max(0, originalTotalUsd - subtotalUsd);
+  const savingsInr = Math.max(0, originalTotalInr - subtotalInr);
 
   const handleKeepSingleProduct = (targetId: string) => {
     items.forEach((entry) => {
@@ -817,18 +827,21 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
 
     idempotencyKeyRef.current = null;
     setReceipt(res.order);
+    setOpenedPaymentLink(false);
 
     if (res.paymentUrl) {
       setPendingPaymentUrl(res.paymentUrl);
-      setStatusNotice('Order saved safely. Redirecting to ToroPay checkout...');
-      window.location.assign(res.paymentUrl);
+      setPaymentRedirectError('');
+      setStatusNotice(
+        'Order recorded as Pending. Review your Order ID and exact INR total below before opening ToroPay.',
+      );
       return;
     }
 
     setPendingPaymentUrl(null);
     setPaymentRedirectError(
       res.paymentUrlError ||
-        'No valid ToroPay Fixed Payment Link is configured for this edition yet. Your order is preserved safely as Pending.',
+        'Payment is currently unavailable for this edition. Your order has been saved as Pending and has not been paid.',
     );
   };
 
@@ -894,15 +907,15 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                   ? 'Order Confirmed & Editions Unlocked'
                   : activeReceipt.status === 'Rejected' || activeReceipt.status === 'Failed'
                     ? `Order ${activeReceipt.status}`
-                    : 'Order Recorded · Pending Confirmation'}
+                    : 'Order Saved · Pending Payment'}
               </h3>
 
               <p className="text-[13px] text-[var(--muted)] m-0 mb-4 leading-relaxed">
                 {isPaidReceipt
                   ? `Issued to ${activeReceipt.customerName} (${activeReceipt.customerEmail}). Your license keys and downloadable files are unlocked in your Library.`
                   : activeReceipt.status === 'Rejected' || activeReceipt.status === 'Failed'
-                    ? 'Order was not confirmed. Digital editions remain locked until confirmed.'
-                    : `Order saved for ${activeReceipt.customerName} (${activeReceipt.customerEmail}) with server-calculated INR pricing. Your editions will unlock in your Library once confirmed.`}
+                    ? 'This order was not confirmed. Digital editions remain locked and have not been fulfilled.'
+                    : `Order saved for ${activeReceipt.customerName} (${activeReceipt.customerEmail}) as Pending (unpaid). Payment confirmation is manual — your Library unlocks only after an AuraX admin verifies your payment.`}
               </p>
 
               <div className="border-t border-[var(--rule-soft)] pt-3 space-y-2">
@@ -914,7 +927,7 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                     <span className="tabular-nums font-medium shrink-0">
                       {it.lineTotalInr !== undefined
                         ? formatInrAmount(it.lineTotalInr)
-                        : formatPrice(it.unitPriceUsd * it.quantity, activeReceipt.currency)}
+                        : formatInrPrice(Math.round(it.unitPriceUsd * 85) * it.quantity)}
                     </span>
                   </div>
                 ))}
@@ -929,7 +942,7 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                   )}
 
                 <div className="flex items-center justify-between pt-2 border-t border-[var(--rule-soft)] font-semibold">
-                  <span className="lbl">{isPaidReceipt ? 'Total Paid' : 'Order Total'}</span>
+                  <span className="lbl">{isPaidReceipt ? 'Total Paid' : 'Final Amount (INR)'}</span>
                   <span className="font-serif-editorial text-xl tabular-nums">
                     {activeReceipt.totalFormatted}
                   </span>
@@ -943,9 +956,19 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                 className="p-3.5 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12.5px] text-[var(--vermilion)] flex items-start gap-2"
               >
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <div>
-                  <div className="lbl text-[9.5px] mb-1">Payment Link Unavailable</div>
+                <div className="space-y-1">
+                  <div className="lbl text-[9.5px]">Payment Currently Unavailable</div>
                   <p className="m-0 leading-relaxed">{paymentRedirectError}</p>
+                  <p className="m-0 text-[12px] text-[var(--ink)]">
+                    Need help completing payment? Contact{' '}
+                    <a
+                      href={`mailto:${supportEmail}?subject=${encodeURIComponent(`AuraX Order ${activeReceipt.id}`)}`}
+                      className="text-[var(--cobalt)] underline"
+                    >
+                      {supportEmail}
+                    </a>
+                    .
+                  </p>
                 </div>
               </div>
             )}
@@ -959,14 +982,35 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
               </div>
             )}
 
+            {pendingPaymentUrl && !isPaidReceipt && activeReceipt.status === 'Pending' && (
+              <div className="p-3.5 bg-[var(--sheet)] border border-[var(--cobalt)] text-[12px] text-[var(--ink)] space-y-1.5">
+                <div className="lbl text-[9.5px] text-[var(--cobalt)]">
+                  Manual Payment Instructions
+                </div>
+                <p className="m-0 leading-relaxed">
+                  Please pay the exact order amount shown above (
+                  <strong>{activeReceipt.totalFormatted}</strong>). ToroPay payment links do not
+                  automatically enforce or sync the AuraX total.
+                </p>
+                <p className="m-0 text-[var(--muted)] leading-relaxed">
+                  {openedPaymentLink
+                    ? `Payment link opened. After you pay ${activeReceipt.totalFormatted}, your payment is awaiting manual verification by an AuraX admin. Opening the link or returning here does not unlock your edition.`
+                    : 'Payment verification is manual: opening ToroPay or returning to AuraX will not unlock your Library until an admin verifies the transaction against provider records.'}
+                </p>
+              </div>
+            )}
+
             <div className="flex flex-col gap-2.5">
               {pendingPaymentUrl && !isPaidReceipt && activeReceipt.status === 'Pending' && (
                 <a
                   href={pendingPaymentUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => setOpenedPaymentLink(true)}
                   className="h-10 px-4 bg-[var(--cobalt)] text-white lbl inline-flex items-center justify-center gap-2 border border-[var(--cobalt)] hover:bg-[var(--ink)] hover:border-[var(--ink)] transition-colors no-underline"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Continue to ToroPay Payment</span>
+                  <span>Open ToroPay Payment · {activeReceipt.totalFormatted}</span>
                 </a>
               )}
 
@@ -1053,7 +1097,7 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
           <div className="space-y-5">
             {items.map(({ product, qty }) => {
               const tex = textures[product.id];
-              const effUsd = getEffectivePriceUsd(product);
+              const effInr = getEffectivePriceInr(product);
               return (
                 <div
                   key={product.id}
@@ -1080,7 +1124,7 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                         </div>
                       </div>
                       <span className="font-serif-editorial text-lg tabular-nums shrink-0">
-                        {formatPrice(effUsd * qty, currency)}
+                        {formatInrPrice(effInr * qty)}
                       </span>
                     </div>
 
@@ -1165,11 +1209,11 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
             </div>
           )}
 
-          {savingsUsd > 0 && (
+          {savingsInr > 0 && (
             <div className="flex items-center justify-between text-[12px] text-[var(--vermilion)]">
               <span className="lbl">Edition Savings</span>
               <span className="tabular-nums font-medium">
-                -{formatPrice(savingsUsd, currency)}
+                -{formatInrPrice(savingsInr)}
               </span>
             </div>
           )}
@@ -1177,9 +1221,34 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
           <div className="flex items-baseline justify-between">
             <span className="lbl text-[var(--muted)]">Total (INR · Server Verified)</span>
             <span className="font-serif-editorial text-3xl tabular-nums">
-              {formatPrice(subtotalUsd, currency)}
+              {formatInrPrice(subtotalInr)}
             </span>
           </div>
+
+          {!singleProductViolation && missingPaymentConfiguration && (
+            <div
+              role="alert"
+              className="p-3 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12px] text-[var(--ink)] flex items-start gap-2"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[var(--vermilion)]" />
+              <div className="space-y-1">
+                <div className="lbl text-[9.5px] text-[var(--vermilion)]">
+                  Payment Link Currently Unavailable
+                </div>
+                <p className="m-0 leading-snug">
+                  {rawToroUrl && !toroValidation.valid
+                    ? `${toroValidation.error || 'The configured payment link is invalid.'} Saving below creates an unpaid Pending order.`
+                    : 'No ToroPay payment link has been configured for this edition yet. Saving below records an unpaid Pending order for support/admin follow-up.'}
+                </p>
+                <p className="m-0 text-[11.5px] text-[var(--muted)]">
+                  Support:{' '}
+                  <a href={`mailto:${supportEmail}`} className="text-[var(--cobalt)] underline">
+                    {supportEmail}
+                  </a>
+                </p>
+              </div>
+            </div>
+          )}
 
           {!user ? (
             <div className="p-3.5 bg-[var(--sheet)] border border-[var(--rule-soft)]">
@@ -1229,15 +1298,16 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                 <Lock className="w-3.5 h-3.5" />
                 <span>
                   {checkoutBusy
-                    ? 'Preparing Payment...'
-                    : singleActiveProduct?.toropayPaymentLink
-                      ? `Pay with ToroPay · ${formatPrice(subtotalUsd, currency)}`
-                      : `Place Order · ${formatPrice(subtotalUsd, currency)}`}
+                    ? 'Saving Pending Order...'
+                    : missingPaymentConfiguration
+                      ? `Save Pending Order · ${formatInrPrice(subtotalInr)}`
+                      : `Create Order & Pay · ${formatInrPrice(subtotalInr)}`}
                 </span>
               </button>
 
               <p className="text-[11px] text-[var(--muted)] m-0 text-center">
-                Total is verified in INR. Editions unlock in your Library once payment is confirmed.
+                Total is calculated server-side in INR. Payment confirmation is manual; editions
+                unlock in your Library only after admin verification.
               </p>
             </form>
           )}
@@ -1259,6 +1329,7 @@ interface LibraryDrawerProps {
   ordersLoading?: boolean;
   ordersError?: string | null;
   products: Product[];
+  supportEmail?: string;
   onClose: () => void;
   onCustomerAuthSuccess: (user: CustomerUser) => Promise<void> | void;
   onPasswordRecoveryComplete?: () => void;
@@ -1283,6 +1354,8 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   orders,
   ordersLoading = false,
   ordersError = null,
+  products,
+  supportEmail = 'devrajoberoi@gmail.com',
   onClose,
   onCustomerAuthSuccess,
   onPasswordRecoveryComplete,
@@ -1587,7 +1660,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                         <span className="tabular-nums shrink-0">
                           {it.lineTotalInr !== undefined
                             ? formatInrAmount(it.lineTotalInr)
-                            : formatPrice(it.unitPriceUsd * it.quantity, order.currency)}
+                            : formatInrPrice(Math.round(it.unitPriceUsd * 85) * it.quantity)}
                         </span>
                       </div>
                     ))}
@@ -1610,6 +1683,46 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                       {order.totalFormatted}
                     </span>
                   </div>
+
+                  {isPending && (() => {
+                    const matchedProd = products.find((p) => p.id === order.items[0]?.productId);
+                    const rawLink = matchedProd?.toropayPaymentLink?.trim() || '';
+                    const linkCheck = rawLink ? validateToroPayPaymentLink(rawLink) : null;
+                    const validLink = linkCheck?.valid ? linkCheck.normalized : null;
+
+                    return (
+                      <div className="pt-2 border-t border-[var(--rule-soft)] space-y-2">
+                        {validLink ? (
+                          <>
+                            <a
+                              href={validLink}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="w-full h-8 bg-[var(--cobalt)] text-white lbl text-[9.5px] inline-flex items-center justify-center gap-1.5 hover:bg-[var(--ink)] transition-colors no-underline"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span>Open ToroPay Payment · {order.totalFormatted}</span>
+                            </a>
+                            <p className="text-[11px] text-[var(--muted)] m-0 leading-snug">
+                              Pay the exact order total ({order.totalFormatted}). Payment verification
+                              is manual and editions unlock only after admin confirmation.
+                            </p>
+                          </>
+                        ) : (
+                          <p className="text-[11px] text-[var(--vermilion)] m-0 leading-snug">
+                            Payment link unavailable — order is Pending and unpaid. Contact{' '}
+                            <a
+                              href={`mailto:${supportEmail}?subject=${encodeURIComponent(`AuraX Order ${order.id}`)}`}
+                              className="text-[var(--cobalt)] underline"
+                            >
+                              {supportEmail}
+                            </a>
+                            .
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {isPaid && (
                     <div className="pt-1">

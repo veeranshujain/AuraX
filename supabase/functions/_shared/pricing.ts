@@ -7,7 +7,8 @@ export interface CmsProductRecord {
   categoryLabel: string;
   shortFormat: string;
   version: string;
-  priceUsd: number;
+  priceInr?: number;
+  priceUsd?: number;
   discountPercent?: number;
   visible?: boolean;
   available?: boolean;
@@ -102,7 +103,7 @@ export function resolveSafePaymentUrl(raw: unknown): {
     return {
       paymentUrl: null,
       paymentUrlError:
-        'A ToroPay payment link has not been configured for this edition yet. Your order has been saved safely as Pending for admin review.',
+        'Payment is currently unavailable because a ToroPay payment link has not been configured for this edition yet. Your order has been saved as Pending and has not been paid.',
     };
   }
   const trimmed = raw.trim();
@@ -110,7 +111,7 @@ export function resolveSafePaymentUrl(raw: unknown): {
     return {
       paymentUrl: null,
       paymentUrlError:
-        'The configured ToroPay payment link is invalid. Your order has been saved safely as Pending for admin review.',
+        'Payment is currently unavailable because the configured ToroPay payment link is invalid. Your order has been saved as Pending and has not been paid.',
     };
   }
   try {
@@ -119,7 +120,7 @@ export function resolveSafePaymentUrl(raw: unknown): {
       return {
         paymentUrl: null,
         paymentUrlError:
-          'The configured ToroPay payment link must use a valid public https:// URL. Your order has been saved safely as Pending for admin review.',
+          'Payment is currently unavailable because the configured ToroPay payment link must use a valid public https:// URL. Your order has been saved as Pending and has not been paid.',
       };
     }
     return { paymentUrl: parsed.toString(), paymentUrlError: null };
@@ -127,7 +128,7 @@ export function resolveSafePaymentUrl(raw: unknown): {
     return {
       paymentUrl: null,
       paymentUrlError:
-        'The configured ToroPay payment link is malformed. Your order has been saved safely as Pending for admin review.',
+        'Payment is currently unavailable because the configured ToroPay payment link is malformed. Your order has been saved as Pending and has not been paid.',
     };
   }
 }
@@ -135,7 +136,7 @@ export function resolveSafePaymentUrl(raw: unknown): {
 const INR_RATE = 85;
 
 export function getEffectivePriceUsd(product: Pick<CmsProductRecord, 'priceUsd' | 'discountPercent'>): number {
-  const base = Number(product.priceUsd);
+  const base = Number(product.priceUsd ?? 1);
   if (!Number.isFinite(base) || base <= 0) {
     throw new Error('Invalid product base price in CMS.');
   }
@@ -145,7 +146,36 @@ export function getEffectivePriceUsd(product: Pick<CmsProductRecord, 'priceUsd' 
 }
 
 export function convertUsdToInr(usd: number): number {
-  return Math.round((usd * INR_RATE) / 10) * 10;
+  return Math.max(1, Math.round((usd * INR_RATE) / 10) * 10);
+}
+
+export function hasDirectInrPrice(product: Pick<CmsProductRecord, 'priceInr'>): boolean {
+  const raw = Number(product.priceInr);
+  return Number.isFinite(raw) && raw > 0;
+}
+
+export function getBasePriceInr(product: Pick<CmsProductRecord, 'priceInr' | 'priceUsd'>): number {
+  if (hasDirectInrPrice(product)) {
+    return Math.max(1, Math.round(Number(product.priceInr)));
+  }
+  const baseUsd = Number(product.priceUsd);
+  if (Number.isFinite(baseUsd) && baseUsd > 0) {
+    return convertUsdToInr(baseUsd);
+  }
+  throw new Error('Invalid product base price in CMS.');
+}
+
+export function getEffectivePriceInr(
+  product: Pick<CmsProductRecord, 'priceInr' | 'priceUsd' | 'discountPercent'>,
+): number {
+  const rawDisc = Number(product.discountPercent ?? 0);
+  const disc = Number.isFinite(rawDisc) ? Math.min(90, Math.max(0, rawDisc)) : 0;
+  if (hasDirectInrPrice(product)) {
+    const baseInr = getBasePriceInr(product);
+    return Math.max(1, Math.round(baseInr * (1 - disc / 100)));
+  }
+  const effectiveUsd = getEffectivePriceUsd(product);
+  return convertUsdToInr(effectiveUsd);
 }
 
 export async function loadLiveCmsProducts(
@@ -217,8 +247,8 @@ export function computeAuthoritativeOrderPricing(
   }
 
   const pricedItems: PricedLineItem[] = [];
-  let originalTotalUsd = 0;
-  let effectiveTotalUsd = 0;
+  let originalPriceInr = 0;
+  let finalAmountInr = 0;
   let totalQuantity = 0;
   let matchedProduct: CmsProductRecord | null = null;
 
@@ -232,21 +262,30 @@ export function computeAuthoritativeOrderPricing(
     }
     matchedProduct = product;
 
-    const baseUsd = Number(product.priceUsd);
-    if (!Number.isFinite(baseUsd) || baseUsd <= 0) {
-      throw new Error(`Invalid price configuration for "${product.title}".`);
-    }
-
     const rawDisc = Number(product.discountPercent ?? 0);
     const discountPercent = Number.isFinite(rawDisc) ? Math.min(90, Math.max(0, rawDisc)) : 0;
-    const effectiveUnitUsd = getEffectivePriceUsd(product);
 
-    const originalUnitPriceInr = convertUsdToInr(baseUsd);
-    const finalUnitPriceInr = convertUsdToInr(effectiveUnitUsd);
-    const lineTotalInr = convertUsdToInr(effectiveUnitUsd * quantity);
+    let originalUnitPriceInr: number;
+    let finalUnitPriceInr: number;
+    let lineTotalInr: number;
 
-    originalTotalUsd += baseUsd * quantity;
-    effectiveTotalUsd += effectiveUnitUsd * quantity;
+    if (hasDirectInrPrice(product)) {
+      originalUnitPriceInr = getBasePriceInr(product);
+      finalUnitPriceInr = getEffectivePriceInr(product);
+      lineTotalInr = finalUnitPriceInr * quantity;
+    } else {
+      const baseUsd = Number(product.priceUsd);
+      if (!Number.isFinite(baseUsd) || baseUsd <= 0) {
+        throw new Error(`Invalid price configuration for "${product.title}".`);
+      }
+      const effectiveUnitUsd = getEffectivePriceUsd(product);
+      originalUnitPriceInr = convertUsdToInr(baseUsd);
+      finalUnitPriceInr = convertUsdToInr(effectiveUnitUsd);
+      lineTotalInr = convertUsdToInr(effectiveUnitUsd * quantity);
+    }
+
+    originalPriceInr += originalUnitPriceInr * quantity;
+    finalAmountInr += lineTotalInr;
     totalQuantity += quantity;
 
     pricedItems.push({
@@ -263,8 +302,6 @@ export function computeAuthoritativeOrderPricing(
     });
   }
 
-  const originalPriceInr = convertUsdToInr(originalTotalUsd);
-  const finalAmountInr = convertUsdToInr(effectiveTotalUsd);
   const discountInr = Math.max(0, originalPriceInr - finalAmountInr);
 
   if (!Number.isFinite(finalAmountInr) || finalAmountInr <= 0) {

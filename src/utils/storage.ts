@@ -8,7 +8,6 @@ import {
   Product,
   ProductReview,
   SiteContent,
-  formatPrice,
   sortProductsByCategorySequence,
 } from '../data/products';
 import {
@@ -17,13 +16,19 @@ import {
 } from '../data/insights';
 
 export interface CustomerUser {
+  id?: string;
   name: string;
   email: string;
 }
 
 export interface RegisteredUser extends CustomerUser {
+  userId?: string;
   joinedAt: string;
+  lastLoginAt?: string | null;
+  loginCount?: number;
+  status?: string;
   ordersCount: number;
+  paidOrdersCount?: number;
   wishlistCount: number;
 }
 
@@ -70,6 +75,7 @@ export interface OrderRecord {
   finalAmountInr?: number;
   status: OrderStatus;
   transactionReference?: string;
+  verificationNote?: string;
   items: OrderItem[];
 }
 
@@ -155,9 +161,18 @@ export function loadStoreState(): StoreState {
           ...DEFAULT_SITE_CONTENT,
           ...parsed.siteContent,
           supportEmail:
-            parsed.siteContent.supportEmail === 'support@aurax.editions'
+            !parsed.siteContent.supportEmail?.trim() ||
+            parsed.siteContent.supportEmail === 'support@aurax.editions' ||
+            parsed.siteContent.supportEmail === 'AuraX.supports@gmail.com'
               ? DEFAULT_SITE_CONTENT.supportEmail
-              : parsed.siteContent.supportEmail || DEFAULT_SITE_CONTENT.supportEmail,
+              : parsed.siteContent.supportEmail.trim(),
+          workWithUsEmail:
+            !parsed.siteContent.workWithUsEmail?.trim() ||
+            parsed.siteContent.workWithUsEmail === 'support@aurax.editions' ||
+            parsed.siteContent.workWithUsEmail === 'AuraX.supports@gmail.com' ||
+            parsed.siteContent.workWithUsEmail === 'devrajoberoi@gmail.com'
+              ? DEFAULT_SITE_CONTENT.workWithUsEmail
+              : parsed.siteContent.workWithUsEmail.trim(),
         }
       : DEFAULT_SITE_CONTENT;
 
@@ -168,7 +183,11 @@ export function loadStoreState(): StoreState {
     const loadedFaqs: FaqItem[] =
       !Array.isArray(parsed.faqs) || parsed.faqs.length === 0 || hasLegacyDefaultFaqs
         ? DEFAULT_FAQS
-        : parsed.faqs;
+        : parsed.faqs.map((f) =>
+            f.id === 'faq-help' && f.a.includes('AuraX.supports@gmail.com')
+              ? { ...f, a: f.a.replace(/AuraX\.supports@gmail\.com/g, DEFAULT_SITE_CONTENT.supportEmail) }
+              : f,
+          );
 
     const loadedInsights: HomepageInsightsConfig = parsed.insights
       ? {
@@ -250,13 +269,55 @@ export function generateOrderId(): string {
   return `ORD-${num}`;
 }
 
-export function downloadEditionBundle(
+export async function downloadEditionBundle(
   edition: OwnedEdition,
   product?: Product,
   customerName?: string,
-): void {
-  // If Admin uploaded a real digital file for this product, download it too
-  if (product?.digitalFileDataUrl && product.digitalFileName) {
+  protectedAsset?: {
+    signedDownloadUrl?: string | null;
+    fileName?: string | null;
+  },
+): Promise<void> {
+  let triggeredPrimaryAsset = false;
+  const resolvedFileName =
+    protectedAsset?.fileName || product?.digitalFileName || `${edition.productId}-edition`;
+
+  // 1. Preferred: private Supabase Storage short-lived signed URL
+  if (protectedAsset?.signedDownloadUrl) {
+    triggeredPrimaryAsset = true;
+    try {
+      const response = await fetch(protectedAsset.signedDownloadUrl);
+      if (response.ok) {
+        const assetBlob = await response.blob();
+        const objectUrl = URL.createObjectURL(assetBlob);
+        const fileLink = document.createElement('a');
+        fileLink.href = objectUrl;
+        fileLink.download = resolvedFileName;
+        document.body.appendChild(fileLink);
+        fileLink.click();
+        document.body.removeChild(fileLink);
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+      } else {
+        const directLink = document.createElement('a');
+        directLink.href = protectedAsset.signedDownloadUrl;
+        directLink.download = resolvedFileName;
+        directLink.rel = 'noopener noreferrer';
+        document.body.appendChild(directLink);
+        directLink.click();
+        document.body.removeChild(directLink);
+      }
+    } catch {
+      const directLink = document.createElement('a');
+      directLink.href = protectedAsset.signedDownloadUrl;
+      directLink.download = resolvedFileName;
+      directLink.rel = 'noopener noreferrer';
+      document.body.appendChild(directLink);
+      directLink.click();
+      document.body.removeChild(directLink);
+    }
+  } else if (product?.digitalFileDataUrl && product.digitalFileName) {
+    // 2. Legacy Base64 deliverable fallback
+    triggeredPrimaryAsset = true;
     const fileLink = document.createElement('a');
     fileLink.href = product.digitalFileDataUrl;
     fileLink.download = product.digitalFileName;
@@ -283,7 +344,9 @@ export function downloadEditionBundle(
     'INCLUDED DELIVERABLES',
     '----------------------------------------------------',
     product ? product.includes : edition.shortFormat,
-    ...(product?.digitalFileName ? [`Attached File : ${product.digitalFileName}`] : []),
+    ...(resolvedFileName && (protectedAsset?.signedDownloadUrl || product?.digitalFileName)
+      ? [`Attached File : ${resolvedFileName}`]
+      : []),
     ...(product?.deliverableExternalUrl
       ? [`Access Link   : ${product.deliverableExternalUrl}`]
       : []),
@@ -300,13 +363,21 @@ export function downloadEditionBundle(
     '© AuraX Digital Editions',
   ];
 
-  const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `AuraX-${edition.productId}-${edition.version}.txt`;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const triggerLicenseTxt = () => {
+    const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `AuraX-${edition.productId}-${edition.version}.txt`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  if (triggeredPrimaryAsset) {
+    window.setTimeout(triggerLicenseTxt, 350);
+  } else {
+    triggerLicenseTxt();
+  }
 }

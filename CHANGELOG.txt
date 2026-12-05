@@ -1,0 +1,92 @@
+AuraX Audit & Security Hardening — Changed Files Changelog
+===========================================================
+
+Scope & Guardrails Preserved
+----------------------------
+- Preserved AuraX visual identity, 3D curved bookshelf, typography (Newsreader + Inter Tight), palette, layout structure, and existing Supabase schema / public.is_admin() checks.
+- No remote Supabase migrations executed, no Edge Functions deployed, and no production data or secrets modified from this workspace.
+- No historical login timestamps fabricated; no ToroPay API endpoints/keys/links invented.
+
+Summary of Fixes Implemented
+----------------------------
+1. Truthful Customer Login Tracking & Restrictive Storage Policy Hardening (Latest)
+   - Added additive migration `supabase/migrations/20261205000001_truthful_login_and_restrictive_storage.sql`:
+     * Dropped legacy client-parameterized `public.sync_my_customer_profile(BOOLEAN)` overload so clients can no longer pass `p_is_login_event = true` to inflate `login_count`.
+     * Replaced with zero-argument `SECURITY DEFINER` function `public.sync_my_customer_profile()` (`SET search_path = public, auth`), revoked from `PUBLIC` / `anon` / `authenticated` and granted `EXECUTE` strictly to `authenticated`.
+     * Compares authoritative `auth.users.last_sign_in_at` against `public.customer_profiles.last_login_at` and increments `login_count` only when `auth.users.last_sign_in_at` is strictly newer (or when recording the initial login), making repeated calls for the same sign-in idempotent.
+     * Continues preserving `'suspended'` account status, syncing `email` and fallback `full_name`, and keeping protected `customer_profiles` columns restricted (`SELECT` + `UPDATE (full_name)` only for `authenticated`).
+     * Enforces bucket `aurax-deliverables` `public = false` (`52428800` byte cap) and adds bucket-specific `AS RESTRICTIVE FOR ALL TO public` policy `aurax_deliverables_restrict_to_admin` on `storage.objects` (`(bucket_id IS DISTINCT FROM 'aurax-deliverables') OR public.is_admin()`), blocking any permissive-policy bypass on `aurax-deliverables` without affecting other buckets or `service_role` signed-URL downloads inside `product-deliverable`.
+   - Updated `src/utils/supabaseCms.ts` (`syncCustomerProfile()`) and `src/App.tsx` (`syncCustomerSessionAndOrders()`) to remove the client login boolean and call `sync_my_customer_profile` with zero arguments.
+   - Updated `DEPLOYMENT.md` with read-only SQL audit queries for `storage.objects` policies, `SECURITY DEFINER` `search_path` checks, function execute privileges, and `customer_profiles` column grants.
+
+2. Duplicate Navigation & Action Buttons Removed
+   - Removed duplicate `.mobile-subnav` bar (`src/App.tsx`, `src/index.css`) so mobile navigation lives cleanly inside `.drawer-left`.
+   - Added `.mobile-only-auth-drawer` media rule so `.drawer-left` auth controls do not duplicate desktop/tablet header auth CTAs at >= 768px.
+   - Removed duplicate footer `<nav>` and footer action buttons (`src/components/StorefrontSections.tsx`), keeping brand tagline, description, single support email, and copyright line.
+   - Removed duplicate Help Desk buttons (`Open My Vault & Downloads`, `Saved Wishlist`) from `src/components/StorefrontSections.tsx`.
+   - Removed duplicate `"Open Full Product Editor"` notice button from `src/components/DetailSheet.tsx`, keeping one responsive `"Edit Product"` button.
+
+3. Private Supabase Storage PDF Upload & Protected Downloads
+   - Replaced Base64 JSON deliverable uploads with private Supabase Storage (`aurax-deliverables`, `public = false`, 50 MB max) in `src/utils/supabaseOrders.ts`, `src/components/AdminDrawer.tsx`, `src/App.tsx`, and `supabase/functions/product-deliverable/index.ts`.
+   - Added client + server file-size (`> 0 && <= 50 MB`) and file-type validation with clear error messages, plus storage object cleanup when replaced or cleared.
+   - Preserved paid-entitlement download verification (`orders.payment_status = 'paid'` + `customer_library`), returning 120-second signed Storage download URLs and handling blob/signed-URL downloads in `src/utils/storage.ts`.
+
+4. Supabase RLS, Storage & Edge Function Security Hardening
+   - `supabase/migrations/20261204000001_customer_profiles_and_reviews.sql` and `20261204000002_private_storage_and_security_hardening.sql`:
+     * Revoked customer `INSERT`, `DELETE`, and protected-column `UPDATE` privileges on `public.customer_profiles` (customers may update `full_name` only via column grant + `aurax_guard_customer_profiles()` trigger).
+     * Added `aurax_guard_product_reviews()` BEFORE INSERT/UPDATE trigger plus tightened RLS so non-admin review owners can only edit `author`, `rating`, and `comment` on their own non-curated reviews (`customer_id`, `product_id`, `is_admin_curated`, `created_at`, and `id` remain immutable), while preserving admin moderation (`public.is_admin()`).
+     * Added non-destructive duplicate review check (`DO $$ ... RAISE EXCEPTION ... $$`) before creating `uidx_product_reviews_one_per_customer`.
+     * Hardened table grants and `aurax_touch_updated_at()` `search_path = public`.
+   - Added transactional PostgreSQL RPC `public.aurax_admin_decide_order_payment` (row lock `FOR UPDATE`, strict `'pending'` transition guard preventing confirming rejected orders or rejecting paid orders, idempotent `ON CONFLICT` `customer_library` unlock, atomic `order_audit_logs` insert, and HTTP `409 Conflict` reporting), wired through `supabase/functions/admin-orders/index.ts` and hardened in `supabase/functions/_shared/fulfillment.ts`.
+   - Updated `supabase/functions/_shared/cors.ts` (plus `create-order`, `admin-orders`, `product-deliverable`) to enforce an origin allowlist + `ALLOWED_ORIGINS` env support + `Vary: Origin`.
+   - Updated `supabase/functions/admin-orders/index.ts` to paginate across all Supabase Auth user pages (`list_customers`) and expand order/audit history limits to 1000 rows.
+   - Updated `src/utils/supabaseCms.ts`, `src/components/DetailSheet.tsx`, and `src/App.tsx` so unauthenticated users cannot submit reviews, duplicate non-admin reviews per product are prevented (`23505`), and review submissions await backend confirmation before clearing the form.
+   - Added `validateSafeImageUrl` and `validateHexColor` in `src/data/products.ts` and enforced them across `AdminDrawer.tsx`, `ContextualEditModal.tsx`, and `DetailSheet.tsx`.
+   - Cleaned client-side gateway error text in `src/utils/supabaseOrders.ts`.
+
+5. Complete Inline Product Editing in DetailSheet
+   - Added `PRODUCT_LIST`, `PRODUCT_SPECS`, `PRODUCT_CUSTOM_SECTIONS`, and `PRODUCT_META` inline edit targets across `EditableOverlay.tsx`, `ContextualEditModal.tsx`, and `DetailSheet.tsx`.
+
+6. Cumulative Fixes Included from Previous Pass
+   - Direct INR pricing (`priceInr`) with INR 49 support, controlled numeric input fix, frontend/server discount parity, and legacy `priceUsd` fallback.
+   - Safe manual checkout gating when `toropayPaymentLink` is missing/invalid (`create-order`, `Drawers.tsx`).
+   - Exact support/partnership email defaults (`devrajoberoi@gmail.com` and `devrajoberoi.co@gmail.com`).
+   - Gateway JWT config (`verify_jwt = false` in `supabase/config.toml` with strict in-function JWT & `is_admin()` checks).
+
+Changed & Created Files Included in Changed-Files Archive (26 Files Total)
+--------------------------------------------------------------------------
+1.  supabase/migrations/20261204000001_customer_profiles_and_reviews.sql        [MODIFIED]
+2.  supabase/migrations/20261204000002_private_storage_and_security_hardening.sql [MODIFIED]
+3.  supabase/migrations/20261205000001_truthful_login_and_restrictive_storage.sql [NEW]
+4.  supabase/config.toml                                                          [MODIFIED]
+5.  supabase/functions/_shared/cors.ts                                            [MODIFIED]
+6.  supabase/functions/_shared/pricing.ts                                         [MODIFIED]
+7.  supabase/functions/_shared/fulfillment.ts                                     [MODIFIED]
+8.  supabase/functions/create-order/index.ts                                      [MODIFIED]
+9.  supabase/functions/admin-orders/index.ts                                      [MODIFIED]
+10. supabase/functions/product-deliverable/index.ts                               [MODIFIED]
+11. src/data/products.ts                                                          [MODIFIED]
+12. src/utils/storage.ts                                                          [MODIFIED]
+13. src/utils/textures.ts                                                         [MODIFIED]
+14. src/utils/supabaseCms.ts                                                      [MODIFIED]
+15. src/utils/supabaseOrders.ts                                                   [MODIFIED]
+16. src/components/EditableOverlay.tsx                                            [MODIFIED]
+17. src/components/ContextualEditModal.tsx                                        [MODIFIED]
+18. src/components/AdminDrawer.tsx                                                [MODIFIED]
+19. src/components/DetailSheet.tsx                                                [MODIFIED]
+20. src/components/Drawers.tsx                                                    [MODIFIED]
+21. src/components/ShelfHero.tsx                                                  [MODIFIED]
+22. src/components/StorefrontSections.tsx                                         [MODIFIED]
+23. src/App.tsx                                                                   [MODIFIED]
+24. src/index.css                                                                 [MODIFIED]
+25. CHANGELOG.txt                                                                 [UPDATED]
+26. DEPLOYMENT.md                                                                 [UPDATED]
+
+Deliverables Produced
+---------------------
+- AuraX-fixes-changed-files.zip : Contains the 26 modified/added files above (zero secrets/.env files).
+- AuraX-complete-project.zip    : Contains the full refreshed AuraX project excluding node_modules/, dist/, .git/, .env*, and archive files.
+
+Manual Supabase Deployment Steps (Not Yet Executed)
+---------------------------------------------------
+See DEPLOYMENT.md for exact ordered instructions (read-only audit queries, SQL migrations, Edge Function deployments, and frontend build).

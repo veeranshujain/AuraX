@@ -1,12 +1,13 @@
 import {
   type Product,
-  formatPrice,
+  formatInrPrice,
 } from '../data/products';
 import {
   type OrderItem,
   type OrderRecord,
   type OrderStatus,
   type OwnedEdition,
+  type RegisteredUser,
   downloadEditionBundle,
 } from './storage';
 import { getSupabaseClient } from './supabaseCms';
@@ -88,6 +89,8 @@ async function parseFunctionErrorPayload(
   fnName: string,
 ): Promise<{ payload: Record<string, unknown> | null; httpStatus?: number }> {
   if (!error || typeof error !== 'object') return { payload: null };
+  const errName = (error as { name?: string }).name || '';
+  const errMessage = (error as { message?: string }).message || '';
   const ctx = (error as { context?: unknown }).context;
   if (ctx && typeof (ctx as Response).clone === 'function') {
     const res = ctx as Response;
@@ -95,7 +98,16 @@ async function parseFunctionErrorPayload(
     try {
       const parsed = await res.clone().json();
       if (parsed && typeof parsed === 'object') {
-        return { payload: parsed as Record<string, unknown>, httpStatus };
+        const obj = parsed as Record<string, unknown>;
+        if (httpStatus === 404 && !obj.error) {
+          return {
+            httpStatus: 404,
+            payload: {
+              error: `Supabase Edge Function "${fnName}" is not deployed yet on this Supabase project (HTTP 404). Deploy "${fnName}" with --no-verify-jwt before checkout.`,
+            },
+          };
+        }
+        return { payload: obj, httpStatus };
       }
     } catch {
       // Fallback if response wasn't JSON
@@ -104,11 +116,30 @@ async function parseFunctionErrorPayload(
       return {
         httpStatus: 404,
         payload: {
-          error: `Supabase Edge Function "${fnName}" is not deployed yet (HTTP 404).`,
+          error: `Supabase Edge Function "${fnName}" is not deployed yet on this Supabase project (HTTP 404). Deploy "${fnName}" with --no-verify-jwt before checkout.`,
+        },
+      };
+    }
+    if (httpStatus === 502 || httpStatus === 503 || httpStatus === 504) {
+      return {
+        httpStatus,
+        payload: {
+          error: `Edge Function "${fnName}" returned gateway error HTTP ${httpStatus}. Verify Edge Function deployment and server secrets in your Supabase project settings.`,
         },
       };
     }
     return { payload: null, httpStatus };
+  }
+  if (
+    errName === 'FunctionsFetchError' ||
+    errMessage.toLowerCase().includes('failed to send a request to the edge function')
+  ) {
+    return {
+      httpStatus: 404,
+      payload: {
+        error: `Could not reach Edge Function "${fnName}". Ensure "${fnName}" is deployed on Supabase (with --no-verify-jwt) and your network connection is active.`,
+      },
+    };
   }
   return { payload: null };
 }
@@ -140,6 +171,7 @@ export function formatInrAmount(amountInr: number): string {
 export function mapDbOrderToOrderRecord(
   row: DbOrderRow,
   items: DbOrderItemRow[],
+  auditMeta?: { transactionReference?: string; verificationNote?: string },
 ): OrderRecord {
   const mappedItems: OrderItem[] =
     items.length > 0
@@ -179,12 +211,13 @@ export function mapDbOrderToOrderRecord(
     totalFormatted:
       row.currency === 'INR'
         ? formatInrAmount(Number(row.final_amount))
-        : formatPrice(Number(row.final_amount) / 85, row.currency),
+        : formatInrPrice(Number(row.final_amount)),
     originalPriceInr: Number(row.original_price),
     discountInr: Number(row.discount),
     finalAmountInr: Number(row.final_amount),
     status: mapDbStatusToOrderStatus(row.payment_status),
-    transactionReference: row.provider_transaction_id || undefined,
+    transactionReference: row.provider_transaction_id || auditMeta?.transactionReference || undefined,
+    verificationNote: auditMeta?.verificationNote || undefined,
     items: mappedItems,
   };
 }
@@ -208,8 +241,18 @@ async function getAccessTokenOrError(): Promise<{ token?: string; error?: string
     return { error: 'Supabase client is not configured.' };
   }
   const { data, error } = await client.auth.getSession();
-  if (error || !data.session?.access_token) {
+  if (error || !data.session) {
     return { error: 'Please sign in to your AuraX account first.' };
+  }
+  const expiresAtMs = (data.session.expires_at ?? 0) * 1000;
+  if (expiresAtMs > 0 && expiresAtMs < Date.now() + 45_000) {
+    const { data: refreshed, error: refreshErr } = await client.auth.refreshSession();
+    if (!refreshErr && refreshed.session?.access_token) {
+      return { token: refreshed.session.access_token };
+    }
+  }
+  if (!data.session.access_token) {
+    return { error: 'Your session expired. Please sign in again.' };
   }
   return { token: data.session.access_token };
 }
@@ -361,9 +404,119 @@ export async function createCheckoutOrder(input: {
   };
 }
 
+export const DELIVERABLES_BUCKET = 'aurax-deliverables';
+export const MAX_DELIVERABLE_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB
+
+const DISALLOWED_DELIVERABLE_EXT_RE = /\.(html?|xhtml|svg|js|mjs|cjs|ts|php|sh|bat|cmd|ps1|vbs)$/i;
+const ALLOWED_DELIVERABLE_EXT_RE =
+  /\.(pdf|epub|zip|tar\.gz|tgz|txt|md|csv|json|fig|psd|docx|xlsx|pptx|mp3|wav|mp4|dmg|pkg|msi)$/i;
+
+export function formatFileSizeLabel(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} MB`;
+}
+
+export function validateDeliverableFile(file: File): { valid: boolean; error?: string } {
+  if (!file || !file.name) {
+    return { valid: false, error: 'Please select a valid file.' };
+  }
+  if (file.size <= 0) {
+    return { valid: false, error: 'Selected file is empty (0 bytes).' };
+  }
+  if (file.size > MAX_DELIVERABLE_SIZE_BYTES) {
+    return {
+      valid: false,
+      error: `File "${file.name}" (${formatFileSizeLabel(file.size)}) exceeds the 50 MB maximum upload limit. Use an external HTTPS download link for larger archives.`,
+    };
+  }
+  const lowerName = file.name.trim().toLowerCase();
+  if (DISALLOWED_DELIVERABLE_EXT_RE.test(lowerName) || !ALLOWED_DELIVERABLE_EXT_RE.test(lowerName)) {
+    return {
+      valid: false,
+      error:
+        'Unsupported deliverable file type. Allowed formats: PDF, EPUB, ZIP, TXT, MD, CSV, JSON, FIG, audio/video, or desktop installers.',
+    };
+  }
+  return { valid: true };
+}
+
+function sanitizePathSegment(raw: string, fallback: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 100);
+  return cleaned || fallback;
+}
+
+export async function uploadPrivateProductDeliverableFile(
+  productId: string,
+  file: File,
+): Promise<{
+  ok: boolean;
+  bucket?: string;
+  path?: string;
+  fileName?: string;
+  mimeType?: string;
+  fileSizeBytes?: number;
+  error?: string;
+}> {
+  const check = validateDeliverableFile(file);
+  if (!check.valid) {
+    return { ok: false, error: check.error };
+  }
+
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase is not configured.' };
+  const authCheck = await getAccessTokenOrError();
+  if (!authCheck.token) return { ok: false, error: authCheck.error };
+
+  const safeProdId = sanitizePathSegment(productId, 'edition');
+  const safeFileName = sanitizePathSegment(file.name, 'deliverable.pdf');
+  const storagePath = `products/${safeProdId}/${Date.now()}-${safeFileName}`;
+
+  const { error } = await client.storage
+    .from(DELIVERABLES_BUCKET)
+    .upload(storagePath, file, {
+      upsert: true,
+      contentType: file.type || (safeFileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream'),
+    });
+
+  if (error) {
+    const msg = (error.message || '').toLowerCase();
+    if (msg.includes('bucket not found') || msg.includes('not found')) {
+      return {
+        ok: false,
+        error:
+          'Private Storage bucket "aurax-deliverables" is missing in Supabase. Run migration 20261204000002_private_storage_and_security_hardening.sql first.',
+      };
+    }
+    return {
+      ok: false,
+      error: `Failed to upload deliverable to private Storage: ${error.message}`,
+    };
+  }
+
+  return {
+    ok: true,
+    bucket: DELIVERABLES_BUCKET,
+    path: storagePath,
+    fileName: file.name,
+    mimeType:
+      file.type ||
+      (safeFileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream'),
+    fileSizeBytes: file.size,
+  };
+}
+
 export async function adminFetchDeliverableMeta(productId: string): Promise<{
   ok: boolean;
   fileName?: string | null;
+  fileSizeBytes?: number | null;
+  storagePath?: string | null;
   externalUrl?: string | null;
   hasBinary?: boolean;
   error?: string;
@@ -390,6 +543,8 @@ export async function adminFetchDeliverableMeta(productId: string): Promise<{
     error?: string;
     deliverable?: {
       fileName?: string | null;
+      fileSizeBytes?: number | null;
+      storagePath?: string | null;
       externalUrl?: string | null;
       hasBinary?: boolean;
     } | null;
@@ -404,6 +559,8 @@ export async function adminFetchDeliverableMeta(productId: string): Promise<{
   return {
     ok: true,
     fileName: payload.deliverable?.fileName ?? null,
+    fileSizeBytes: payload.deliverable?.fileSizeBytes ?? null,
+    storagePath: payload.deliverable?.storagePath ?? null,
     externalUrl: payload.deliverable?.externalUrl ?? null,
     hasBinary: Boolean(payload.deliverable?.hasBinary),
   };
@@ -413,7 +570,9 @@ export async function upsertProtectedProductDeliverable(input: {
   productId: string;
   fileName?: string | null;
   mimeType?: string | null;
-  fileDataUrl?: string | null;
+  fileSizeBytes?: number | null;
+  storageBucket?: string | null;
+  storagePath?: string | null;
   externalUrl?: string | null;
   clearFile?: boolean;
 }): Promise<{ ok: boolean; error?: string }> {
@@ -429,7 +588,9 @@ export async function upsertProtectedProductDeliverable(input: {
       productId: input.productId,
       fileName: input.fileName === undefined ? undefined : input.fileName,
       mimeType: input.mimeType === undefined ? undefined : input.mimeType,
-      fileDataUrl: input.fileDataUrl ?? undefined,
+      fileSizeBytes: input.fileSizeBytes === undefined ? undefined : input.fileSizeBytes,
+      storageBucket: input.storageBucket === undefined ? undefined : input.storageBucket,
+      storagePath: input.storagePath === undefined ? undefined : input.storagePath,
       externalUrl: input.externalUrl === undefined ? undefined : input.externalUrl,
       clearFile: Boolean(input.clearFile),
     },
@@ -478,6 +639,7 @@ export async function downloadProtectedEdition(
     error?: string;
     deliverable?: {
       fileName?: string | null;
+      signedDownloadUrl?: string | null;
       fileDataUrl?: string | null;
       externalUrl?: string | null;
     } | null;
@@ -502,12 +664,17 @@ export async function downloadProtectedEdition(
         ...product,
         digitalFileName: payload.deliverable?.fileName || product.digitalFileName,
         digitalFileDataUrl:
-          payload.deliverable?.fileDataUrl || product.digitalFileDataUrl,
+          payload.deliverable?.signedDownloadUrl
+            ? undefined
+            : payload.deliverable?.fileDataUrl || product.digitalFileDataUrl,
         deliverableExternalUrl: payload.deliverable?.externalUrl || undefined,
       }
     : undefined;
 
-  downloadEditionBundle(edition, enrichedProduct, customerName);
+  await downloadEditionBundle(edition, enrichedProduct, customerName, {
+    signedDownloadUrl: payload.deliverable?.signedDownloadUrl ?? null,
+    fileName: payload.deliverable?.fileName ?? null,
+  });
   return {
     ok: true,
     externalUrl: payload.deliverable?.externalUrl ?? null,
@@ -571,10 +738,29 @@ export async function adminFetchAllOrders(): Promise<{
       arr.push(it);
       itemsMap.set(it.order_id, arr);
     }
+    const rlsAuditMeta = new Map<string, { transactionReference?: string; verificationNote?: string }>();
+    for (const log of (rlsLogs || []) as OrderAuditEntry[]) {
+      if (log.action !== 'payment_confirmed_unlocked' && log.action !== 'admin_rejected_payment') {
+        continue;
+      }
+      const existingMeta = rlsAuditMeta.get(log.order_id) || {};
+      const det = (log.details || {}) as Record<string, unknown>;
+      if (!existingMeta.verificationNote && typeof det.note === 'string' && det.note.trim()) {
+        existingMeta.verificationNote = det.note.trim();
+      }
+      if (
+        !existingMeta.transactionReference &&
+        typeof det.transaction_reference === 'string' &&
+        det.transaction_reference.trim()
+      ) {
+        existingMeta.transactionReference = det.transaction_reference.trim();
+      }
+      rlsAuditMeta.set(log.order_id, existingMeta);
+    }
     return {
       ok: true,
       orders: ((rlsOrders || []) as DbOrderRow[]).map((row) =>
-        mapDbOrderToOrderRecord(row, itemsMap.get(row.id) || []),
+        mapDbOrderToOrderRecord(row, itemsMap.get(row.id) || [], rlsAuditMeta.get(row.id)),
       ),
       auditLogs: (rlsLogs || []) as OrderAuditEntry[],
     };
@@ -605,10 +791,33 @@ export async function adminFetchAllOrders(): Promise<{
     itemsByOrder.set(it.order_id, arr);
   }
 
+  const auditMetaByOrder = new Map<
+    string,
+    { transactionReference?: string; verificationNote?: string }
+  >();
+  for (const log of payload.auditLogs || []) {
+    if (log.action !== 'payment_confirmed_unlocked' && log.action !== 'admin_rejected_payment') {
+      continue;
+    }
+    const existingMeta = auditMetaByOrder.get(log.order_id) || {};
+    const det = (log.details || {}) as Record<string, unknown>;
+    if (!existingMeta.verificationNote && typeof det.note === 'string' && det.note.trim()) {
+      existingMeta.verificationNote = det.note.trim();
+    }
+    if (
+      !existingMeta.transactionReference &&
+      typeof det.transaction_reference === 'string' &&
+      det.transaction_reference.trim()
+    ) {
+      existingMeta.transactionReference = det.transaction_reference.trim();
+    }
+    auditMetaByOrder.set(log.order_id, existingMeta);
+  }
+
   return {
     ok: true,
     orders: (payload.orders || []).map((row) =>
-      mapDbOrderToOrderRecord(row, itemsByOrder.get(row.id) || []),
+      mapDbOrderToOrderRecord(row, itemsByOrder.get(row.id) || [], auditMetaByOrder.get(row.id)),
     ),
     auditLogs: payload.auditLogs || [],
   };
@@ -661,5 +870,163 @@ export async function adminDecideOrderPayment(input: {
   return {
     ok: true,
     order: payload.order ? mapDbOrderToOrderRecord(payload.order, []) : undefined,
+  };
+}
+
+interface AdminCustomerApiItem {
+  userId: string;
+  email: string;
+  name: string;
+  registeredAt: string;
+  status: string;
+  lastLoginAt: string | null;
+  loginCount: number;
+  ordersCount: number;
+  paidOrdersCount: number;
+}
+
+export async function adminFetchRegisteredCustomers(): Promise<{
+  ok: boolean;
+  customers: RegisteredUser[];
+  source: 'edge' | 'rls_fallback';
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { ok: false, customers: [], source: 'edge', error: 'Supabase is not configured.' };
+  }
+  const authCheck = await getAccessTokenOrError();
+  if (!authCheck.token) {
+    return { ok: false, customers: [], source: 'edge', error: authCheck.error };
+  }
+
+  const fnName = 'admin-orders';
+  const { data, error } = await client.functions.invoke(fnName, {
+    body: { action: 'list_customers' },
+    headers: {
+      Authorization: `Bearer ${authCheck.token}`,
+    },
+  });
+
+  const errDetails = error ? await parseFunctionErrorPayload(error, fnName) : { payload: null };
+  const payload = (data || errDetails.payload || {}) as {
+    ok?: boolean;
+    customers?: AdminCustomerApiItem[];
+    error?: string;
+  };
+
+  if (payload.ok && Array.isArray(payload.customers)) {
+    return {
+      ok: true,
+      source: 'edge',
+      customers: payload.customers.map((c) => ({
+        userId: c.userId,
+        name: c.name || c.email.split('@')[0] || 'Customer',
+        email: c.email,
+        joinedAt: c.registeredAt,
+        lastLoginAt: c.lastLoginAt || null,
+        loginCount: c.loginCount || 0,
+        status: c.status || 'active',
+        ordersCount: c.ordersCount || 0,
+        paidOrdersCount: c.paidOrdersCount || 0,
+        wishlistCount: 0,
+      })),
+    };
+  }
+
+  // Fallback when admin-orders Edge Function hasn't been deployed yet: query customer_profiles + orders via Admin RLS
+  if (errDetails.httpStatus === 404) {
+    const [{ data: profiles, error: profErr }, { data: orders }] = await Promise.all([
+      client
+        .from('customer_profiles')
+        .select('user_id, email, full_name, status, registered_at, last_login_at, login_count')
+        .order('registered_at', { ascending: false }),
+      client.from('orders').select('customer_id, customer_email, customer_name, payment_status, created_at'),
+    ]);
+
+    const orderStats = new Map<string, { total: number; paid: number; name?: string; email?: string; firstAt: string }>();
+    for (const o of orders || []) {
+      const cid = String(o.customer_id || o.customer_email || '');
+      if (!cid) continue;
+      const prev = orderStats.get(cid) || {
+        total: 0,
+        paid: 0,
+        name: o.customer_name || undefined,
+        email: o.customer_email || undefined,
+        firstAt: o.created_at,
+      };
+      prev.total += 1;
+      if (o.payment_status === 'paid') prev.paid += 1;
+      if (o.created_at && o.created_at < prev.firstAt) prev.firstAt = o.created_at;
+      orderStats.set(cid, prev);
+    }
+
+    if (!profErr && Array.isArray(profiles) && profiles.length > 0) {
+      const seen = new Set<string>();
+      const combined: RegisteredUser[] = profiles.map((p) => {
+        seen.add(p.user_id);
+        const st = orderStats.get(p.user_id);
+        return {
+          userId: p.user_id,
+          name: p.full_name || p.email.split('@')[0],
+          email: p.email,
+          joinedAt: p.registered_at,
+          lastLoginAt: p.last_login_at || null,
+          loginCount: p.login_count || 0,
+          status: p.status || 'active',
+          ordersCount: st?.total || 0,
+          paidOrdersCount: st?.paid || 0,
+          wishlistCount: 0,
+        };
+      });
+      for (const [cid, st] of orderStats.entries()) {
+        if (!seen.has(cid) && st.email) {
+          combined.push({
+            userId: cid,
+            name: st.name || st.email.split('@')[0],
+            email: st.email,
+            joinedAt: st.firstAt,
+            lastLoginAt: null,
+            loginCount: 0,
+            status: 'active',
+            ordersCount: st.total,
+            paidOrdersCount: st.paid,
+            wishlistCount: 0,
+          });
+        }
+      }
+      return { ok: true, customers: combined, source: 'rls_fallback' };
+    }
+
+    // Derive from existing orders at minimum if customer_profiles table isn't created yet
+    const derivedFromOrders: RegisteredUser[] = Array.from(orderStats.entries())
+      .filter(([, st]) => Boolean(st.email))
+      .map(([cid, st]) => ({
+        userId: cid,
+        name: st.name || (st.email || 'Customer').split('@')[0],
+        email: st.email || '',
+        joinedAt: st.firstAt,
+        lastLoginAt: null,
+        loginCount: 0,
+        status: 'active',
+        ordersCount: st.total,
+        paidOrdersCount: st.paid,
+        wishlistCount: 0,
+      }));
+    return {
+      ok: true,
+      customers: derivedFromOrders,
+      source: 'rls_fallback',
+      error: profErr
+        ? 'Deploy admin-orders & run the SQL migration to see all registered accounts beyond order history.'
+        : undefined,
+    };
+  }
+
+  return {
+    ok: false,
+    customers: [],
+    source: 'edge',
+    error: payload.error || error?.message || 'Failed to load registered customer accounts.',
   };
 }

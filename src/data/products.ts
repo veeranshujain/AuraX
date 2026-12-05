@@ -35,6 +35,7 @@ export interface Product {
   shortFormat: string;
   formatInfo?: string;
   language?: string;
+  priceInr?: number;
   priceUsd: number;
   discountPercent?: number;
   originalPriceLabel?: string;
@@ -61,6 +62,8 @@ export interface Product {
   bestseller?: boolean;
   isNew?: boolean;
   recommended?: boolean;
+  displayRating?: number;
+  displayReviewCount?: number;
   visible?: boolean;
   available?: boolean;
   toropayPaymentLink?: string;
@@ -100,6 +103,8 @@ export interface FaqItem {
 export interface ProductReview {
   id: string;
   productId: string;
+  customerId?: string;
+  isAdminCurated?: boolean;
   author: string;
   rating: number;
   comment: string;
@@ -124,16 +129,43 @@ export const DEFAULT_CURRENCY: Currency = 'INR';
 
 export function convertAmount(usd: number, _currency: Currency = 'INR'): number {
   const rate = CURRENCY_META.INR.rate;
-  return Math.round((usd * rate) / 10) * 10;
+  return Math.max(1, Math.round((usd * rate) / 10) * 10);
 }
 
-export function formatPrice(usd: number, _currency: Currency = 'INR'): string {
-  const converted = convertAmount(usd, 'INR');
+export function hasDirectInrPrice(product: Pick<Product, 'priceInr'>): boolean {
+  return typeof product.priceInr === 'number' && Number.isFinite(product.priceInr) && product.priceInr > 0;
+}
+
+export function getBasePriceInr(product: Pick<Product, 'priceInr' | 'priceUsd'>): number {
+  if (hasDirectInrPrice(product)) {
+    return Math.max(1, Math.round(Number(product.priceInr)));
+  }
+  return Math.max(1, convertAmount(Number(product.priceUsd) || 1, 'INR'));
+}
+
+export function getEffectivePriceInr(
+  product: Pick<Product, 'priceInr' | 'priceUsd' | 'discountPercent'>,
+): number {
+  const disc = product.discountPercent ? Math.min(90, Math.max(0, product.discountPercent)) : 0;
+  if (hasDirectInrPrice(product)) {
+    const baseInr = getBasePriceInr(product);
+    return Math.max(1, Math.round(baseInr * (1 - disc / 100)));
+  }
+  const effectiveUsd = getEffectivePriceUsd(product);
+  return Math.max(1, convertAmount(effectiveUsd, 'INR'));
+}
+
+export function formatInrPrice(amountInr: number): string {
   return new Intl.NumberFormat('en-IN', {
     style: 'currency',
     currency: 'INR',
     maximumFractionDigits: 0,
-  }).format(converted);
+  }).format(Math.max(0, Math.round(Number(amountInr) || 0)));
+}
+
+export function formatPrice(usd: number, _currency: Currency = 'INR'): string {
+  const converted = convertAmount(usd, 'INR');
+  return formatInrPrice(converted);
 }
 
 function isDisallowedHostname(hostname: string): boolean {
@@ -213,6 +245,81 @@ export function validateToroPayPaymentLink(raw: string | undefined): {
   error?: string;
 } {
   return validateSafeHttpsUrl(raw);
+}
+
+const SAFE_DATA_IMAGE_RE =
+  /^data:image\/(png|jpeg|jpg|webp|gif|avif);base64,[A-Za-z0-9+/=]+$/i;
+
+export function validateSafeImageUrl(raw: string | undefined): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    return { valid: true, normalized: '' };
+  }
+  if (/^(javascript|vbscript|file):/i.test(trimmed)) {
+    return { valid: false, normalized: '', error: 'Unsupported URL scheme in image field.' };
+  }
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return { valid: true, normalized: trimmed };
+  }
+  if (SAFE_DATA_IMAGE_RE.test(trimmed)) {
+    return { valid: true, normalized: trimmed };
+  }
+  if (trimmed.toLowerCase().startsWith('data:')) {
+    return {
+      valid: false,
+      normalized: '',
+      error: 'Only PNG, JPEG, WebP, GIF, or AVIF base64 images are allowed.',
+    };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol === 'https:' &&
+      parsed.hostname &&
+      parsed.hostname.includes('.') &&
+      !isDisallowedHostname(parsed.hostname)
+    ) {
+      return { valid: true, normalized: parsed.toString() };
+    }
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return { valid: true, normalized: parsed.toString() };
+    }
+    return {
+      valid: false,
+      normalized: '',
+      error: 'Image URL must start with https:// or be a relative /assets/... path.',
+    };
+  } catch {
+    return {
+      valid: false,
+      normalized: '',
+      error: 'Please enter a valid https:// image URL or /assets/... path.',
+    };
+  }
+}
+
+export function validateHexColor(raw: string | undefined): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return { valid: true, normalized: '' };
+  if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed)) {
+    return { valid: true, normalized: trimmed };
+  }
+  return {
+    valid: false,
+    normalized: '',
+    error: 'Cover background color must be a valid hex code (e.g. #ffc83d).',
+  };
 }
 
 export function formatDynamicCopyright(template?: string): string {
@@ -743,7 +850,7 @@ export const DEFAULT_SITE_CONTENT: SiteContent = {
     'An independent creative marketplace where builders, writers, and studios own their tools outright—DRM-free, offline-ready, and crafted with museum-grade typographic rigor.',
   aboutMission:
     'To empower independent creators and learners across India and worldwide with battle-tested books, notes, software utilities, courses, and verifiable credentials.',
-  supportEmail: 'AuraX.supports@gmail.com',
+  supportEmail: 'devrajoberoi@gmail.com',
   supportHours: 'Mon–Sat · 10:00–19:00 IST (Replies within 12 hours)',
   supportNote:
     'Need help with a license key, INR invoice, or missing bundle download? Reach out below or check our instant vault recovery answers.',
@@ -754,7 +861,7 @@ export const DEFAULT_SITE_CONTENT: SiteContent = {
   workWithUsHeading: 'Work With Us & Get Paid',
   workWithUsDescription:
     'Collaborate with AuraX to publish curated ebooks, notes, templates, courses, or software utilities—and earn revenue directly from your craft while we handle curation, licensing, and delivery.',
-  workWithUsEmail: '',
+  workWithUsEmail: 'devrajoberoi.co@gmail.com',
 };
 
 export const DEFAULT_FAQS: FaqItem[] = [
@@ -776,7 +883,7 @@ export const DEFAULT_FAQS: FaqItem[] = [
   {
     id: 'faq-help',
     q: 'How do I get help with a purchase?',
-    a: 'Email AuraX.supports@gmail.com with your order ID, and we will help you.',
+    a: 'Email devrajoberoi@gmail.com with your order ID, and we will help you.',
   },
 ];
 

@@ -171,8 +171,10 @@ html, body {
   }
 }
 
-.mobile-subnav {
-  display: none;
+@media (min-width: 768px) {
+  .mobile-only-auth-drawer {
+    display: none;
+  }
 }
 
 .nav-link {
@@ -1546,6 +1548,49 @@ html, body {
     inset 0 1px 0 rgba(255, 255, 255, 0.8);
 }
 
+/* Scroll Reveal & Smooth FAQ Accordion */
+.reveal-on-scroll {
+  opacity: 0;
+  transform: translate3d(0, 14px, 0);
+  transition:
+    opacity .46s var(--ease),
+    transform .52s var(--ease-follow);
+  will-change: opacity, transform;
+}
+
+.reveal-on-scroll.is-revealed {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+
+.faq-accordion {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows .34s var(--ease),
+    opacity .26s var(--ease);
+}
+
+.faq-accordion.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.faq-accordion-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+@media (hover: none) {
+  .card-3d:active,
+  .premium-card:active,
+  .about-3d-card:active {
+    transform: translateY(-2px) scale(0.992);
+    transition-duration: .12s;
+  }
+}
+
 /* Mobile Overrides */
 @media (max-width: 767px) {
   main {
@@ -1587,25 +1632,6 @@ html, body {
     height: 22px;
     padding: 0 7px;
     font-size: 8.5px;
-  }
-  .mobile-subnav {
-    grid-column: 1 / -1;
-    display: flex;
-    align-items: center;
-    justify-content: flex-start;
-    gap: 14px;
-    padding-top: 6px;
-    border-top: 1px solid var(--rule-soft);
-    overflow-x: auto;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-  }
-  .mobile-subnav::-webkit-scrollbar {
-    display: none;
-  }
-  .mobile-subnav .nav-link {
-    padding: 3px 0;
-    font-size: 9.5px;
   }
   .hero-banner {
     top: max(96px, calc(50% - var(--H) / 2 - 116px));
@@ -1759,9 +1785,14 @@ html, body {
   .premium-card,
   .premium-foil,
   .about-3d-card,
-  .tab-ind {
+  .tab-ind,
+  .reveal-on-scroll,
+  .faq-accordion {
     transition: none !important;
     animation: none !important;
+  }
+  .reveal-on-scroll {
+    opacity: 1 !important;
   }
   .auth-btn-secondary:hover,
   .auth-btn-secondary:active,
@@ -1771,8 +1802,12 @@ html, body {
   .auth-btn-account:active,
   .box:active,
   .card-3d:hover,
+  .card-3d:active,
   .premium-card:hover,
-  .about-3d-card:hover {
+  .premium-card:active,
+  .about-3d-card:hover,
+  .about-3d-card:active,
+  .reveal-on-scroll {
     transform: none !important;
   }
 }

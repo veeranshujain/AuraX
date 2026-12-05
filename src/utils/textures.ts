@@ -1,8 +1,8 @@
 import {
   Currency,
   Product,
-  formatPrice,
-  getEffectivePriceUsd,
+  formatInrPrice,
+  getEffectivePriceInr,
 } from '../data/products';
 
 const PAPER = '#F2EFE9';
@@ -622,7 +622,7 @@ export function generateAllTextures(
   const sig = `${currency}:${products
     .map(
       (p) =>
-        `${p.id}|${p.title}|${p.editionLine}|${p.subtitle || ''}|${p.author || ''}|${p.category}|${p.shortFormat}|${p.version}|${p.pagesOrSpecs}|${p.priceUsd}|${p.discountPercent || 0}|${p.accent}|${p.coverBgColor || ''}|${Boolean(p.bestseller)}`,
+        `${p.id}|${p.title}|${p.editionLine}|${p.subtitle || ''}|${p.author || ''}|${p.category}|${p.shortFormat}|${p.version}|${p.pagesOrSpecs}|${p.priceInr ?? ''}|${p.priceUsd}|${p.discountPercent || 0}|${p.accent}|${p.coverBgColor || ''}|${Boolean(p.bestseller)}`,
     )
     .join(';')}`;
 
@@ -631,10 +631,10 @@ export function generateAllTextures(
   }
   const map: Record<string, ProductTextures> = {};
   for (const p of products) {
-    const effUsd = getEffectivePriceUsd(p);
+    const effInr = getEffectivePriceInr(p);
     map[p.id] = {
       spineUrl: renderSpineCanvas(p),
-      coverUrl: renderCoverCanvas(p, formatPrice(effUsd, currency)),
+      coverUrl: renderCoverCanvas(p, formatInrPrice(effInr)),
     };
   }
   textureCache.set(sig, map);

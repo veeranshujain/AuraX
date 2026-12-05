@@ -13,16 +13,58 @@ export type EditTarget =
   | {
       kind: 'PRODUCT_TEXT';
       productId: string;
-      field: 'title' | 'editionLine' | 'synopsis';
+      field:
+        | 'title'
+        | 'subtitle'
+        | 'author'
+        | 'editionLine'
+        | 'shortFormat'
+        | 'version'
+        | 'shortDescription'
+        | 'synopsis'
+        | 'fullDescription'
+        | 'detailsOverview'
+        | 'includes'
+        | 'fileSize'
+        | 'pagesOrSpecs'
+        | 'language'
+        | 'deliverableNote';
       label: string;
       value: string;
       multiline?: boolean;
+    }
+  | {
+      kind: 'PRODUCT_PRICING';
+      productId: string;
+      label: string;
     }
   | {
       kind: 'PRODUCT_IMAGE';
       productId: string;
       label: string;
       currentUrl?: string;
+    }
+  | {
+      kind: 'PRODUCT_LIST';
+      productId: string;
+      field: 'highlights' | 'whatsIncluded' | 'tableOfContents' | 'tags';
+      label: string;
+      mode: 'lines' | 'comma';
+    }
+  | {
+      kind: 'PRODUCT_SPECS';
+      productId: string;
+      label: string;
+    }
+  | {
+      kind: 'PRODUCT_CUSTOM_SECTIONS';
+      productId: string;
+      label: string;
+    }
+  | {
+      kind: 'PRODUCT_META';
+      productId: string;
+      label: string;
     }
   | {
       kind: 'INSIGHTS_META';

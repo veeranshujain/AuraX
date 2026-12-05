@@ -43,11 +43,13 @@ import {
   ProductReview,
   ProductSpecification,
   SiteContent,
-  convertAmount,
-  formatPrice,
+  formatInrPrice,
+  getBasePriceInr,
   getCategoryLabel,
-  getEffectivePriceUsd,
+  getEffectivePriceInr,
+  validateHexColor,
   validateSafeHttpsUrl,
+  validateSafeImageUrl,
   validateToroPayPaymentLink,
 } from '../data/products';
 import type { HomepageInsightsConfig } from '../data/insights';
@@ -70,7 +72,10 @@ import {
   adminDecideOrderPayment,
   adminFetchAllOrders,
   adminFetchDeliverableMeta,
+  adminFetchRegisteredCustomers,
+  formatFileSizeLabel,
   formatInrAmount,
+  validateDeliverableFile,
 } from '../utils/supabaseOrders';
 import { compressImageToWebpDataUrl } from '../utils/imageOptimize';
 
@@ -108,7 +113,7 @@ interface AdminDrawerProps {
   onClose: () => void;
   onSaveProduct: (
     product: Product,
-    options?: { clearDigitalFile?: boolean },
+    options?: { clearDigitalFile?: boolean; deliverableFile?: File | null },
   ) => Promise<CmsWriteResult>;
   onPreviewProduct?: (product: Product) => void;
   onDeleteProduct: (productId: string) => Promise<CmsWriteResult>;
@@ -122,6 +127,8 @@ interface AdminDrawerProps {
   onDeleteReview: (reviewId: string) => Promise<CmsWriteResult>;
   onToggleTicketResolved: (ticketId: string) => void;
   onRemoveFromWishlist: (productId: string) => void;
+  initialEditProduct?: Product | null;
+  onClearInitialEditProduct?: () => void;
 }
 
 type AdminTab =
@@ -142,7 +149,8 @@ function createBlankProduct(): Product {
     category: 'EBOOKS',
     categoryLabel: 'Ebook',
     shortFormat: 'PDF + EPUB',
-    priceUsd: 29,
+    priceInr: 499,
+    priceUsd: 6,
     discountPercent: 0,
     version: 'v1.0',
     fileSize: '24 MB',
@@ -196,6 +204,8 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   onDeleteReview,
   onToggleTicketResolved,
   onRemoveFromWishlist,
+  initialEditProduct,
+  onClearInitialEditProduct,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('ANALYTICS');
 
@@ -220,6 +230,13 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const [orderDecisionBusyId, setOrderDecisionBusyId] = useState<string | null>(null);
   const [orderTxRefs, setOrderTxRefs] = useState<Record<string, string>>({});
   const [orderNotes, setOrderNotes] = useState<Record<string, string>>({});
+  const [orderVerifiedChecks, setOrderVerifiedChecks] = useState<Record<string, boolean>>({});
+
+  // Supabase Registered Customers state (real auth/profile records, never synthetic)
+  const [adminCustomers, setAdminCustomers] = useState<RegisteredUser[]>([]);
+  const [adminCustomersLoaded, setAdminCustomersLoaded] = useState(false);
+  const [customersLoading, setCustomersLoading] = useState(false);
+  const [customersError, setCustomersError] = useState('');
 
   const loadAdminOrders = async () => {
     setOrdersLoading(true);
@@ -235,6 +252,22 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     setAdminOrdersLoaded(true);
   };
 
+  const loadAdminCustomers = async () => {
+    setCustomersLoading(true);
+    setCustomersError('');
+    const res = await adminFetchRegisteredCustomers();
+    setCustomersLoading(false);
+    if (!res.ok) {
+      setCustomersError(res.error || 'Failed to load registered customer accounts.');
+      return;
+    }
+    setAdminCustomers(res.customers);
+    setAdminCustomersLoaded(true);
+    if (res.error) {
+      setCustomersError(res.error);
+    }
+  };
+
   // Refresh admin verification whenever the drawer opens
   useEffect(() => {
     if (open && supabaseReady) {
@@ -242,17 +275,21 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     }
   }, [open, supabaseReady, onRefreshAdminAuth]);
 
-  // Fetch all Supabase orders + audit logs whenever verified admin opens drawer
+  // Fetch all Supabase orders, audit logs, and registered customer accounts whenever verified admin opens drawer
   useEffect(() => {
     if (open && unlocked) {
       void loadAdminOrders();
+      void loadAdminCustomers();
     }
   }, [open, unlocked]);
 
   const effectiveOrders = adminOrdersLoaded ? adminOrders : orders;
+  const effectiveCustomers = adminCustomersLoaded ? adminCustomers : registeredUsers;
 
   // Product Editor state
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const [priceInrInput, setPriceInrInput] = useState<string>('499');
+  const [discountInput, setDiscountInput] = useState<string>('0');
   const editingIdRef = useRef<string | null>(null);
   const [highlightsText, setHighlightsText] = useState('');
   const [whatsIncludedText, setWhatsIncludedText] = useState('');
@@ -263,6 +300,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const [additionalImagesDraft, setAdditionalImagesDraft] = useState<string[]>([]);
   const [newGalleryUrl, setNewGalleryUrl] = useState('');
   const [existingBinaryOnServer, setExistingBinaryOnServer] = useState(false);
+  const [pendingDeliverableFile, setPendingDeliverableFile] = useState<File | null>(null);
   const [clearDigitalFile, setClearDigitalFile] = useState(false);
   const [deliverableLoading, setDeliverableLoading] = useState(false);
   const [imageOptimizing, setImageOptimizing] = useState(false);
@@ -355,6 +393,12 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   }, [effectiveOrders, orderSearch, orderStatusFilter]);
 
   const handleAdminDecision = async (orderId: string, action: 'confirm' | 'reject') => {
+    if (action === 'confirm' && !orderVerifiedChecks[orderId]) {
+      setOrdersError(
+        'Please confirm that you independently verified this payment in ToroPay records before unlocking.',
+      );
+      return;
+    }
     setOrdersError('');
     setOrderDecisionBusyId(orderId);
     const res = await adminDecideOrderPayment({
@@ -368,6 +412,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       setOrdersError(res.error || `Failed to ${action} order payment.`);
       return;
     }
+    setOrderVerifiedChecks((prev) => ({ ...prev, [orderId]: false }));
     await loadAdminOrders();
     await onAdminOrdersUpdated?.();
   };
@@ -396,8 +441,16 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
 
   const openEditorFor = (product: Product | null) => {
     const draft: Product = product ? { ...product } : createBlankProduct();
+    const initialBaseInr = getBasePriceInr(draft);
+    const initialDisc = Math.min(90, Math.max(0, Math.round(Number(draft.discountPercent ?? 0))));
     editingIdRef.current = draft.id;
-    setEditingProduct(draft);
+    setEditingProduct({
+      ...draft,
+      priceInr: initialBaseInr,
+      discountPercent: initialDisc,
+    });
+    setPriceInrInput(String(initialBaseInr));
+    setDiscountInput(String(initialDisc));
     setHighlightsText((draft.highlights || []).join('\n'));
     setWhatsIncludedText((draft.whatsIncluded || []).join('\n'));
     setTocText((draft.tableOfContents || []).join('\n'));
@@ -418,6 +471,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     setAdditionalImagesDraft([...(draft.additionalImages || [])]);
     setNewGalleryUrl('');
     setExistingBinaryOnServer(false);
+    setPendingDeliverableFile(null);
     setClearDigitalFile(false);
     setProductEditorError('');
 
@@ -443,6 +497,15 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       setDeliverableLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (open && unlocked && initialEditProduct) {
+      setActiveTab('PRODUCTS');
+      openEditorFor(initialEditProduct);
+      onClearInitialEditProduct?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, unlocked, initialEditProduct]);
 
   const handleCoverImageUpload = async (file: File | undefined) => {
     if (!file || !editingProduct) return;
@@ -478,27 +541,24 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
 
   const handleDigitalFileUpload = (file: File | undefined) => {
     if (!file || !editingProduct) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      if (!result) return;
-      const sizeMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
-      setClearDigitalFile(false);
-      setEditingProduct((prev) =>
-        prev
-          ? {
-              ...prev,
-              digitalFileName: file.name,
-              digitalFileDataUrl: result,
-              fileSize:
-                file.size < 1024 * 1024
-                  ? `${Math.max(1, Math.round(file.size / 1024))} KB`
-                  : `${sizeMb} MB`,
-            }
-          : prev,
-      );
-    };
-    reader.readAsDataURL(file);
+    const validation = validateDeliverableFile(file);
+    if (!validation.valid) {
+      setProductEditorError(validation.error || 'Invalid deliverable file.');
+      return;
+    }
+    setProductEditorError('');
+    setClearDigitalFile(false);
+    setPendingDeliverableFile(file);
+    setEditingProduct((prev) =>
+      prev
+        ? {
+            ...prev,
+            digitalFileName: file.name,
+            digitalFileDataUrl: undefined,
+            fileSize: formatFileSizeLabel(file.size),
+          }
+        : prev,
+    );
   };
 
   const buildFinalizedDraftProduct = (): {
@@ -509,6 +569,18 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     if (!editingProduct.title.trim()) {
       return { error: 'Product title is required.' };
     }
+
+    const parsedInr = Number(priceInrInput);
+    if (!priceInrInput.trim() || !Number.isFinite(parsedInr) || parsedInr < 1) {
+      return {
+        error: 'Base Price (INR) must be at least ₹1 (for example, 49).',
+      };
+    }
+    const finalBaseInr = Math.round(parsedInr);
+    const finalDiscount = Math.min(
+      90,
+      Math.max(0, Math.round(Number(discountInput) || 0)),
+    );
 
     const toroValidation = validateToroPayPaymentLink(editingProduct.toropayPaymentLink);
     if (!toroValidation.valid) {
@@ -523,6 +595,20 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     if (!extDeliverableValidation.valid) {
       return {
         error: `External Deliverable URL error: ${extDeliverableValidation.error || 'Invalid URL'}`,
+      };
+    }
+
+    const coverImgValidation = validateSafeImageUrl(editingProduct.coverImageUrl);
+    if (!coverImgValidation.valid) {
+      return {
+        error: `Cover Image URL error: ${coverImgValidation.error || 'Invalid image URL'}`,
+      };
+    }
+
+    const coverBgValidation = validateHexColor(editingProduct.coverBgColor);
+    if (!coverBgValidation.valid) {
+      return {
+        error: coverBgValidation.error || 'Invalid cover background color.',
       };
     }
 
@@ -552,9 +638,18 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
         content: sec.content.trim(),
       }))
       .filter((sec) => sec.heading || sec.content);
-    const cleanAdditionalImages = additionalImagesDraft
-      .map((u) => u.trim())
-      .filter(Boolean);
+    const cleanAdditionalImages: string[] = [];
+    for (const rawImg of additionalImagesDraft) {
+      const trimmedImg = rawImg.trim();
+      if (!trimmedImg) continue;
+      const imgCheck = validateSafeImageUrl(trimmedImg);
+      if (!imgCheck.valid) {
+        return {
+          error: `Gallery Image URL error: ${imgCheck.error || 'Invalid gallery URL'}`,
+        };
+      }
+      if (imgCheck.normalized) cleanAdditionalImages.push(imgCheck.normalized);
+    }
 
     const optStr = (val?: string) => {
       const t = (val || '').trim();
@@ -579,6 +674,9 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       shortFormat: editingProduct.shortFormat.trim() || 'Digital',
       formatInfo: optStr(editingProduct.formatInfo),
       language: optStr(editingProduct.language),
+      priceInr: finalBaseInr,
+      priceUsd: Math.max(1, Math.round(finalBaseInr / 85)),
+      discountPercent: finalDiscount,
       originalPriceLabel: optStr(editingProduct.originalPriceLabel),
       version: editingProduct.version.trim() || 'v1.0',
       fileSize: editingProduct.fileSize.trim() || 'Digital Archive',
@@ -602,8 +700,8 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
           : ['Instant DRM-free download', 'Commercial project rights included'],
       tags: cleanTags.length > 0 ? cleanTags : undefined,
       customSections: cleanCustomSections.length > 0 ? cleanCustomSections : undefined,
-      coverImageUrl: optStr(editingProduct.coverImageUrl),
-      coverBgColor: optStr(editingProduct.coverBgColor),
+      coverImageUrl: coverImgValidation.normalized || undefined,
+      coverBgColor: coverBgValidation.normalized || undefined,
       additionalImages: cleanAdditionalImages.length > 0 ? cleanAdditionalImages : undefined,
       toropayPaymentLink: toroValidation.normalized || undefined,
       deliverableNote: optStr(editingProduct.deliverableNote),
@@ -626,7 +724,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     }
 
     setCmsSaving(true);
-    const res = await onSaveProduct(built.product, { clearDigitalFile });
+    const res = await onSaveProduct(built.product, {
+      clearDigitalFile,
+      deliverableFile: pendingDeliverableFile,
+    });
     setCmsSaving(false);
     if (!res.ok) {
       setActionError(res.error || 'Failed to save product to Supabase.');
@@ -635,6 +736,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     }
 
     editingIdRef.current = null;
+    setPendingDeliverableFile(null);
     setEditingProduct(null);
     setProductSavedNotice(`"${built.product.title}" synced live to Supabase.`);
     window.setTimeout(() => setProductSavedNotice(''), 3500);
@@ -1100,8 +1202,15 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     const extDeliverableCheck = validateSafeHttpsUrl(
                       editingProduct.deliverableExternalUrl,
                     );
-                    const previewEffectiveUsd = getEffectivePriceUsd(editingProduct);
-                    const previewServerInr = convertAmount(previewEffectiveUsd, 'INR');
+                    const draftInrVal = Math.max(0, Math.round(Number(priceInrInput) || 0));
+                    const draftDiscVal = Math.min(
+                      90,
+                      Math.max(0, Math.round(Number(discountInput) || 0)),
+                    );
+                    const previewServerInr =
+                      draftInrVal > 0
+                        ? Math.max(1, Math.round(draftInrVal * (1 - draftDiscVal / 100)))
+                        : 0;
                     const isExistingProduct = products.some((p) => p.id === editingProduct.id);
                     const isPublished = editingProduct.visible !== false;
 
@@ -1613,7 +1722,15 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                 onClick={() => {
                                   const cleaned = newGalleryUrl.trim();
                                   if (!cleaned) return;
-                                  setAdditionalImagesDraft((prev) => [...prev, cleaned]);
+                                  const check = validateSafeImageUrl(cleaned);
+                                  if (!check.valid || !check.normalized) {
+                                    setProductEditorError(
+                                      check.error || 'Please enter a valid https:// or /assets/... image URL.',
+                                    );
+                                    return;
+                                  }
+                                  setProductEditorError('');
+                                  setAdditionalImagesDraft((prev) => [...prev, check.normalized]);
                                   setNewGalleryUrl('');
                                 }}
                                 className="box lbl"
@@ -1699,31 +1816,41 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                           </div>
                         </section>
 
-                        {/* SECTION 4: PRICING */}
+                        {/* SECTION 4: DIRECT INR PRICING */}
                         <section className="p-4 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-3">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="lbl text-[var(--cobalt)]">4 · Pricing (INR Server Calculated)</span>
+                            <span className="lbl text-[var(--cobalt)]">4 · Pricing (Direct INR ₹)</span>
                             <span className="lbl text-[10px] px-2 py-0.5 bg-[var(--paper)] border border-[var(--rule-soft)] tabular-nums">
-                              Storefront Price: {formatInrAmount(previewServerInr)}
+                              Storefront Price:{' '}
+                              {previewServerInr > 0 ? formatInrAmount(previewServerInr) : 'Enter ₹ amount'}
                             </span>
                           </div>
                           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                             <div>
                               <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                                Base Value (USD Unit) *
+                                Base Price (INR ₹) *
                               </label>
                               <input
-                                type="number"
-                                min={1}
+                                type="text"
+                                inputMode="numeric"
                                 required
-                                value={editingProduct.priceUsd}
-                                onChange={(e) =>
-                                  setEditingProduct({
-                                    ...editingProduct,
-                                    priceUsd: Math.max(1, Number(e.target.value) || 1),
-                                  })
-                                }
-                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                                value={priceInrInput}
+                                placeholder="e.g. 49"
+                                onChange={(e) => {
+                                  const digitsOnly = e.target.value.replace(/[^0-9]/g, '');
+                                  setPriceInrInput(digitsOnly);
+                                  if (digitsOnly !== '') {
+                                    const val = Number(digitsOnly);
+                                    if (Number.isFinite(val) && val > 0) {
+                                      setEditingProduct({
+                                        ...editingProduct,
+                                        priceInr: Math.round(val),
+                                        priceUsd: Math.max(1, Math.round(val / 85)),
+                                      });
+                                    }
+                                  }
+                                }}
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px] tabular-nums"
                               />
                             </div>
                             <div>
@@ -1731,20 +1858,30 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                 Discount (%)
                               </label>
                               <input
-                                type="number"
-                                min={0}
-                                max={90}
-                                value={editingProduct.discountPercent || 0}
-                                onChange={(e) =>
+                                type="text"
+                                inputMode="numeric"
+                                value={discountInput}
+                                placeholder="0"
+                                onChange={(e) => {
+                                  const digitsOnly = e.target.value.replace(/[^0-9]/g, '');
+                                  setDiscountInput(digitsOnly);
+                                  const clamped =
+                                    digitsOnly === ''
+                                      ? 0
+                                      : Math.min(90, Math.max(0, Number(digitsOnly) || 0));
                                   setEditingProduct({
                                     ...editingProduct,
-                                    discountPercent: Math.min(
-                                      90,
-                                      Math.max(0, Number(e.target.value) || 0),
-                                    ),
-                                  })
-                                }
-                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
+                                    discountPercent: clamped,
+                                  });
+                                }}
+                                onBlur={() => {
+                                  const clamped = Math.min(
+                                    90,
+                                    Math.max(0, Math.round(Number(discountInput) || 0)),
+                                  );
+                                  setDiscountInput(String(clamped));
+                                }}
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px] tabular-nums"
                               />
                             </div>
                             <div>
@@ -1765,6 +1902,9 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                               />
                             </div>
                           </div>
+                          <p className="text-[11px] text-[var(--muted)] m-0">
+                            Enter exact whole-rupee pricing (for example, <strong>49</strong> for ₹49). Discounts apply identically on the storefront and server checkout.
+                          </p>
                         </section>
 
                         {/* SECTION 5: CATEGORY & PUBLISHING FLAGS */}
@@ -2102,9 +2242,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                           )}
 
                           <p className="text-[11.5px] text-[var(--muted)] m-0 leading-relaxed">
-                            Customers purchasing this product will be redirected server-side after
-                            order creation to this exact ToroPay fixed-amount link (enforced to 1
-                            product, quantity 1 per checkout).
+                            Customers create a Pending order first and then open this verified
+                            https:// link to pay the exact server-calculated INR total (enforced to
+                            1 product, quantity 1 per checkout). Confirmation remains manual in
+                            Admin → Orders.
                           </p>
                         </section>
 
@@ -2124,24 +2265,37 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
 
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2">
-                              <div className="lbl text-[10px]">Upload Digital File Archive</div>
+                              <div className="lbl text-[10px]">
+                                Upload Private PDF / Archive (Max 50 MB)
+                              </div>
                               <input
                                 type="file"
-                                onChange={(e) => handleDigitalFileUpload(e.target.files?.[0])}
+                                accept=".pdf,.epub,.zip,.txt,.md,.csv,.json,.fig,.mp3,.wav,.mp4,.dmg,.pkg,.msi"
+                                onChange={(e) => {
+                                  handleDigitalFileUpload(e.target.files?.[0]);
+                                  e.target.value = '';
+                                }}
                                 className="text-[11.5px] w-full"
                               />
-                              {(editingProduct.digitalFileName || existingBinaryOnServer) &&
+                              <p className="text-[10.5px] text-[var(--muted)] m-0">
+                                Uploaded directly to private Supabase Storage (<code className="font-mono">aurax-deliverables</code>) and delivered via time-limited signed URLs after payment confirmation.
+                              </p>
+                              {(pendingDeliverableFile ||
+                                editingProduct.digitalFileName ||
+                                existingBinaryOnServer) &&
                                 !clearDigitalFile && (
                                   <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--cobalt)]">
                                     <span className="truncate">
-                                      Protected file:{' '}
-                                      {editingProduct.digitalFileName || 'Stored on server'}
+                                      {pendingDeliverableFile
+                                        ? `Queued upload: ${pendingDeliverableFile.name} (${formatFileSizeLabel(pendingDeliverableFile.size)})`
+                                        : `Protected file: ${editingProduct.digitalFileName || 'Stored in private vault'}`}
                                     </span>
                                     <button
                                       type="button"
                                       onClick={() => {
                                         setClearDigitalFile(true);
                                         setExistingBinaryOnServer(false);
+                                        setPendingDeliverableFile(null);
                                         setEditingProduct({
                                           ...editingProduct,
                                           digitalFileName: undefined,
@@ -2156,7 +2310,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                 )}
                               {clearDigitalFile && (
                                 <div className="text-[11px] text-[var(--vermilion)]">
-                                  Existing binary deliverable will be cleared on Save.
+                                  Existing private deliverable file will be cleared on Save.
                                 </div>
                               )}
                             </div>
@@ -2214,7 +2368,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                           <div className="flex flex-wrap items-center gap-2.5">
                             <button
                               type="submit"
-                              disabled={cmsSaving || imageOptimizing}
+                              disabled={cmsSaving || imageOptimizing || deliverableLoading}
                               className="h-10 px-6 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)] inline-flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed"
                             >
                               {cmsSaving ? (
@@ -2258,7 +2412,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                 ) : (
                   <div className="divide-y divide-[var(--rule-soft)] border border-[var(--rule-soft)] bg-[var(--paper)]">
                     {products.map((p) => {
-                      const effUsd = getEffectivePriceUsd(p);
+                      const effInr = getEffectivePriceInr(p);
                       const isHidden = p.visible === false;
                       const hasToroLink = Boolean(p.toropayPaymentLink?.trim());
                       return (
@@ -2309,7 +2463,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                               </span>
                             </div>
                             <div className="text-[12px] text-[var(--muted)] mt-0.5">
-                              {formatPrice(effUsd, currency)} · {p.shortFormat}
+                              {formatInrPrice(effInr)} · {p.shortFormat}
                               {p.author ? ` · ${p.author}` : ''}
                               {p.digitalFileName ? ` · File: ${p.digitalFileName}` : ''}
                             </div>
@@ -2900,6 +3054,11 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                     <span>Tx Ref: {order.transactionReference}</span>
                                   </div>
                                 )}
+                                {order.verificationNote && (
+                                  <div className="text-[11.5px] text-[var(--ink)]">
+                                    <span>Admin Note: {order.verificationNote}</span>
+                                  </div>
+                                )}
                               </div>
                             </div>
 
@@ -2916,7 +3075,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                             </div>
                           </div>
 
-                          {/* Merchant Confirm / Reject Controls for unverified orders only */}
+                          {/* Merchant Confirm / Reject Controls for Pending orders only */}
                           {isPaid ? (
                             <div className="pt-2 border-t border-[var(--rule-soft)] flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[#173A2B]">
                               <span className="inline-flex items-center gap-1.5 font-medium">
@@ -2928,6 +3087,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                     : ''}
                                 </span>
                               </span>
+                            </div>
+                          ) : order.status !== 'Pending' ? (
+                            <div className="pt-2 border-t border-[var(--rule-soft)] text-[11.5px] text-[var(--vermilion)]">
+                              Order is locked as {order.status}. Digital deliverables remain locked.
                             </div>
                           ) : (
                             <div className="pt-2 border-t border-[var(--rule-soft)] space-y-2">
@@ -2941,7 +3104,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                       [order.id]: e.target.value,
                                     }))
                                   }
-                                  placeholder="Optional payment / transaction reference"
+                                  placeholder="Provider transaction reference"
                                   aria-label={`Transaction reference for ${order.id}`}
                                   className="h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
                                 />
@@ -2960,12 +3123,31 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                 />
                               </div>
 
+                              <label className="flex items-start gap-2 text-[11.5px] text-[var(--ink)] cursor-pointer select-none">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(orderVerifiedChecks[order.id])}
+                                  onChange={(e) =>
+                                    setOrderVerifiedChecks((prev) => ({
+                                      ...prev,
+                                      [order.id]: e.target.checked,
+                                    }))
+                                  }
+                                  className="mt-0.5"
+                                />
+                                <span>
+                                  I independently verified receipt of{' '}
+                                  <strong>{order.totalFormatted}</strong> in ToroPay provider records
+                                  before unlocking deliverables.
+                                </span>
+                              </label>
+
                               <div className="flex flex-wrap gap-2">
                                 <button
                                   type="button"
-                                  disabled={busy}
+                                  disabled={busy || !orderVerifiedChecks[order.id]}
                                   onClick={() => void handleAdminDecision(order.id, 'confirm')}
-                                  className="h-8 px-3 bg-[#173A2B] text-[#E9F7EF] border-0 lbl text-[9.5px] cursor-pointer hover:bg-[var(--cobalt)] disabled:opacity-60"
+                                  className="h-8 px-3 bg-[#173A2B] text-[#E9F7EF] border-0 lbl text-[9.5px] cursor-pointer hover:bg-[var(--cobalt)] disabled:opacity-50 disabled:cursor-not-allowed"
                                 >
                                   {busy ? 'Syncing...' : 'Confirm Payment & Unlock'}
                                 </button>
@@ -2992,26 +3174,47 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                 </p>
                               ) : (
                                 <div className="space-y-1 max-h-40 overflow-y-auto">
-                                  {orderLogs.map((log) => (
-                                    <div
-                                      key={log.id}
-                                      className="p-2 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[11px] flex flex-wrap items-center justify-between gap-2"
-                                    >
-                                      <div>
-                                        <span className="font-mono text-[var(--cobalt)]">
-                                          {log.action}
-                                        </span>{' '}
-                                        · {log.actor_type}
-                                        {log.actor_id ? ` (${log.actor_id})` : ''}
-                                        {log.previous_status || log.new_status
-                                          ? ` · ${log.previous_status || 'new'} → ${log.new_status || '—'}`
-                                          : ''}
+                                  {orderLogs.map((log) => {
+                                    const det = (log.details || {}) as Record<string, unknown>;
+                                    const noteText =
+                                      typeof det.note === 'string' && det.note.trim()
+                                        ? det.note.trim()
+                                        : '';
+                                    const txText =
+                                      typeof det.transaction_reference === 'string' &&
+                                      det.transaction_reference.trim()
+                                        ? det.transaction_reference.trim()
+                                        : '';
+                                    return (
+                                      <div
+                                        key={log.id}
+                                        className="p-2 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[11px] space-y-0.5"
+                                      >
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div>
+                                            <span className="font-mono text-[var(--cobalt)]">
+                                              {log.action}
+                                            </span>{' '}
+                                            · {log.actor_type}
+                                            {log.actor_id ? ` (${log.actor_id})` : ''}
+                                            {log.previous_status || log.new_status
+                                              ? ` · ${log.previous_status || 'new'} → ${log.new_status || '—'}`
+                                              : ''}
+                                          </div>
+                                          <span className="text-[var(--muted)] tabular-nums">
+                                            {new Date(log.created_at).toLocaleString()}
+                                          </span>
+                                        </div>
+                                        {(txText || noteText) && (
+                                          <div className="text-[var(--muted)]">
+                                            {txText && <span className="font-mono">Ref: {txText}</span>}
+                                            {txText && noteText && ' · '}
+                                            {noteText && <span>Note: {noteText}</span>}
+                                          </div>
+                                        )}
                                       </div>
-                                      <span className="text-[var(--muted)] tabular-nums">
-                                        {new Date(log.created_at).toLocaleString()}
-                                      </span>
-                                    </div>
-                                  ))}
+                                    );
+                                  })}
                                 </div>
                               )}
                             </div>
@@ -3028,26 +3231,87 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
             {activeTab === 'USERS' && (
               <div className="space-y-6">
                 <div>
-                  <div className="lbl text-[var(--cobalt)] mb-2">
-                    Registered Customer Vaults ({registeredUsers.length})
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                    <div>
+                      <div className="lbl text-[var(--cobalt)]">
+                        Registered Customer Vaults ({effectiveCustomers.length})
+                      </div>
+                      <p className="text-[12px] text-[var(--muted)] m-0 mt-0.5">
+                        Verified customer accounts, registration timestamps, and live session activity.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={customersLoading}
+                      onClick={() => void loadAdminCustomers()}
+                      className="h-8 px-3 border border-[var(--cobalt)] text-[var(--cobalt)] bg-transparent lbl text-[9.5px] inline-flex items-center gap-1.5 cursor-pointer hover:bg-[var(--cobalt)] hover:text-white transition-colors"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${customersLoading ? 'animate-spin' : ''}`} />
+                      <span>{customersLoading ? 'Syncing...' : 'Refresh Customers'}</span>
+                    </button>
                   </div>
-                  {registeredUsers.length === 0 ? (
+
+                  {customersError && (
+                    <div className="p-3 mb-3 bg-[var(--sheet)] border border-[var(--rule)] text-[12px] text-[var(--muted)] flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[var(--vermilion)]" />
+                      <span>{customersError}</span>
+                    </div>
+                  )}
+
+                  {effectiveCustomers.length === 0 ? (
                     <p className="text-[13px] text-[var(--muted)]">
-                      Users who sign in or complete a purchase will appear here.
+                      {customersLoading
+                        ? 'Loading registered customer vaults...'
+                        : 'Users who register, sign in, or complete a purchase will appear here.'}
                     </p>
                   ) : (
                     <div className="divide-y divide-[var(--rule-soft)] border border-[var(--rule-soft)] bg-[var(--paper)]">
-                      {registeredUsers.map((u) => (
-                        <div key={u.email} className="p-3.5 flex items-center justify-between gap-3">
-                          <div>
-                            <div className="text-[13.5px] font-medium">{u.name}</div>
-                            <div className="text-[12px] text-[var(--muted)]">{u.email}</div>
+                      {effectiveCustomers.map((u) => {
+                        const statusLabel =
+                          u.status === 'pending_confirmation'
+                            ? 'Pending Email'
+                            : u.status === 'suspended'
+                              ? 'Suspended'
+                              : 'Active';
+                        return (
+                          <div
+                            key={u.userId || u.email}
+                            className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-[13.5px] font-medium">{u.name}</span>
+                                <span
+                                  className={`lbl text-[8.5px] px-1.5 py-0.5 border ${
+                                    u.status === 'pending_confirmation'
+                                      ? 'border-[var(--vermilion)] text-[var(--vermilion)]'
+                                      : 'border-[#173A2B] bg-[#173A2B]/10 text-[#173A2B]'
+                                  }`}
+                                >
+                                  {statusLabel}
+                                </span>
+                              </div>
+                              <div className="text-[12px] text-[var(--muted)] truncate">
+                                {u.email}
+                              </div>
+                            </div>
+                            <div className="text-left sm:text-right space-y-0.5 shrink-0">
+                              <div className="lbl text-[9.5px] text-[var(--ink)]">
+                                {u.ordersCount} Orders
+                                {typeof u.paidOrdersCount === 'number' && u.paidOrdersCount > 0
+                                  ? ` (${u.paidOrdersCount} Paid)`
+                                  : ''}{' '}
+                                · Registered {new Date(u.joinedAt).toLocaleDateString()}
+                              </div>
+                              <div className="text-[11px] text-[var(--muted)]">
+                                {u.lastLoginAt
+                                  ? `Last login: ${new Date(u.lastLoginAt).toLocaleString()}`
+                                  : 'No login timestamp recorded yet'}
+                              </div>
+                            </div>
                           </div>
-                          <div className="lbl text-[10px] text-[var(--muted)]">
-                            {u.ordersCount} Orders · Joined {new Date(u.joinedAt).toLocaleDateString()}
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>

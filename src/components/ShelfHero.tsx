@@ -5,8 +5,8 @@ import {
   Category,
   Currency,
   Product,
-  formatPrice,
-  getEffectivePriceUsd,
+  formatInrPrice,
+  getEffectivePriceInr,
   sortProductsByCategorySequence,
 } from '../data/products';
 import { ProductTextures, getMaterialTextures } from '../utils/textures';
@@ -171,7 +171,7 @@ const AnnouncementMarquee: React.FC<{ text: string }> = ({ text }) => {
 export const ShelfHero: React.FC<ShelfHeroProps> = ({
   products,
   textures,
-  currency,
+  currency: _currency,
   announcementBanner,
   heroTagline,
   focusSignal,
@@ -226,8 +226,6 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
   countRef.current = count;
   const totalRef = useRef(total);
   totalRef.current = total;
-  const currencyRef = useRef(currency);
-  currencyRef.current = currency;
   const onActiveChangeRef = useRef(onActiveProductChange);
   onActiveChangeRef.current = onActiveProductChange;
   const onInspectRef = useRef(onInspect);
@@ -344,19 +342,18 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
       .catch(() => {});
   };
 
-  const formatMetaLine = (p: Product, cur: Currency) => {
-    const effUsd = getEffectivePriceUsd(p);
+  const formatMetaLine = (p: Product) => {
+    const effInr = getEffectivePriceInr(p);
     const disc = p.discountPercent && p.discountPercent > 0 ? ` (-${p.discountPercent}%)` : '';
-    return `${p.categoryLabel.toUpperCase()} · ${p.shortFormat} · ${formatPrice(effUsd, cur)}${disc}`;
+    return `${p.categoryLabel.toUpperCase()} · ${p.shortFormat} · ${formatInrPrice(effInr)}${disc}`;
   };
 
   const renderCaption = (idx: number, dir = 1, immediate = false) => {
     const p = productsRef.current[idx];
     if (!p) return;
-    const cur = currencyRef.current;
     swapLine(capTitleRef.current, p.title, 0, dir, immediate);
     swapLine(capSubRef.current, p.editionLine, 55, dir, immediate);
-    swapLine(capMetaRef.current, formatMetaLine(p, cur), 110, dir, immediate);
+    swapLine(capMetaRef.current, formatMetaLine(p), 110, dir, immediate);
   };
 
   useEffect(() => {
@@ -365,7 +362,7 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
     if (p) {
       renderCaption(idx, 1, true);
     }
-  }, [currency, orderedProducts]);
+  }, [_currency, orderedProducts]);
 
   // Sync external focus requests (from Catalog Drawer or Store Grid)
   useEffect(() => {

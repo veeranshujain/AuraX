@@ -36,20 +36,26 @@ import {
 import {
   type AdminAuthResult,
   type CmsWriteResult,
+  adminDeleteProductReview,
+  adminSaveProductReview,
   consumePendingAdminOAuthFlag,
   consumePendingCustomerDrawerFlag,
+  fetchProductReviews,
   fetchRemoteCmsPayload,
   getAuthenticatedCustomerProfile,
   inspectUrlOAuthAndAdminTrigger,
   onSupabaseAuthStateChange,
   publishRemoteCmsPayload,
   signOutSupabase,
+  submitProductReview,
+  syncCustomerProfile,
   verifySupabaseAdminAccess,
 } from './utils/supabaseCms';
 import {
   createCheckoutOrder,
   downloadProtectedEdition,
   fetchCustomerOrdersAndLibrary,
+  uploadPrivateProductDeliverableFile,
   upsertProtectedProductDeliverable,
 } from './utils/supabaseOrders';
 
@@ -93,6 +99,7 @@ export default function App() {
   const [inspectingId, setInspectingId] = useState<string | null>(null);
   const [inspectOriginRect, setInspectOriginRect] = useState<DOMRect | null>(null);
   const [adminPreviewProduct, setAdminPreviewProduct] = useState<Product | null>(null);
+  const [initialAdminEditProduct, setInitialAdminEditProduct] = useState<Product | null>(null);
   const returnToAdminAfterPreviewRef = useRef(false);
   const [drawer, setDrawer] = useState<ActiveDrawer>('NONE');
   const [libraryInitialTab, setLibraryInitialTab] = useState<'LIBRARY' | 'ORDERS'>('LIBRARY');
@@ -156,8 +163,10 @@ export default function App() {
 
     setStore((prev) => ({
       ...prev,
-      user: { name: profile.name, email: profile.email },
+      user: { id: profile.id, name: profile.name, email: profile.email },
     }));
+
+    void syncCustomerProfile();
 
     setOrdersLoading(true);
     const res = await fetchCustomerOrdersAndLibrary();
@@ -235,8 +244,21 @@ export default function App() {
 
   const loadRemoteCms = useCallback(async () => {
     setCmsStatus((prev) => ({ ...prev, loading: true, error: null }));
-    const res = await fetchRemoteCmsPayload();
+    const [res, dbReviewsRes] = await Promise.all([
+      fetchRemoteCmsPayload(),
+      fetchProductReviews(),
+    ]);
     if (!res.ok) {
+      if (dbReviewsRes.ok && dbReviewsRes.reviews.length > 0) {
+        setStore((prev) => {
+          const map = new Map<string, ProductReview>();
+          dbReviewsRes.reviews.forEach((r) => map.set(r.id, r));
+          prev.reviews.forEach((r) => {
+            if (!map.has(r.id)) map.set(r.id, r);
+          });
+          return { ...prev, reviews: Array.from(map.values()) };
+        });
+      }
       setCmsStatus((prev) => ({
         ...prev,
         loading: false,
@@ -247,14 +269,24 @@ export default function App() {
 
     if (res.payload) {
       const payload = res.payload;
-      setStore((prev) => ({
-        ...prev,
-        products: payload.products,
-        siteContent: payload.siteContent,
-        faqs: payload.faqs,
-        insights: payload.insights,
-        reviews: payload.reviews ?? prev.reviews,
-      }));
+      setStore((prev) => {
+        const cmsReviews = payload.reviews ?? prev.reviews;
+        const map = new Map<string, ProductReview>();
+        if (dbReviewsRes.ok) {
+          dbReviewsRes.reviews.forEach((r) => map.set(r.id, r));
+        }
+        cmsReviews.forEach((r) => {
+          if (!map.has(r.id)) map.set(r.id, r);
+        });
+        return {
+          ...prev,
+          products: payload.products,
+          siteContent: payload.siteContent,
+          faqs: payload.faqs,
+          insights: payload.insights,
+          reviews: Array.from(map.values()),
+        };
+      });
       setCmsStatus({
         loading: false,
         syncing: false,
@@ -263,6 +295,16 @@ export default function App() {
         remoteRowEmpty: false,
       });
     } else {
+      if (dbReviewsRes.ok && dbReviewsRes.reviews.length > 0) {
+        setStore((prev) => {
+          const map = new Map<string, ProductReview>();
+          dbReviewsRes.reviews.forEach((r) => map.set(r.id, r));
+          prev.reviews.forEach((r) => {
+            if (!map.has(r.id)) map.set(r.id, r);
+          });
+          return { ...prev, reviews: Array.from(map.values()) };
+        });
+      }
       setCmsStatus({
         loading: false,
         syncing: false,
@@ -726,15 +768,58 @@ export default function App() {
   const handleSaveProduct = useCallback(
     async (
       product: Product,
-      options?: { clearDigitalFile?: boolean },
+      options?: { clearDigitalFile?: boolean; deliverableFile?: File | null },
     ): Promise<CmsWriteResult> => {
       const curr = storeRef.current;
       const { digitalFileDataUrl, deliverableExternalUrl, ...publicMetadata } = product;
+
+      let uploadedStorage:
+        | {
+            bucket: string;
+            path: string;
+            fileName: string;
+            mimeType: string;
+            fileSizeBytes: number;
+          }
+        | undefined;
+
+      if (options?.deliverableFile) {
+        const upRes = await uploadPrivateProductDeliverableFile(
+          product.id,
+          options.deliverableFile,
+        );
+        if (!upRes.ok || !upRes.bucket || !upRes.path) {
+          return {
+            ok: false,
+            error: upRes.error || 'Failed to upload deliverable file to private storage.',
+          };
+        }
+        uploadedStorage = {
+          bucket: upRes.bucket,
+          path: upRes.path,
+          fileName: upRes.fileName || options.deliverableFile.name,
+          mimeType: upRes.mimeType || options.deliverableFile.type || 'application/pdf',
+          fileSizeBytes: upRes.fileSizeBytes ?? options.deliverableFile.size,
+        };
+      }
+
+      const nextPublicMetadata: Product = uploadedStorage
+        ? {
+            ...publicMetadata,
+            digitalFileName: uploadedStorage.fileName,
+          }
+        : options?.clearDigitalFile
+          ? {
+              ...publicMetadata,
+              digitalFileName: undefined,
+            }
+          : publicMetadata;
+
       const idx = curr.products.findIndex((p) => p.id === product.id);
       const nextProducts = sortProductsByCategorySequence(
         idx >= 0
-          ? curr.products.map((p) => (p.id === product.id ? publicMetadata : p))
-          : [publicMetadata, ...curr.products],
+          ? curr.products.map((p) => (p.id === product.id ? nextPublicMetadata : p))
+          : [nextPublicMetadata, ...curr.products],
       );
       const cmsRes = await commitCmsState({ ...curr, products: nextProducts });
       if (!cmsRes.ok) return cmsRes;
@@ -749,10 +834,13 @@ export default function App() {
           productId: product.id,
           fileName: options?.clearDigitalFile
             ? null
-            : digitalFileDataUrl
-              ? product.digitalFileName ?? null
+            : uploadedStorage
+              ? uploadedStorage.fileName
               : undefined,
-          fileDataUrl: digitalFileDataUrl,
+          mimeType: uploadedStorage?.mimeType,
+          fileSizeBytes: uploadedStorage?.fileSizeBytes,
+          storageBucket: uploadedStorage?.bucket,
+          storagePath: uploadedStorage?.path,
           externalUrl:
             deliverableExternalUrl !== undefined
               ? deliverableExternalUrl || null
@@ -870,33 +958,92 @@ export default function App() {
   );
 
   const handleAddReview = useCallback(
-    (input: { productId: string; author: string; rating: number; comment: string }) => {
+    async (input: {
+      productId: string;
+      author: string;
+      rating: number;
+      comment: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      if (!storeRef.current.user) {
+        const msg = 'Please sign in to submit a review.';
+        showToast(msg, 'error');
+        openCustomerAuth('SIGNIN');
+        return { ok: false, error: msg };
+      }
+
       const created: ProductReview = {
         id: `rev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         productId: input.productId,
+        customerId: storeRef.current.user.id,
+        isAdminCurated: adminAuth.isAdmin,
         author: input.author,
         rating: input.rating,
         comment: input.comment,
         createdAt: new Date().toISOString(),
       };
-      if (adminAuth.isAdmin) {
-        const curr = storeRef.current;
-        void commitCmsState({ ...curr, reviews: [created, ...curr.reviews] });
-      } else {
-        // Non-admin visitors cannot write to admin-only aurax_cms_state; store locally until Phase 3 reviews table
-        setStore((prev) => ({ ...prev, reviews: [created, ...prev.reviews] }));
+
+      const res = await submitProductReview({
+        id: created.id,
+        productId: created.productId,
+        author: created.author,
+        rating: created.rating,
+        comment: created.comment,
+        isAdminCurated: adminAuth.isAdmin,
+      });
+
+      if (res.ok && res.review) {
+        setStore((prev) => ({
+          ...prev,
+          reviews: [res.review!, ...prev.reviews.filter((r) => r.id !== res.review!.id)],
+        }));
+        showToast('Review published.');
+        return { ok: true };
       }
+
+      if (adminAuth.isAdmin && res.tableMissing) {
+        const curr = storeRef.current;
+        const cmsRes = await commitCmsState({
+          ...curr,
+          reviews: [created, ...curr.reviews.filter((r) => r.id !== created.id)],
+        });
+        if (cmsRes.ok) {
+          showToast('Review published.');
+          return { ok: true };
+        }
+        const cmsErr = cmsRes.error || 'Could not save review.';
+        showToast(cmsErr, 'error');
+        return { ok: false, error: cmsErr };
+      }
+
+      if (res.authRequired) {
+        openCustomerAuth('SIGNIN');
+      }
+      const errMsg = res.error || 'Could not save review.';
+      showToast(errMsg, 'error');
+      return { ok: false, error: errMsg };
     },
-    [adminAuth.isAdmin, commitCmsState],
+    [adminAuth.isAdmin, commitCmsState, openCustomerAuth, showToast],
   );
 
   const handleSaveReview = useCallback(
     async (review: ProductReview): Promise<CmsWriteResult> => {
+      const dbRes = await adminSaveProductReview({
+        id: review.id,
+        productId: review.productId,
+        author: review.author,
+        rating: review.rating,
+        comment: review.comment,
+        createdAt: review.createdAt,
+      });
+      if (!dbRes.ok && !dbRes.tableMissing) {
+        return { ok: false, error: dbRes.error || 'Failed to save review in Supabase.' };
+      }
+      const savedReview = dbRes.review || review;
       const curr = storeRef.current;
-      const exists = curr.reviews.some((r) => r.id === review.id);
+      const exists = curr.reviews.some((r) => r.id === savedReview.id);
       const nextReviews = exists
-        ? curr.reviews.map((r) => (r.id === review.id ? review : r))
-        : [review, ...curr.reviews];
+        ? curr.reviews.map((r) => (r.id === savedReview.id ? savedReview : r))
+        : [savedReview, ...curr.reviews];
       return commitCmsState({ ...curr, reviews: nextReviews });
     },
     [commitCmsState],
@@ -904,6 +1051,10 @@ export default function App() {
 
   const handleDeleteReview = useCallback(
     async (reviewId: string): Promise<CmsWriteResult> => {
+      const dbRes = await adminDeleteProductReview(reviewId);
+      if (!dbRes.ok && !dbRes.tableMissing) {
+        return { ok: false, error: dbRes.error || 'Failed to delete review from Supabase.' };
+      }
       const curr = storeRef.current;
       return commitCmsState({
         ...curr,
@@ -1091,37 +1242,6 @@ export default function App() {
             </button>
           )}
         </div>
-
-        <nav className="mobile-subnav" aria-label="Mobile Navigation">
-          <button
-            type="button"
-            onClick={() => scrollToSection('home')}
-            className="nav-link lbl"
-          >
-            Home
-          </button>
-          <button
-            type="button"
-            onClick={() => scrollToSection('catalog-grid')}
-            className="nav-link lbl"
-          >
-            Products
-          </button>
-          <button
-            type="button"
-            onClick={() => scrollToSection('about-us')}
-            className="nav-link lbl"
-          >
-            About Us
-          </button>
-          <button
-            type="button"
-            onClick={() => scrollToSection('help-support')}
-            className="nav-link lbl"
-          >
-            Help
-          </button>
-        </nav>
       </header>
 
       {/* Main Content */}
@@ -1184,8 +1304,6 @@ export default function App() {
               insights={store.insights}
               faqs={store.faqs}
               editMode={editMode && adminAuth.isAdmin}
-              isAdmin={!adminAuth.checking && adminAuth.isAdmin}
-              user={store.user}
               onEditTarget={setEditTarget}
               onInspect={handleInspect}
               onFocusOnShelf={handleFocusOnShelf}
@@ -1194,19 +1312,6 @@ export default function App() {
               onDownloadOwned={handleDownloadOwned}
               onSubmitSupportTicket={handleSubmitSupportTicket}
               onNavigateSection={scrollToSection}
-              onOpenWishlist={() => setDrawer('WISHLIST')}
-              onOpenLibrary={() => {
-                setLibraryInitialTab('LIBRARY');
-                setDrawer('LIBRARY');
-              }}
-              onOpenOrders={() => {
-                setLibraryInitialTab('ORDERS');
-                setDrawer('LIBRARY');
-              }}
-              onOpenAuth={openCustomerAuth}
-              onSignOut={() => void handleSignOut()}
-              onOpenBag={() => setDrawer('BAG')}
-              onOpenAdmin={() => setDrawer('ADMIN')}
             />
           </>
         )}
@@ -1224,6 +1329,24 @@ export default function App() {
         ownedEdition={inspectingOwned}
         reviews={store.reviews}
         defaultReviewerName={store.user?.name}
+        currentUserId={store.user?.id}
+        editMode={editMode && adminAuth.isAdmin}
+        isAdmin={!adminAuth.checking && adminAuth.isAdmin}
+        isSignedIn={Boolean(store.user)}
+        onRequestLogin={() => {
+          setInspectingId(null);
+          setAdminPreviewProduct(null);
+          returnToAdminAfterPreviewRef.current = false;
+          openCustomerAuth('SIGNIN');
+        }}
+        onEditTarget={setEditTarget}
+        onOpenFullProductEditor={(prod) => {
+          setInspectingId(null);
+          setAdminPreviewProduct(null);
+          returnToAdminAfterPreviewRef.current = false;
+          setInitialAdminEditProduct(prod);
+          setDrawer('ADMIN');
+        }}
         onClose={() => {
           setInspectingId(null);
           setAdminPreviewProduct(null);
@@ -1276,25 +1399,7 @@ export default function App() {
         </div>
 
         <nav className="flex-1 overflow-y-auto px-5 py-6 space-y-2" aria-label="Drawer Navigation">
-          {[
-            { id: 'home', label: 'Home & 3D Bookshelf' },
-            { id: 'home-highlights', label: 'Curated Spotlights' },
-            { id: 'catalog-grid', label: 'All Digital Editions' },
-            { id: 'about-us', label: 'About AuraX' },
-            { id: 'help-support', label: 'Help, FAQs & Support' },
-            { id: 'work-with-us', label: 'Work With Us' },
-          ].map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => scrollToSection(item.id)}
-              className="w-full py-3 px-3 text-left bg-[var(--paper)] border border-[var(--rule-soft)] hover:border-[var(--cobalt)] hover:text-[var(--cobalt)] font-serif-editorial text-xl cursor-pointer transition-colors"
-            >
-              {item.label}
-            </button>
-          ))}
-
-          <div className="pt-4 mt-4 border-t border-[var(--rule-soft)] space-y-2">
+          <div className="mobile-only-auth-drawer pb-4 mb-4 border-b border-[var(--rule-soft)]">
             {store.user ? (
               <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2.5">
                 <div className="flex items-center gap-2 min-w-0">
@@ -1346,43 +1451,25 @@ export default function App() {
                 </button>
               </div>
             )}
-            <button
-              type="button"
-              onClick={() => setDrawer('WISHLIST')}
-              className="w-full h-10 px-4 border border-[var(--rule)] bg-transparent text-[var(--ink)] lbl text-left flex items-center justify-between cursor-pointer hover:bg-[var(--ink)] hover:text-[var(--paper)] transition-colors"
-            >
-              <span>Wishlist</span>
-              <span>({store.wishlist.length})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setLibraryInitialTab('LIBRARY');
-                setDrawer('LIBRARY');
-              }}
-              className="w-full h-10 px-4 border border-[var(--rule)] bg-transparent text-[var(--ink)] lbl text-left flex items-center justify-between cursor-pointer hover:bg-[var(--ink)] hover:text-[var(--paper)] transition-colors"
-            >
-              <span>Library &amp; My Orders</span>
-              <span>({store.library.length})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setDrawer('BAG')}
-              className="w-full h-10 px-4 bg-[var(--cobalt)] text-white border border-[var(--cobalt)] lbl text-left flex items-center justify-between cursor-pointer hover:bg-[var(--ink)] hover:border-[var(--ink)] transition-colors"
-            >
-              <span>Cart &amp; Checkout</span>
-              <span>({bagCount})</span>
-            </button>
-            {!adminAuth.checking && adminAuth.isAdmin && (
-              <button
-                type="button"
-                onClick={() => setDrawer('ADMIN')}
-                className="w-full h-10 px-4 border border-[var(--rule)] bg-[var(--paper)] text-[var(--ink)] lbl text-left cursor-pointer hover:bg-[var(--ink)] hover:text-[var(--paper)] transition-colors"
-              >
-                Admin Console
-              </button>
-            )}
           </div>
+
+          {[
+            { id: 'home', label: 'Home & 3D Bookshelf' },
+            { id: 'home-highlights', label: 'Curated Spotlights' },
+            { id: 'catalog-grid', label: 'All Digital Editions' },
+            { id: 'about-us', label: 'About AuraX' },
+            { id: 'help-support', label: 'Help, FAQs & Support' },
+            { id: 'work-with-us', label: 'Work With Us' },
+          ].map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => scrollToSection(item.id)}
+              className="w-full py-3 px-3 text-left bg-[var(--paper)] border border-[var(--rule-soft)] hover:border-[var(--cobalt)] hover:text-[var(--cobalt)] font-serif-editorial text-xl cursor-pointer transition-colors"
+            >
+              {item.label}
+            </button>
+          ))}
         </nav>
       </aside>
 
@@ -1406,6 +1493,7 @@ export default function App() {
         bag={store.bag}
         user={store.user}
         orders={store.orders}
+        supportEmail={store.siteContent.supportEmail}
         onClose={() => setDrawer('NONE')}
         onSetQty={handleSetQty}
         onCreateOrder={handleCreateOrder}
@@ -1430,6 +1518,7 @@ export default function App() {
         ordersLoading={ordersLoading}
         ordersError={ordersError}
         products={store.products}
+        supportEmail={store.siteContent.supportEmail}
         onClose={() => setDrawer('NONE')}
         onCustomerAuthSuccess={handleCustomerAuthSuccess}
         onPasswordRecoveryComplete={() => {
@@ -1462,6 +1551,8 @@ export default function App() {
         editMode={editMode && adminAuth.isAdmin}
         adminAuth={adminAuth}
         cmsStatus={cmsStatus}
+        initialEditProduct={initialAdminEditProduct}
+        onClearInitialEditProduct={() => setInitialAdminEditProduct(null)}
         onRefreshAdminAuth={refreshAdminAuth}
         onReloadCms={loadRemoteCms}
         onPublishCmsSnapshot={handlePublishCurrentCmsSnapshot}
