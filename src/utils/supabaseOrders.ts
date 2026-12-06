@@ -3,6 +3,8 @@ import {
   formatInrPrice,
 } from '../data/products';
 import {
+  type CashbackStatus,
+  type OrderCashbackSummary,
   type OrderItem,
   type OrderRecord,
   type OrderStatus,
@@ -10,7 +12,7 @@ import {
   type RegisteredUser,
   downloadEditionBundle,
 } from './storage';
-import { getSupabaseClient } from './supabaseCms';
+import { type CustomerMessage, getSupabaseClient } from './supabaseCms';
 
 export interface OrderAuditEntry {
   id: string;
@@ -66,6 +68,97 @@ export interface DbCustomerLibraryRow {
   version: string;
   license_key: string;
   unlocked_at: string;
+}
+
+export interface DbCashbackCouponRow {
+  id: string;
+  code: string;
+  cashback_percent: number;
+  max_redemptions: number;
+  successful_redemptions: number;
+  min_purchase_inr: number;
+  expires_at: string | null;
+  one_per_customer: boolean;
+  enabled: boolean;
+  description: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CashbackCoupon {
+  id: string;
+  code: string;
+  cashbackPercent: number;
+  maxRedemptions: number;
+  successfulRedemptions: number;
+  minPurchaseInr: number;
+  expiresAt: string | null;
+  onePerCustomer: boolean;
+  enabled: boolean;
+  description: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DbOrderCashbackRedemptionRow {
+  id: string;
+  order_id: string;
+  coupon_id: string;
+  coupon_code: string;
+  customer_id: string;
+  upi_id: string;
+  paid_amount_inr: number;
+  cashback_percent: number;
+  cashback_amount_inr: number;
+  cashback_status: CashbackStatus;
+  payout_reference: string | null;
+  admin_note: string | null;
+  processed_at: string | null;
+  created_at: string;
+}
+
+export interface AdminCashbackRedemption extends OrderCashbackSummary {
+  orderId: string;
+  customerId: string;
+}
+
+export interface ProductChapterItem {
+  id: string;
+  title: string;
+}
+
+function mapDbCoupon(row: DbCashbackCouponRow): CashbackCoupon {
+  return {
+    id: row.id,
+    code: row.code,
+    cashbackPercent: Number(row.cashback_percent) || 0,
+    maxRedemptions: Number(row.max_redemptions) || 1,
+    successfulRedemptions: Number(row.successful_redemptions) || 0,
+    minPurchaseInr: Number(row.min_purchase_inr) || 0,
+    expiresAt: row.expires_at,
+    onePerCustomer: Boolean(row.one_per_customer),
+    enabled: Boolean(row.enabled),
+    description: row.description,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapDbRedemptionSummary(row: DbOrderCashbackRedemptionRow): OrderCashbackSummary {
+  return {
+    id: row.id,
+    couponId: row.coupon_id,
+    couponCode: row.coupon_code,
+    upiId: row.upi_id,
+    paidAmountInr: Number(row.paid_amount_inr) || 0,
+    cashbackPercent: Number(row.cashback_percent) || 0,
+    cashbackAmountInr: Number(row.cashback_amount_inr) || 0,
+    cashbackStatus: row.cashback_status,
+    payoutReference: row.payout_reference || undefined,
+    adminNote: row.admin_note || undefined,
+    processedAt: row.processed_at || undefined,
+    createdAt: row.created_at,
+  };
 }
 
 export function mapDbStatusToOrderStatus(status: DbOrderRow['payment_status']): OrderStatus {
@@ -172,6 +265,7 @@ export function mapDbOrderToOrderRecord(
   row: DbOrderRow,
   items: DbOrderItemRow[],
   auditMeta?: { transactionReference?: string; verificationNote?: string },
+  redemption?: DbOrderCashbackRedemptionRow | null,
 ): OrderRecord {
   const mappedItems: OrderItem[] =
     items.length > 0
@@ -218,6 +312,7 @@ export function mapDbOrderToOrderRecord(
     status: mapDbStatusToOrderStatus(row.payment_status),
     transactionReference: row.provider_transaction_id || auditMeta?.transactionReference || undefined,
     verificationNote: auditMeta?.verificationNote || undefined,
+    cashback: redemption ? mapDbRedemptionSummary(redemption) : undefined,
     items: mappedItems,
   };
 }
@@ -309,11 +404,17 @@ export async function fetchCustomerOrdersAndLibrary(): Promise<{
   const orderIds = typedOrderRows.map((o) => o.id);
   const itemsByOrder = new Map<string, DbOrderItemRow[]>();
 
+  const redemptionsByOrder = new Map<string, DbOrderCashbackRedemptionRow>();
+
   if (orderIds.length > 0) {
-    const { data: itemRows, error: itemsErr } = await client
-      .from('order_items')
-      .select('*')
-      .in('order_id', orderIds);
+    const [{ data: itemRows, error: itemsErr }, { data: redemptionRows }] = await Promise.all([
+      client.from('order_items').select('*').in('order_id', orderIds),
+      client
+        .from('order_cashback_redemptions')
+        .select('*')
+        .eq('customer_id', customerId)
+        .in('order_id', orderIds),
+    ]);
 
     if (itemsErr) {
       return {
@@ -329,10 +430,19 @@ export async function fetchCustomerOrdersAndLibrary(): Promise<{
       arr.push(it);
       itemsByOrder.set(it.order_id, arr);
     }
+
+    for (const red of (redemptionRows || []) as DbOrderCashbackRedemptionRow[]) {
+      redemptionsByOrder.set(red.order_id, red);
+    }
   }
 
   const orders = typedOrderRows.map((row) =>
-    mapDbOrderToOrderRecord(row, itemsByOrder.get(row.id) || []),
+    mapDbOrderToOrderRecord(
+      row,
+      itemsByOrder.get(row.id) || [],
+      undefined,
+      redemptionsByOrder.get(row.id) || null,
+    ),
   );
   const library = ((libRows || []) as DbCustomerLibraryRow[]).map(
     mapDbLibraryToOwnedEdition,
@@ -341,11 +451,83 @@ export async function fetchCustomerOrdersAndLibrary(): Promise<{
   return { ok: true, orders, library };
 }
 
+export async function validateCheckoutCoupon(input: {
+  items: { productId: string; quantity: number }[];
+  couponCode: string;
+}): Promise<{
+  ok: boolean;
+  valid: boolean;
+  reason?: string;
+  coupon?: {
+    id: string;
+    code: string;
+    cashbackPercent: number;
+    minPurchaseInr: number;
+    expiresAt: string | null;
+    description: string | null;
+    expectedCashbackInr: number;
+    finalAmountInr: number;
+  };
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { ok: false, valid: false, error: 'Supabase is not configured.' };
+  }
+  const authCheck = await getAccessTokenOrError();
+  if (!authCheck.token) {
+    return { ok: false, valid: false, error: authCheck.error };
+  }
+
+  const fnName = 'create-order';
+  const { data, error } = await client.functions.invoke(fnName, {
+    body: {
+      action: 'validate_coupon',
+      items: input.items,
+      couponCode: input.couponCode.trim().toUpperCase(),
+    },
+    headers: {
+      Authorization: `Bearer ${authCheck.token}`,
+    },
+  });
+
+  const errDetails = error ? await parseFunctionErrorPayload(error, fnName) : { payload: null };
+  const payload = (data || errDetails.payload || {}) as {
+    ok?: boolean;
+    valid?: boolean;
+    reason?: string;
+    error?: string;
+    coupon?: {
+      id: string;
+      code: string;
+      cashbackPercent: number;
+      minPurchaseInr: number;
+      expiresAt: string | null;
+      description: string | null;
+      expectedCashbackInr: number;
+      finalAmountInr: number;
+    };
+  };
+
+  if (error && !payload.reason && !payload.error) {
+    return { ok: false, valid: false, error: error.message || 'Unable to validate coupon.' };
+  }
+  return {
+    ok: Boolean(payload.ok),
+    valid: Boolean(payload.valid),
+    reason: payload.reason || payload.error,
+    coupon: payload.coupon,
+    error: payload.error,
+  };
+}
+
 export async function createCheckoutOrder(input: {
   items: { productId: string; quantity: number }[];
   customerName: string;
   customerEmail: string;
   idempotencyKey?: string;
+  couponCode?: string;
+  upiId?: string;
 }): Promise<{
   ok: boolean;
   order?: OrderRecord;
@@ -376,6 +558,7 @@ export async function createCheckoutOrder(input: {
     ok?: boolean;
     order?: DbOrderRow;
     items?: DbOrderItemRow[];
+    cashbackRedemption?: DbOrderCashbackRedemptionRow | null;
     paymentUrl?: string | null;
     paymentUrlError?: string | null;
     error?: string;
@@ -397,7 +580,12 @@ export async function createCheckoutOrder(input: {
 
   return {
     ok: true,
-    order: mapDbOrderToOrderRecord(payload.order, payload.items || []),
+    order: mapDbOrderToOrderRecord(
+      payload.order,
+      payload.items || [],
+      undefined,
+      payload.cashbackRedemption || null,
+    ),
     paymentUrl: typeof payload.paymentUrl === 'string' ? payload.paymentUrl : null,
     paymentUrlError:
       typeof payload.paymentUrlError === 'string' ? payload.paymentUrlError : null,
@@ -709,21 +897,27 @@ export async function adminFetchAllOrders(): Promise<{
     orders?: DbOrderRow[];
     items?: DbOrderItemRow[];
     auditLogs?: OrderAuditEntry[];
+    redemptions?: DbOrderCashbackRedemptionRow[];
     error?: string;
   };
 
   // Fallback to direct RLS-protected admin queries if admin-orders function returns 404
   if (errDetails.httpStatus === 404) {
-    const [{ data: rlsOrders, error: rlsOrdersErr }, { data: rlsItems }, { data: rlsLogs }] =
-      await Promise.all([
-        client.from('orders').select('*').order('created_at', { ascending: false }).limit(250),
-        client.from('order_items').select('*').order('created_at', { ascending: true }),
-        client
-          .from('order_audit_logs')
-          .select('*')
-          .order('created_at', { ascending: false })
-          .limit(500),
-      ]);
+    const [
+      { data: rlsOrders, error: rlsOrdersErr },
+      { data: rlsItems },
+      { data: rlsLogs },
+      { data: rlsRedemptions },
+    ] = await Promise.all([
+      client.from('orders').select('*').order('created_at', { ascending: false }).limit(250),
+      client.from('order_items').select('*').order('created_at', { ascending: true }),
+      client
+        .from('order_audit_logs')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(500),
+      client.from('order_cashback_redemptions').select('*').limit(500),
+    ]);
     if (rlsOrdersErr) {
       return {
         ok: false,
@@ -737,6 +931,10 @@ export async function adminFetchAllOrders(): Promise<{
       const arr = itemsMap.get(it.order_id) || [];
       arr.push(it);
       itemsMap.set(it.order_id, arr);
+    }
+    const rlsRedMap = new Map<string, DbOrderCashbackRedemptionRow>();
+    for (const red of (rlsRedemptions || []) as DbOrderCashbackRedemptionRow[]) {
+      rlsRedMap.set(red.order_id, red);
     }
     const rlsAuditMeta = new Map<string, { transactionReference?: string; verificationNote?: string }>();
     for (const log of (rlsLogs || []) as OrderAuditEntry[]) {
@@ -760,7 +958,12 @@ export async function adminFetchAllOrders(): Promise<{
     return {
       ok: true,
       orders: ((rlsOrders || []) as DbOrderRow[]).map((row) =>
-        mapDbOrderToOrderRecord(row, itemsMap.get(row.id) || [], rlsAuditMeta.get(row.id)),
+        mapDbOrderToOrderRecord(
+          row,
+          itemsMap.get(row.id) || [],
+          rlsAuditMeta.get(row.id),
+          rlsRedMap.get(row.id) || null,
+        ),
       ),
       auditLogs: (rlsLogs || []) as OrderAuditEntry[],
     };
@@ -791,6 +994,11 @@ export async function adminFetchAllOrders(): Promise<{
     itemsByOrder.set(it.order_id, arr);
   }
 
+  const redemptionsByOrder = new Map<string, DbOrderCashbackRedemptionRow>();
+  for (const red of payload.redemptions || []) {
+    redemptionsByOrder.set(red.order_id, red);
+  }
+
   const auditMetaByOrder = new Map<
     string,
     { transactionReference?: string; verificationNote?: string }
@@ -817,7 +1025,12 @@ export async function adminFetchAllOrders(): Promise<{
   return {
     ok: true,
     orders: (payload.orders || []).map((row) =>
-      mapDbOrderToOrderRecord(row, itemsByOrder.get(row.id) || [], auditMetaByOrder.get(row.id)),
+      mapDbOrderToOrderRecord(
+        row,
+        itemsByOrder.get(row.id) || [],
+        auditMetaByOrder.get(row.id),
+        redemptionsByOrder.get(row.id) || null,
+      ),
     ),
     auditLogs: payload.auditLogs || [],
   };
@@ -1030,3 +1243,402 @@ export async function adminFetchRegisteredCustomers(): Promise<{
     error: payload.error || error?.message || 'Failed to load registered customer accounts.',
   };
 }
+
+export async function fetchProductChapters(productId: string): Promise<{
+  ok: boolean;
+  hasChapterConfig: boolean;
+  unlocked: boolean;
+  totalCount: number;
+  visibleBeforePurchase: number;
+  chapters: ProductChapterItem[];
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return {
+      ok: false,
+      hasChapterConfig: false,
+      unlocked: false,
+      totalCount: 0,
+      visibleBeforePurchase: 3,
+      chapters: [],
+      error: 'Supabase is not configured.',
+    };
+  }
+
+  let headers: Record<string, string> | undefined;
+  const { data: sessionData } = await client.auth.getSession();
+  if (sessionData.session?.access_token) {
+    headers = { Authorization: `Bearer ${sessionData.session.access_token}` };
+  }
+
+  const fnName = 'product-deliverable';
+  const { data, error } = await client.functions.invoke(fnName, {
+    body: { action: 'get_chapters', productId },
+    headers,
+  });
+
+  const errDetails = error ? await parseFunctionErrorPayload(error, fnName) : { payload: null };
+  const payload = (data || errDetails.payload || {}) as {
+    ok?: boolean;
+    hasChapterConfig?: boolean;
+    unlocked?: boolean;
+    totalCount?: number;
+    visibleBeforePurchase?: number;
+    chapters?: ProductChapterItem[];
+    error?: string;
+  };
+
+  if (error || !payload.ok) {
+    return {
+      ok: false,
+      hasChapterConfig: false,
+      unlocked: false,
+      totalCount: 0,
+      visibleBeforePurchase: 3,
+      chapters: [],
+      error: payload.error || error?.message || 'Unable to load chapter preview.',
+    };
+  }
+
+  return {
+    ok: true,
+    hasChapterConfig: Boolean(payload.hasChapterConfig),
+    unlocked: Boolean(payload.unlocked),
+    totalCount: Number(payload.totalCount ?? 0),
+    visibleBeforePurchase: Number(payload.visibleBeforePurchase ?? 3),
+    chapters: Array.isArray(payload.chapters) ? payload.chapters : [],
+  };
+}
+
+export async function adminUpsertProductChapters(input: {
+  productId: string;
+  chapters: ProductChapterItem[];
+  visibleBeforePurchase: number;
+}): Promise<{ ok: boolean; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase is not configured.' };
+  const authCheck = await getAccessTokenOrError();
+  if (!authCheck.token) return { ok: false, error: authCheck.error };
+
+  const fnName = 'product-deliverable';
+  const { data, error } = await client.functions.invoke(fnName, {
+    body: {
+      action: 'upsert_chapters',
+      productId: input.productId,
+      chapters: input.chapters,
+      visibleBeforePurchase: input.visibleBeforePurchase,
+    },
+    headers: { Authorization: `Bearer ${authCheck.token}` },
+  });
+
+  const errDetails = error ? await parseFunctionErrorPayload(error, fnName) : { payload: null };
+  const payload = (data || errDetails.payload || {}) as { ok?: boolean; error?: string };
+
+  if (error && !payload.error) {
+    return { ok: false, error: error.message || 'Failed to save product chapters.' };
+  }
+  if (!payload.ok || payload.error) {
+    return { ok: false, error: payload.error || 'Failed to save product chapters.' };
+  }
+  return { ok: true };
+}
+
+export async function adminFetchCoupons(): Promise<{
+  ok: boolean;
+  coupons: CashbackCoupon[];
+  redemptions: AdminCashbackRedemption[];
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { ok: false, coupons: [], redemptions: [], error: 'Supabase is not configured.' };
+  }
+  const authCheck = await getAccessTokenOrError();
+  if (!authCheck.token) {
+    return { ok: false, coupons: [], redemptions: [], error: authCheck.error };
+  }
+
+  const fnName = 'admin-orders';
+  const { data, error } = await client.functions.invoke(fnName, {
+    body: { action: 'list_coupons' },
+    headers: { Authorization: `Bearer ${authCheck.token}` },
+  });
+
+  const errDetails = error ? await parseFunctionErrorPayload(error, fnName) : { payload: null };
+  const payload = (data || errDetails.payload || {}) as {
+    ok?: boolean;
+    coupons?: DbCashbackCouponRow[];
+    redemptions?: DbOrderCashbackRedemptionRow[];
+    error?: string;
+  };
+
+  if (error && !payload.error) {
+    return { ok: false, coupons: [], redemptions: [], error: error.message || 'Failed to load coupons.' };
+  }
+  if (payload.error || !payload.ok) {
+    return { ok: false, coupons: [], redemptions: [], error: payload.error || 'Failed to load coupons.' };
+  }
+
+  return {
+    ok: true,
+    coupons: (payload.coupons || []).map(mapDbCoupon),
+    redemptions: (payload.redemptions || []).map((r) => ({
+      ...mapDbRedemptionSummary(r),
+      orderId: r.order_id,
+      customerId: r.customer_id,
+    })),
+  };
+}
+
+export async function adminUpsertCoupon(input: {
+  couponId?: string;
+  code: string;
+  cashbackPercent: number;
+  maxRedemptions: number;
+  minPurchaseInr: number;
+  expiresAt?: string | null;
+  onePerCustomer: boolean;
+  enabled: boolean;
+  description?: string | null;
+}): Promise<{ ok: boolean; coupon?: CashbackCoupon; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase is not configured.' };
+  const authCheck = await getAccessTokenOrError();
+  if (!authCheck.token) return { ok: false, error: authCheck.error };
+
+  const fnName = 'admin-orders';
+  const { data, error } = await client.functions.invoke(fnName, {
+    body: {
+      action: 'upsert_coupon',
+      ...input,
+    },
+    headers: { Authorization: `Bearer ${authCheck.token}` },
+  });
+
+  const errDetails = error ? await parseFunctionErrorPayload(error, fnName) : { payload: null };
+  const payload = (data || errDetails.payload || {}) as {
+    ok?: boolean;
+    coupon?: DbCashbackCouponRow;
+    error?: string;
+  };
+
+  if (error && !payload.error) {
+    return { ok: false, error: error.message || 'Failed to save coupon.' };
+  }
+  if (payload.error || !payload.ok || !payload.coupon) {
+    return { ok: false, error: payload.error || 'Failed to save coupon.' };
+  }
+  return { ok: true, coupon: mapDbCoupon(payload.coupon) };
+}
+
+export async function adminDeleteCoupon(couponId: string): Promise<{ ok: boolean; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase is not configured.' };
+  const authCheck = await getAccessTokenOrError();
+  if (!authCheck.token) return { ok: false, error: authCheck.error };
+
+  const fnName = 'admin-orders';
+  const { data, error } = await client.functions.invoke(fnName, {
+    body: { action: 'delete_coupon', couponId },
+    headers: { Authorization: `Bearer ${authCheck.token}` },
+  });
+
+  const errDetails = error ? await parseFunctionErrorPayload(error, fnName) : { payload: null };
+  const payload = (data || errDetails.payload || {}) as { ok?: boolean; error?: string };
+
+  if (error && !payload.error) {
+    return { ok: false, error: error.message || 'Failed to delete coupon.' };
+  }
+  if (payload.error || !payload.ok) {
+    return { ok: false, error: payload.error || 'Failed to delete coupon.' };
+  }
+  return { ok: true };
+}
+
+export async function adminUpdateOrderCashbackStatus(input: {
+  orderId: string;
+  cashbackStatus: CashbackStatus;
+  payoutReference?: string;
+  adminNote?: string;
+}): Promise<{ ok: boolean; redemption?: OrderCashbackSummary; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase is not configured.' };
+  const authCheck = await getAccessTokenOrError();
+  if (!authCheck.token) return { ok: false, error: authCheck.error };
+
+  const fnName = 'admin-orders';
+  const { data, error } = await client.functions.invoke(fnName, {
+    body: {
+      action: 'update_cashback_status',
+      orderId: input.orderId,
+      cashbackStatus: input.cashbackStatus,
+      payoutReference: input.payoutReference,
+      adminNote: input.adminNote,
+    },
+    headers: { Authorization: `Bearer ${authCheck.token}` },
+  });
+
+  const errDetails = error ? await parseFunctionErrorPayload(error, fnName) : { payload: null };
+  const payload = (data || errDetails.payload || {}) as {
+    ok?: boolean;
+    redemption?: DbOrderCashbackRedemptionRow;
+    error?: string;
+  };
+
+  if (error && !payload.error) {
+    return { ok: false, error: error.message || 'Failed to update cashback status.' };
+  }
+  if (payload.error || !payload.ok || !payload.redemption) {
+    return { ok: false, error: payload.error || 'Failed to update cashback status.' };
+  }
+  return { ok: true, redemption: mapDbRedemptionSummary(payload.redemption) };
+}
+
+interface DbCustomerMessageApiRow {
+  id: string;
+  recipient_user_id: string;
+  sender_admin_id: string | null;
+  subject: string;
+  body: string;
+  is_read: boolean;
+  read_at: string | null;
+  created_at: string;
+}
+
+function mapDbCustomerMessage(r: DbCustomerMessageApiRow): CustomerMessage {
+  return {
+    id: r.id,
+    recipientUserId: r.recipient_user_id,
+    senderAdminId: r.sender_admin_id,
+    subject: r.subject,
+    body: r.body,
+    isRead: Boolean(r.is_read),
+    readAt: r.read_at,
+    createdAt: r.created_at,
+  };
+}
+
+export async function adminFetchCustomerMessages(): Promise<{
+  ok: boolean;
+  messages: CustomerMessage[];
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, messages: [], error: 'Supabase is not configured.' };
+  const authCheck = await getAccessTokenOrError();
+  if (!authCheck.token) return { ok: false, messages: [], error: authCheck.error };
+
+  const fnName = 'admin-orders';
+  const { data, error } = await client.functions.invoke(fnName, {
+    body: { action: 'list_messages' },
+    headers: { Authorization: `Bearer ${authCheck.token}` },
+  });
+
+  const errDetails = error ? await parseFunctionErrorPayload(error, fnName) : { payload: null };
+  const payload = (data || errDetails.payload || {}) as {
+    ok?: boolean;
+    messages?: DbCustomerMessageApiRow[];
+    error?: string;
+  };
+
+  if (error && !payload.error) {
+    return { ok: false, messages: [], error: error.message || 'Failed to load messages.' };
+  }
+  if (payload.error || !payload.ok) {
+    return { ok: false, messages: [], error: payload.error || 'Failed to load messages.' };
+  }
+  return {
+    ok: true,
+    messages: (payload.messages || []).map(mapDbCustomerMessage),
+  };
+}
+
+export async function adminSendCustomerMessage(input: {
+  recipientUserId: string;
+  subject: string;
+  body: string;
+}): Promise<{ ok: boolean; message?: CustomerMessage; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase is not configured.' };
+  const authCheck = await getAccessTokenOrError();
+  if (!authCheck.token) return { ok: false, error: authCheck.error };
+
+  const fnName = 'admin-orders';
+  const { data, error } = await client.functions.invoke(fnName, {
+    body: { action: 'send_message', ...input },
+    headers: { Authorization: `Bearer ${authCheck.token}` },
+  });
+
+  const errDetails = error ? await parseFunctionErrorPayload(error, fnName) : { payload: null };
+  const payload = (data || errDetails.payload || {}) as {
+    ok?: boolean;
+    message?: DbCustomerMessageApiRow;
+    error?: string;
+  };
+
+  if (error && !payload.error) {
+    return { ok: false, error: error.message || 'Failed to send message.' };
+  }
+  if (payload.error || !payload.ok || !payload.message) {
+    return { ok: false, error: payload.error || 'Failed to send message.' };
+  }
+  return { ok: true, message: mapDbCustomerMessage(payload.message) };
+}
+
+export async function adminUpdateCustomerMessage(input: {
+  messageId: string;
+  subject: string;
+  body: string;
+}): Promise<{ ok: boolean; message?: CustomerMessage; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase is not configured.' };
+  const authCheck = await getAccessTokenOrError();
+  if (!authCheck.token) return { ok: false, error: authCheck.error };
+
+  const fnName = 'admin-orders';
+  const { data, error } = await client.functions.invoke(fnName, {
+    body: { action: 'update_message', ...input },
+    headers: { Authorization: `Bearer ${authCheck.token}` },
+  });
+
+  const errDetails = error ? await parseFunctionErrorPayload(error, fnName) : { payload: null };
+  const payload = (data || errDetails.payload || {}) as {
+    ok?: boolean;
+    message?: DbCustomerMessageApiRow;
+    error?: string;
+  };
+
+  if (error && !payload.error) {
+    return { ok: false, error: error.message || 'Failed to update message.' };
+  }
+  if (payload.error || !payload.ok || !payload.message) {
+    return { ok: false, error: payload.error || 'Failed to update message.' };
+  }
+  return { ok: true, message: mapDbCustomerMessage(payload.message) };
+}
+
+export async function adminDeleteCustomerMessage(messageId: string): Promise<{ ok: boolean; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase is not configured.' };
+  const authCheck = await getAccessTokenOrError();
+  if (!authCheck.token) return { ok: false, error: authCheck.error };
+
+  const fnName = 'admin-orders';
+  const { data, error } = await client.functions.invoke(fnName, {
+    body: { action: 'delete_message', messageId },
+    headers: { Authorization: `Bearer ${authCheck.token}` },
+  });
+
+  const errDetails = error ? await parseFunctionErrorPayload(error, fnName) : { payload: null };
+  const payload = (data || errDetails.payload || {}) as { ok?: boolean; error?: string };
+
+  if (error && !payload.error) {
+    return { ok: false, error: error.message || 'Failed to delete message.' };
+  }
+  if (payload.error || !payload.ok) {
+    return { ok: false, error: payload.error || 'Failed to delete message.' };
+  }
+  return { ok: true };
+}
+

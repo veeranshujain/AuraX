@@ -13,11 +13,13 @@ import {
   Eye,
   EyeOff,
   FileUp,
+  Gift,
   HelpCircle,
   ImagePlus,
   Link2,
   Lock,
   LogOut,
+  Mail,
   Package,
   Pencil,
   Plus,
@@ -27,6 +29,7 @@ import {
   ShoppingBag,
   Sparkles,
   Star,
+  Tag,
   Trash2,
   Unlock,
   Upload,
@@ -43,10 +46,14 @@ import {
   ProductReview,
   ProductSpecification,
   SiteContent,
+  computeDiscountPercentFromPrices,
+  computeTargetPriceFromDiscount,
+  formatInrExact,
   formatInrPrice,
   getBasePriceInr,
   getCategoryLabel,
   getEffectivePriceInr,
+  normalizeDiscountPercent,
   validateHexColor,
   validateSafeHttpsUrl,
   validateSafeImageUrl,
@@ -54,6 +61,7 @@ import {
 } from '../data/products';
 import type { HomepageInsightsConfig } from '../data/insights';
 import {
+  CashbackStatus,
   OrderRecord,
   OrderStatus,
   RegisteredUser,
@@ -62,17 +70,31 @@ import {
 import {
   type AdminAuthResult,
   type CmsWriteResult,
+  type CustomerMessage,
   getSupabaseConfigError,
   isSupabaseConfigured,
   signInSupabaseGoogle,
   signOutSupabase,
 } from '../utils/supabaseCms';
 import {
+  type AdminCashbackRedemption,
+  type CashbackCoupon,
   type OrderAuditEntry,
+  type ProductChapterItem,
   adminDecideOrderPayment,
+  adminDeleteCoupon,
+  adminDeleteCustomerMessage,
   adminFetchAllOrders,
+  adminFetchCoupons,
+  adminFetchCustomerMessages,
   adminFetchDeliverableMeta,
   adminFetchRegisteredCustomers,
+  adminSendCustomerMessage,
+  adminUpdateCustomerMessage,
+  adminUpdateOrderCashbackStatus,
+  adminUpsertCoupon,
+  adminUpsertProductChapters,
+  fetchProductChapters,
   formatFileSizeLabel,
   formatInrAmount,
   validateDeliverableFile,
@@ -137,6 +159,8 @@ type AdminTab =
   | 'INSIGHTS'
   | 'REVIEWS'
   | 'ORDERS'
+  | 'COUPONS'
+  | 'MESSAGES'
   | 'USERS'
   | 'CONTENT'
   | 'SUPPORT';
@@ -231,12 +255,47 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const [orderTxRefs, setOrderTxRefs] = useState<Record<string, string>>({});
   const [orderNotes, setOrderNotes] = useState<Record<string, string>>({});
   const [orderVerifiedChecks, setOrderVerifiedChecks] = useState<Record<string, boolean>>({});
+  const [cashbackStatuses, setCashbackStatuses] = useState<Record<string, CashbackStatus>>({});
+  const [cashbackRefs, setCashbackRefs] = useState<Record<string, string>>({});
+  const [cashbackNotes, setCashbackNotes] = useState<Record<string, string>>({});
+  const [cashbackBusyOrderId, setCashbackBusyOrderId] = useState<string | null>(null);
 
   // Supabase Registered Customers state (real auth/profile records, never synthetic)
   const [adminCustomers, setAdminCustomers] = useState<RegisteredUser[]>([]);
   const [adminCustomersLoaded, setAdminCustomersLoaded] = useState(false);
   const [customersLoading, setCustomersLoading] = useState(false);
   const [customersError, setCustomersError] = useState('');
+
+  // Cashback Coupons & Redemptions state
+  const [coupons, setCoupons] = useState<CashbackCoupon[]>([]);
+  const [redemptions, setRedemptions] = useState<AdminCashbackRedemption[]>([]);
+  const [couponsLoading, setCouponsLoading] = useState(false);
+  const [couponsError, setCouponsError] = useState('');
+  const [couponBusy, setCouponBusy] = useState(false);
+  const [couponNotice, setCouponNotice] = useState('');
+  const [editingCouponId, setEditingCouponId] = useState<string | null>(null);
+  const [couponCodeInput, setCouponCodeInput] = useState('');
+  const [couponPercentInput, setCouponPercentInput] = useState('10');
+  const [couponMaxRedemptionsInput, setCouponMaxRedemptionsInput] = useState('100');
+  const [couponMinInrInput, setCouponMinInrInput] = useState('0');
+  const [couponExpiresAtInput, setCouponExpiresAtInput] = useState('');
+  const [couponOnePerCustomer, setCouponOnePerCustomer] = useState(true);
+  const [couponEnabled, setCouponEnabled] = useState(true);
+  const [couponDescInput, setCouponDescInput] = useState('');
+
+  // Private Customer Inbox Messages state
+  const [adminMessages, setAdminMessages] = useState<CustomerMessage[]>([]);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [messagesError, setMessagesError] = useState('');
+  const [messageBusy, setMessageBusy] = useState(false);
+  const [messageNotice, setMessageNotice] = useState('');
+  const [recipientFilter, setRecipientFilter] = useState('');
+  const [selectedRecipientUserId, setSelectedRecipientUserId] = useState('');
+  const [msgSubject, setMsgSubject] = useState('');
+  const [msgBody, setMsgBody] = useState('');
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [editMsgSubject, setEditMsgSubject] = useState('');
+  const [editMsgBody, setEditMsgBody] = useState('');
 
   const loadAdminOrders = async () => {
     setOrdersLoading(true);
@@ -250,6 +309,19 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     setAdminOrders(res.orders);
     setAuditLogs(res.auditLogs);
     setAdminOrdersLoaded(true);
+    const nextCbStatuses: Record<string, CashbackStatus> = {};
+    const nextCbRefs: Record<string, string> = {};
+    const nextCbNotes: Record<string, string> = {};
+    for (const o of res.orders) {
+      if (o.cashback) {
+        nextCbStatuses[o.id] = o.cashback.cashbackStatus;
+        nextCbRefs[o.id] = o.cashback.payoutReference || '';
+        nextCbNotes[o.id] = o.cashback.adminNote || '';
+      }
+    }
+    setCashbackStatuses(nextCbStatuses);
+    setCashbackRefs(nextCbRefs);
+    setCashbackNotes(nextCbNotes);
   };
 
   const loadAdminCustomers = async () => {
@@ -268,6 +340,31 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     }
   };
 
+  const loadAdminCoupons = async () => {
+    setCouponsLoading(true);
+    setCouponsError('');
+    const res = await adminFetchCoupons();
+    setCouponsLoading(false);
+    if (!res.ok) {
+      setCouponsError(res.error || 'Failed to load cashback coupons.');
+      return;
+    }
+    setCoupons(res.coupons);
+    setRedemptions(res.redemptions);
+  };
+
+  const loadAdminMessages = async () => {
+    setMessagesLoading(true);
+    setMessagesError('');
+    const res = await adminFetchCustomerMessages();
+    setMessagesLoading(false);
+    if (!res.ok) {
+      setMessagesError(res.error || 'Failed to load customer inbox messages.');
+      return;
+    }
+    setAdminMessages(res.messages);
+  };
+
   // Refresh admin verification whenever the drawer opens
   useEffect(() => {
     if (open && supabaseReady) {
@@ -275,11 +372,13 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     }
   }, [open, supabaseReady, onRefreshAdminAuth]);
 
-  // Fetch all Supabase orders, audit logs, and registered customer accounts whenever verified admin opens drawer
+  // Fetch all Supabase orders, audit logs, customers, coupons & messages whenever verified admin opens drawer
   useEffect(() => {
     if (open && unlocked) {
       void loadAdminOrders();
       void loadAdminCustomers();
+      void loadAdminCoupons();
+      void loadAdminMessages();
     }
   }, [open, unlocked]);
 
@@ -289,6 +388,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   // Product Editor state
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [priceInrInput, setPriceInrInput] = useState<string>('499');
+  const [targetPriceInrInput, setTargetPriceInrInput] = useState<string>('499');
   const [discountInput, setDiscountInput] = useState<string>('0');
   const editingIdRef = useRef<string | null>(null);
   const [highlightsText, setHighlightsText] = useState('');
@@ -299,6 +399,14 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const [customSectionsDraft, setCustomSectionsDraft] = useState<ProductCustomSection[]>([]);
   const [additionalImagesDraft, setAdditionalImagesDraft] = useState<string[]>([]);
   const [newGalleryUrl, setNewGalleryUrl] = useState('');
+  const [chaptersDraft, setChaptersDraft] = useState<ProductChapterItem[]>([]);
+  const [newChapterTitle, setNewChapterTitle] = useState('');
+  const [chaptersVisibleBeforePurchaseInput, setChaptersVisibleBeforePurchaseInput] = useState('3');
+  const [chaptersLoadedFromServer, setChaptersLoadedFromServer] = useState(false);
+  const [chaptersLoading, setChaptersLoading] = useState(false);
+  const [displayReviewCountInput, setDisplayReviewCountInput] = useState('');
+  const [visibleReviewCountInput, setVisibleReviewCountInput] = useState('');
+  const [displayRatingInput, setDisplayRatingInput] = useState('');
   const [existingBinaryOnServer, setExistingBinaryOnServer] = useState(false);
   const [pendingDeliverableFile, setPendingDeliverableFile] = useState<File | null>(null);
   const [clearDigitalFile, setClearDigitalFile] = useState(false);
@@ -417,6 +525,111 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     await onAdminOrdersUpdated?.();
   };
 
+  const handleSaveCashbackStatus = async (orderId: string) => {
+    setOrdersError('');
+    setCashbackBusyOrderId(orderId);
+    const res = await adminUpdateOrderCashbackStatus({
+      orderId,
+      cashbackStatus: cashbackStatuses[orderId] || 'pending',
+      payoutReference: cashbackRefs[orderId]?.trim() || undefined,
+      adminNote: cashbackNotes[orderId]?.trim() || undefined,
+    });
+    setCashbackBusyOrderId(null);
+    if (!res.ok) {
+      setOrdersError(res.error || 'Failed to update cashback payout status.');
+      return;
+    }
+    await loadAdminOrders();
+    await onAdminOrdersUpdated?.();
+  };
+
+  const resetCouponForm = () => {
+    setEditingCouponId(null);
+    setCouponCodeInput('');
+    setCouponPercentInput('10');
+    setCouponMaxRedemptionsInput('100');
+    setCouponMinInrInput('0');
+    setCouponExpiresAtInput('');
+    setCouponOnePerCustomer(true);
+    setCouponEnabled(true);
+    setCouponDescInput('');
+  };
+
+  const handleSaveCouponSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCouponsError('');
+    setCouponNotice('');
+    const code = couponCodeInput.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (code.length < 3) {
+      setCouponsError('Coupon code must be at least 3 alphanumeric characters.');
+      return;
+    }
+    const pct = normalizeDiscountPercent(Number(couponPercentInput));
+    if (pct <= 0 || pct > 100) {
+      setCouponsError('Cashback percentage must be greater than 0 and up to 100%.');
+      return;
+    }
+    const maxRed = couponMaxRedemptionsInput.trim()
+      ? Math.min(1000000, Math.max(1, Math.round(Number(couponMaxRedemptionsInput) || 0)))
+      : 1000000;
+    const minInr = Math.max(0, Math.round(Number(couponMinInrInput) || 0));
+    const expiresAtIso = couponExpiresAtInput.trim()
+      ? new Date(couponExpiresAtInput).toISOString()
+      : null;
+
+    setCouponBusy(true);
+    const res = await adminUpsertCoupon({
+      couponId: editingCouponId || undefined,
+      code,
+      cashbackPercent: pct,
+      enabled: couponEnabled,
+      maxRedemptions: maxRed,
+      onePerCustomer: couponOnePerCustomer,
+      minPurchaseInr: minInr,
+      expiresAt: expiresAtIso,
+      description: couponDescInput.trim(),
+    });
+    setCouponBusy(false);
+    if (!res.ok) {
+      setCouponsError(res.error || 'Failed to save cashback coupon.');
+      return;
+    }
+    resetCouponForm();
+    setCouponNotice(`Coupon ${res.coupon?.code || code} saved to Supabase.`);
+    window.setTimeout(() => setCouponNotice(''), 3500);
+    await loadAdminCoupons();
+  };
+
+  const handleSendMessageSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMessagesError('');
+    setMessageNotice('');
+    if (!selectedRecipientUserId) {
+      setMessagesError('Please select a verified customer recipient.');
+      return;
+    }
+    if (!msgSubject.trim() || !msgBody.trim()) {
+      setMessagesError('Subject and message body are required.');
+      return;
+    }
+    setMessageBusy(true);
+    const res = await adminSendCustomerMessage({
+      recipientUserId: selectedRecipientUserId,
+      subject: msgSubject.trim(),
+      body: msgBody.trim(),
+    });
+    setMessageBusy(false);
+    if (!res.ok) {
+      setMessagesError(res.error || 'Failed to send inbox message.');
+      return;
+    }
+    setMsgSubject('');
+    setMsgBody('');
+    setMessageNotice('Private message delivered to customer Inbox.');
+    window.setTimeout(() => setMessageNotice(''), 3500);
+    await loadAdminMessages();
+  };
+
   const handleGoogleSignIn = async () => {
     setSupaError('');
     setAuthBusy(true);
@@ -442,15 +655,31 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const openEditorFor = (product: Product | null) => {
     const draft: Product = product ? { ...product } : createBlankProduct();
     const initialBaseInr = getBasePriceInr(draft);
-    const initialDisc = Math.min(90, Math.max(0, Math.round(Number(draft.discountPercent ?? 0))));
+    const initialEffInr = getEffectivePriceInr(draft);
+    const initialDisc = normalizeDiscountPercent(
+      draft.discountPercent !== undefined
+        ? draft.discountPercent
+        : computeDiscountPercentFromPrices(initialBaseInr, initialEffInr),
+    );
     editingIdRef.current = draft.id;
     setEditingProduct({
       ...draft,
       priceInr: initialBaseInr,
+      targetPriceInr: initialEffInr,
       discountPercent: initialDisc,
     });
     setPriceInrInput(String(initialBaseInr));
+    setTargetPriceInrInput(String(initialEffInr));
     setDiscountInput(String(initialDisc));
+    setDisplayReviewCountInput(
+      draft.displayReviewCount !== undefined ? String(draft.displayReviewCount) : '',
+    );
+    setVisibleReviewCountInput(
+      draft.visibleReviewCount !== undefined ? String(draft.visibleReviewCount) : '',
+    );
+    setDisplayRatingInput(
+      draft.displayRating !== undefined ? String(draft.displayRating) : '',
+    );
     setHighlightsText((draft.highlights || []).join('\n'));
     setWhatsIncludedText((draft.whatsIncluded || []).join('\n'));
     setTocText((draft.tableOfContents || []).join('\n'));
@@ -470,6 +699,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     );
     setAdditionalImagesDraft([...(draft.additionalImages || [])]);
     setNewGalleryUrl('');
+    setChaptersDraft([]);
+    setNewChapterTitle('');
+    setChaptersVisibleBeforePurchaseInput('3');
+    setChaptersLoadedFromServer(false);
     setExistingBinaryOnServer(false);
     setPendingDeliverableFile(null);
     setClearDigitalFile(false);
@@ -493,8 +726,20 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
           );
         }
       });
+
+      setChaptersLoading(true);
+      void fetchProductChapters(product.id).then((chapRes) => {
+        if (editingIdRef.current !== draft.id) return;
+        setChaptersLoading(false);
+        if (chapRes.ok) {
+          setChaptersDraft(chapRes.chapters);
+          setChaptersVisibleBeforePurchaseInput(String(chapRes.visibleBeforePurchase ?? 3));
+          setChaptersLoadedFromServer(chapRes.hasChapterConfig);
+        }
+      });
     } else {
       setDeliverableLoading(false);
+      setChaptersLoading(false);
     }
   };
 
@@ -577,10 +822,48 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       };
     }
     const finalBaseInr = Math.round(parsedInr);
-    const finalDiscount = Math.min(
-      90,
-      Math.max(0, Math.round(Number(discountInput) || 0)),
-    );
+    const parsedTarget = Number(targetPriceInrInput);
+    const hasTargetInput = targetPriceInrInput.trim() !== '' && Number.isFinite(parsedTarget);
+    if (hasTargetInput && (parsedTarget < 1 || parsedTarget > finalBaseInr)) {
+      return {
+        error: `Target Selling Price must be between ₹1 and Base Price (₹${finalBaseInr}).`,
+      };
+    }
+    const finalDiscount = hasTargetInput
+      ? normalizeDiscountPercent(
+          computeDiscountPercentFromPrices(finalBaseInr, Math.round(parsedTarget)),
+        )
+      : normalizeDiscountPercent(discountInput);
+    const finalTargetInr = hasTargetInput
+      ? Math.round(parsedTarget)
+      : computeTargetPriceFromDiscount(finalBaseInr, finalDiscount);
+
+    let parsedDisplayReviewCount: number | undefined;
+    if (displayReviewCountInput.trim() !== '') {
+      const n = Math.round(Number(displayReviewCountInput));
+      if (!Number.isFinite(n) || n < 0) {
+        return { error: 'Display Total Reviews must be 0 or greater.' };
+      }
+      parsedDisplayReviewCount = n;
+    }
+
+    let parsedVisibleReviewCount: number | undefined;
+    if (visibleReviewCountInput.trim() !== '') {
+      const n = Math.round(Number(visibleReviewCountInput));
+      if (!Number.isFinite(n) || n < 0) {
+        return { error: 'Visible Storefront Reviews Limit must be 0 or greater.' };
+      }
+      parsedVisibleReviewCount = n;
+    }
+
+    let parsedDisplayRating: number | undefined;
+    if (displayRatingInput.trim() !== '') {
+      const n = Math.round(Number(displayRatingInput) * 10) / 10;
+      if (!Number.isFinite(n) || n < 1 || n > 5) {
+        return { error: 'Display Rating Override must be between 1.0 and 5.0.' };
+      }
+      parsedDisplayRating = n;
+    }
 
     const toroValidation = validateToroPayPaymentLink(editingProduct.toropayPaymentLink);
     if (!toroValidation.valid) {
@@ -675,9 +958,13 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       formatInfo: optStr(editingProduct.formatInfo),
       language: optStr(editingProduct.language),
       priceInr: finalBaseInr,
+      targetPriceInr: finalTargetInr,
       priceUsd: Math.max(1, Math.round(finalBaseInr / 85)),
       discountPercent: finalDiscount,
       originalPriceLabel: optStr(editingProduct.originalPriceLabel),
+      displayReviewCount: parsedDisplayReviewCount,
+      visibleReviewCount: parsedVisibleReviewCount,
+      displayRating: parsedDisplayRating,
       version: editingProduct.version.trim() || 'v1.0',
       fileSize: editingProduct.fileSize.trim() || 'Digital Archive',
       pagesOrSpecs: editingProduct.pagesOrSpecs.trim() || 'Digital Bundle',
@@ -728,13 +1015,42 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       clearDigitalFile,
       deliverableFile: pendingDeliverableFile,
     });
-    setCmsSaving(false);
     if (!res.ok) {
+      setCmsSaving(false);
       setActionError(res.error || 'Failed to save product to Supabase.');
       setProductEditorError(res.error || 'Failed to save product to Supabase.');
       return;
     }
 
+    if (chaptersDraft.length > 0 || chaptersLoadedFromServer) {
+      const cleanChapters = chaptersDraft
+        .map((c, idx) => ({
+          id: c.id || `chap-${idx + 1}`,
+          title: c.title.trim(),
+          sortOrder: idx,
+        }))
+        .filter((c) => c.title.length > 0);
+      const visibleLimit = Math.max(
+        0,
+        Math.round(Number(chaptersVisibleBeforePurchaseInput) || 3),
+      );
+      const chapRes = await adminUpsertProductChapters({
+        productId: built.product.id,
+        chapters: cleanChapters,
+        visibleBeforePurchase: visibleLimit,
+      });
+      if (!chapRes.ok) {
+        setCmsSaving(false);
+        const chapErr =
+          chapRes.error ||
+          'Product metadata saved, but protected chapters failed to save to Supabase.';
+        setActionError(chapErr);
+        setProductEditorError(chapErr);
+        return;
+      }
+    }
+
+    setCmsSaving(false);
     editingIdRef.current = null;
     setPendingDeliverableFile(null);
     setEditingProduct(null);
@@ -1073,6 +1389,8 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                 { id: 'INSIGHTS', label: 'Homepage Insights', icon: Sparkles },
                 { id: 'REVIEWS', label: `Reviews (${reviews.length})`, icon: Star },
                 { id: 'ORDERS', label: `Orders (${effectiveOrders.length})`, icon: ShoppingBag },
+                { id: 'COUPONS', label: `Coupons (${coupons.length})`, icon: Tag },
+                { id: 'MESSAGES', label: `Messages (${adminMessages.length})`, icon: Mail },
                 { id: 'USERS', label: `Users & Wishlist`, icon: Users },
                 { id: 'CONTENT', label: 'Banners & About', icon: Pencil },
                 { id: 'SUPPORT', label: `FAQs & Support (${stats.openTickets})`, icon: HelpCircle },
@@ -1203,14 +1521,16 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                       editingProduct.deliverableExternalUrl,
                     );
                     const draftInrVal = Math.max(0, Math.round(Number(priceInrInput) || 0));
-                    const draftDiscVal = Math.min(
-                      90,
-                      Math.max(0, Math.round(Number(discountInput) || 0)),
-                    );
-                    const previewServerInr =
-                      draftInrVal > 0
-                        ? Math.max(1, Math.round(draftInrVal * (1 - draftDiscVal / 100)))
-                        : 0;
+                    const draftDiscVal = normalizeDiscountPercent(Number(discountInput) || 0);
+                    const draftTargetVal =
+                      targetPriceInrInput.trim() !== '' &&
+                      Number.isFinite(Number(targetPriceInrInput)) &&
+                      Number(targetPriceInrInput) >= 1
+                        ? Math.round(Number(targetPriceInrInput))
+                        : draftInrVal > 0
+                          ? computeTargetPriceFromDiscount(draftInrVal, draftDiscVal)
+                          : 0;
+                    const previewServerInr = draftTargetVal;
                     const isExistingProduct = products.some((p) => p.id === editingProduct.id);
                     const isPublished = editingProduct.visible !== false;
 
@@ -1819,13 +2139,14 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                         {/* SECTION 4: DIRECT INR PRICING */}
                         <section className="p-4 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-3">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="lbl text-[var(--cobalt)]">4 · Pricing (Direct INR ₹)</span>
+                            <span className="lbl text-[var(--cobalt)]">4 · Pricing &amp; Smart Discount Calculator (INR ₹)</span>
                             <span className="lbl text-[10px] px-2 py-0.5 bg-[var(--paper)] border border-[var(--rule-soft)] tabular-nums">
                               Storefront Price:{' '}
                               {previewServerInr > 0 ? formatInrAmount(previewServerInr) : 'Enter ₹ amount'}
+                              {draftDiscVal > 0 ? ` (${draftDiscVal}% OFF)` : ''}
                             </span>
                           </div>
-                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                             <div>
                               <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
                                 Base Price (INR ₹) *
@@ -1835,17 +2156,44 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                 inputMode="numeric"
                                 required
                                 value={priceInrInput}
-                                placeholder="e.g. 49"
+                                placeholder="e.g. 149"
                                 onChange={(e) => {
                                   const digitsOnly = e.target.value.replace(/[^0-9]/g, '');
                                   setPriceInrInput(digitsOnly);
-                                  if (digitsOnly !== '') {
-                                    const val = Number(digitsOnly);
-                                    if (Number.isFinite(val) && val > 0) {
+                                  const baseNum = Number(digitsOnly);
+                                  if (digitsOnly !== '' && Number.isFinite(baseNum) && baseNum > 0) {
+                                    const targetNum = Number(targetPriceInrInput);
+                                    if (
+                                      targetPriceInrInput.trim() !== '' &&
+                                      Number.isFinite(targetNum) &&
+                                      targetNum >= 1 &&
+                                      targetNum <= baseNum
+                                    ) {
+                                      const nextDisc = computeDiscountPercentFromPrices(
+                                        Math.round(baseNum),
+                                        Math.round(targetNum),
+                                      );
+                                      setDiscountInput(String(nextDisc));
                                       setEditingProduct({
                                         ...editingProduct,
-                                        priceInr: Math.round(val),
-                                        priceUsd: Math.max(1, Math.round(val / 85)),
+                                        priceInr: Math.round(baseNum),
+                                        targetPriceInr: Math.round(targetNum),
+                                        discountPercent: nextDisc,
+                                        priceUsd: Math.max(1, Math.round(baseNum / 85)),
+                                      });
+                                    } else {
+                                      const currentDisc = normalizeDiscountPercent(discountInput);
+                                      const computedTarget = computeTargetPriceFromDiscount(
+                                        Math.round(baseNum),
+                                        currentDisc,
+                                      );
+                                      setTargetPriceInrInput(String(computedTarget));
+                                      setEditingProduct({
+                                        ...editingProduct,
+                                        priceInr: Math.round(baseNum),
+                                        targetPriceInr: computedTarget,
+                                        discountPercent: currentDisc,
+                                        priceUsd: Math.max(1, Math.round(baseNum / 85)),
                                       });
                                     }
                                   }
@@ -1855,31 +2203,82 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                             </div>
                             <div>
                               <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                                Discount (%)
+                                Target Selling Price (₹)
                               </label>
                               <input
                                 type="text"
                                 inputMode="numeric"
+                                value={targetPriceInrInput}
+                                placeholder="e.g. 49"
+                                onChange={(e) => {
+                                  const digitsOnly = e.target.value.replace(/[^0-9]/g, '');
+                                  setTargetPriceInrInput(digitsOnly);
+                                  const baseNum = Number(priceInrInput);
+                                  if (digitsOnly === '') {
+                                    setDiscountInput('0');
+                                    setEditingProduct({
+                                      ...editingProduct,
+                                      targetPriceInr:
+                                        Number.isFinite(baseNum) && baseNum > 0
+                                          ? Math.round(baseNum)
+                                          : undefined,
+                                      discountPercent: 0,
+                                    });
+                                    return;
+                                  }
+                                  const targetNum = Math.round(Number(digitsOnly));
+                                  if (
+                                    Number.isFinite(baseNum) &&
+                                    baseNum > 0 &&
+                                    targetNum >= 1 &&
+                                    targetNum <= baseNum
+                                  ) {
+                                    const nextDisc = computeDiscountPercentFromPrices(
+                                      Math.round(baseNum),
+                                      targetNum,
+                                    );
+                                    setDiscountInput(String(nextDisc));
+                                    setEditingProduct({
+                                      ...editingProduct,
+                                      targetPriceInr: targetNum,
+                                      discountPercent: nextDisc,
+                                    });
+                                  }
+                                }}
+                                className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px] tabular-nums"
+                              />
+                            </div>
+                            <div>
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Discount (0–99.99%)
+                              </label>
+                              <input
+                                type="text"
+                                inputMode="decimal"
                                 value={discountInput}
                                 placeholder="0"
                                 onChange={(e) => {
-                                  const digitsOnly = e.target.value.replace(/[^0-9]/g, '');
-                                  setDiscountInput(digitsOnly);
-                                  const clamped =
-                                    digitsOnly === ''
+                                  const sanitized = e.target.value
+                                    .replace(/[^0-9.]/g, '')
+                                    .replace(/(\..*)\./g, '$1');
+                                  setDiscountInput(sanitized);
+                                  const nextDisc =
+                                    sanitized === ''
                                       ? 0
-                                      : Math.min(90, Math.max(0, Number(digitsOnly) || 0));
+                                      : normalizeDiscountPercent(Number(sanitized) || 0);
+                                  const baseNum = Math.round(Number(priceInrInput) || 0);
+                                  const computedTarget =
+                                    baseNum > 0
+                                      ? computeTargetPriceFromDiscount(baseNum, nextDisc)
+                                      : 0;
+                                  if (baseNum > 0) {
+                                    setTargetPriceInrInput(String(computedTarget));
+                                  }
                                   setEditingProduct({
                                     ...editingProduct,
-                                    discountPercent: clamped,
+                                    discountPercent: nextDisc,
+                                    targetPriceInr: baseNum > 0 ? computedTarget : undefined,
                                   });
-                                }}
-                                onBlur={() => {
-                                  const clamped = Math.min(
-                                    90,
-                                    Math.max(0, Math.round(Number(discountInput) || 0)),
-                                  );
-                                  setDiscountInput(String(clamped));
                                 }}
                                 className="w-full h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px] tabular-nums"
                               />
@@ -1903,7 +2302,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                             </div>
                           </div>
                           <p className="text-[11px] text-[var(--muted)] m-0">
-                            Enter exact whole-rupee pricing (for example, <strong>49</strong> for ₹49). Discounts apply identically on the storefront and server checkout.
+                            Enter Base Price (e.g. <strong>149</strong>) and Target Selling Price (e.g. <strong>49</strong>) to calculate exact discount (<strong>67.11%</strong>), or enter Base Price and Discount %. Storefront and checkout use exact integer rupee selling price.
                           </p>
                         </section>
 
@@ -2174,6 +2573,215 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                 </button>
                               </div>
                             ))}
+                          </div>
+
+                          {/* Protected Chapters & Preview Limit */}
+                          <div className="pt-3 border-t border-[var(--rule-soft)] space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="lbl text-[10px] text-[var(--cobalt)]">
+                                Protected Chapters &amp; Preview Limit ({chaptersDraft.length})
+                              </span>
+                              <span className="lbl text-[9px] text-[var(--muted)]">
+                                {chaptersLoading ? 'Loading server chapters...' : 'Private in product_chapters'}
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                              <div>
+                                <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                                  Visible Pre-Purchase Chapters
+                                </label>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={chaptersVisibleBeforePurchaseInput}
+                                  onChange={(e) =>
+                                    setChaptersVisibleBeforePurchaseInput(
+                                      e.target.value.replace(/[^0-9]/g, ''),
+                                    )
+                                  }
+                                  placeholder="3"
+                                  className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
+                                />
+                              </div>
+                              <div className="sm:col-span-2 flex items-end gap-2">
+                                <input
+                                  type="text"
+                                  value={newChapterTitle}
+                                  onChange={(e) => setNewChapterTitle(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      const title = newChapterTitle.trim();
+                                      if (!title) return;
+                                      setChaptersDraft((prev) => [
+                                        ...prev,
+                                        {
+                                          id: `chap-${Date.now().toString(36)}-${prev.length}`,
+                                          title,
+                                          sortOrder: prev.length,
+                                        },
+                                      ]);
+                                      setNewChapterTitle('');
+                                    }
+                                  }}
+                                  placeholder="Add chapter title (e.g. Chapter 1 — The Hidden Leverage)"
+                                  className="flex-1 h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const title = newChapterTitle.trim();
+                                    if (!title) return;
+                                    setChaptersDraft((prev) => [
+                                      ...prev,
+                                      {
+                                        id: `chap-${Date.now().toString(36)}-${prev.length}`,
+                                        title,
+                                        sortOrder: prev.length,
+                                      },
+                                    ]);
+                                    setNewChapterTitle('');
+                                  }}
+                                  className="box lbl shrink-0"
+                                >
+                                  <Plus className="w-3 h-3 mr-1" />
+                                  Add Chapter
+                                </button>
+                              </div>
+                            </div>
+
+                            {chaptersDraft.length > 0 && (
+                              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                                {chaptersDraft.map((chap, idx) => (
+                                  <div
+                                    key={chap.id || idx}
+                                    className="flex items-center gap-1.5 bg-[var(--paper)] p-1.5 border border-[var(--rule-soft)]"
+                                  >
+                                    <span className="lbl text-[9.5px] text-[var(--cobalt)] w-7 text-center tabular-nums">
+                                      {String(idx + 1).padStart(2, '0')}
+                                    </span>
+                                    <input
+                                      type="text"
+                                      value={chap.title}
+                                      onChange={(e) => {
+                                        const next = [...chaptersDraft];
+                                        next[idx] = { ...next[idx], title: e.target.value };
+                                        setChaptersDraft(next);
+                                      }}
+                                      className="flex-1 h-7 px-2 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={idx === 0}
+                                      onClick={() => {
+                                        if (idx === 0) return;
+                                        setChaptersDraft((prev) => {
+                                          const copy = [...prev];
+                                          [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
+                                          return copy;
+                                        });
+                                      }}
+                                      aria-label="Move chapter up"
+                                      className="box lbl disabled:opacity-40"
+                                    >
+                                      ↑
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={idx === chaptersDraft.length - 1}
+                                      onClick={() => {
+                                        if (idx === chaptersDraft.length - 1) return;
+                                        setChaptersDraft((prev) => {
+                                          const copy = [...prev];
+                                          [copy[idx + 1], copy[idx]] = [copy[idx], copy[idx + 1]];
+                                          return copy;
+                                        });
+                                      }}
+                                      aria-label="Move chapter down"
+                                      className="box lbl disabled:opacity-40"
+                                    >
+                                      ↓
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setChaptersDraft((prev) =>
+                                          prev.filter((_, i) => i !== idx),
+                                        )
+                                      }
+                                      className="box lbl text-[var(--vermilion)]"
+                                    >
+                                      Del
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Storefront Review Visibility Controls */}
+                          <div className="pt-3 border-t border-[var(--rule-soft)] space-y-2.5">
+                            <div className="lbl text-[10px] text-[var(--cobalt)]">
+                              Storefront Review Visibility Controls (Admin Display Settings)
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                              <div>
+                                <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                                  Display Total Reviews
+                                </label>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={displayReviewCountInput}
+                                  placeholder="Default = actual count"
+                                  onChange={(e) =>
+                                    setDisplayReviewCountInput(
+                                      e.target.value.replace(/[^0-9]/g, ''),
+                                    )
+                                  }
+                                  className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
+                                />
+                              </div>
+                              <div>
+                                <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                                  Visible Reviews Shown
+                                </label>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={visibleReviewCountInput}
+                                  placeholder="Blank = show all"
+                                  onChange={(e) =>
+                                    setVisibleReviewCountInput(
+                                      e.target.value.replace(/[^0-9]/g, ''),
+                                    )
+                                  }
+                                  className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
+                                />
+                              </div>
+                              <div>
+                                <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                                  Display Rating (1.0 – 5.0)
+                                </label>
+                                <input
+                                  type="text"
+                                  inputMode="decimal"
+                                  value={displayRatingInput}
+                                  placeholder="Default = live avg"
+                                  onChange={(e) =>
+                                    setDisplayRatingInput(
+                                      e.target.value
+                                        .replace(/[^0-9.]/g, '')
+                                        .replace(/(\..*)\./g, '$1'),
+                                    )
+                                  }
+                                  className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
+                                />
+                              </div>
+                            </div>
+                            <p className="text-[10.5px] text-[var(--muted)] m-0">
+                              If Visible Reviews Shown is fewer than Total Reviews, non-visible entries show a locked &ldquo;Purchase this book to unlock reviews&rdquo; notice on the storefront.
+                            </p>
                           </div>
                         </section>
 
@@ -3075,6 +3683,88 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                             </div>
                           </div>
 
+                          {/* Cashback Payout Controls if coupon applied */}
+                          {order.cashback && (
+                            <div className="p-3 bg-[var(--sheet)] border border-[var(--cobalt)]/35 space-y-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="lbl text-[9.5px] text-[var(--cobalt)] inline-flex items-center gap-1.5">
+                                  <Gift className="w-3.5 h-3.5" />
+                                  <span>
+                                    Cashback Coupon {order.cashback.couponCode} ·{' '}
+                                    {order.cashback.cashbackPercent}% (
+                                    {formatInrExact(order.cashback.cashbackAmountInr)})
+                                  </span>
+                                </span>
+                                <span className="font-mono text-[11.5px] text-[var(--ink)]">
+                                  UPI: {order.cashback.upiId}
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <select
+                                  value={
+                                    cashbackStatuses[order.id] ||
+                                    order.cashback.cashbackStatus
+                                  }
+                                  onChange={(e) =>
+                                    setCashbackStatuses((prev) => ({
+                                      ...prev,
+                                      [order.id]: e.target.value as CashbackStatus,
+                                    }))
+                                  }
+                                  aria-label={`Cashback status for ${order.id}`}
+                                  className="h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] lbl text-[9.5px]"
+                                >
+                                  <option value="pending">Pending</option>
+                                  <option value="processing">Processing</option>
+                                  <option value="completed">Completed</option>
+                                  <option value="cancelled">Cancelled</option>
+                                </select>
+                                <input
+                                  type="text"
+                                  value={
+                                    cashbackRefs[order.id] ??
+                                    order.cashback.payoutReference ??
+                                    ''
+                                  }
+                                  onChange={(e) =>
+                                    setCashbackRefs((prev) => ({
+                                      ...prev,
+                                      [order.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="UPI / UTR payout reference"
+                                  className="h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12px]"
+                                />
+                                <div className="flex gap-1.5">
+                                  <input
+                                    type="text"
+                                    value={
+                                      cashbackNotes[order.id] ??
+                                      order.cashback.adminNote ??
+                                      ''
+                                    }
+                                    onChange={(e) =>
+                                      setCashbackNotes((prev) => ({
+                                        ...prev,
+                                        [order.id]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="Payout note"
+                                    className="flex-1 min-w-0 h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12px]"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={cashbackBusyOrderId === order.id}
+                                    onClick={() => void handleSaveCashbackStatus(order.id)}
+                                    className="h-8 px-3 bg-[var(--cobalt)] text-white border-0 lbl text-[9px] cursor-pointer hover:bg-[var(--ink)] disabled:opacity-60 shrink-0"
+                                  >
+                                    {cashbackBusyOrderId === order.id ? '...' : 'Save'}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+
                           {/* Merchant Confirm / Reject Controls for Pending orders only */}
                           {isPaid ? (
                             <div className="pt-2 border-t border-[var(--rule-soft)] flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[#173A2B]">
@@ -3952,6 +4642,588 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                       </div>
                     ))}
                   </div>
+                </div>
+              </div>
+            )}
+
+            {/* 7. CASHBACK COUPONS & REDEMPTIONS */}
+            {activeTab === 'COUPONS' && (
+              <div className="space-y-6">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="lbl text-[var(--cobalt)]">Post-Purchase UPI Cashback</div>
+                    <h3 className="font-serif-editorial text-2xl m-0">
+                      Cashback Coupons ({coupons.length})
+                    </h3>
+                    <p className="text-[12px] text-[var(--muted)] m-0 mt-0.5">
+                      Customers pay the full ToroPay checkout total; cashback % is recorded cleanly for manual UPI payout after verification.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={couponsLoading}
+                    onClick={() => void loadAdminCoupons()}
+                    className="h-8 px-3 border border-[var(--cobalt)] text-[var(--cobalt)] bg-transparent lbl text-[9.5px] inline-flex items-center gap-1.5 cursor-pointer hover:bg-[var(--cobalt)] hover:text-white transition-colors"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${couponsLoading ? 'animate-spin' : ''}`} />
+                    <span>{couponsLoading ? 'Loading...' : 'Refresh Coupons'}</span>
+                  </button>
+                </div>
+
+                {couponsError && (
+                  <div
+                    role="alert"
+                    className="p-3 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12.5px] text-[var(--vermilion)]"
+                  >
+                    {couponsError}
+                  </div>
+                )}
+
+                {couponNotice && (
+                  <div className="p-3 bg-[var(--paper)] border border-[var(--cobalt)] text-[12.5px] text-[var(--cobalt)]">
+                    {couponNotice}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={handleSaveCouponSubmit}
+                  className="p-5 bg-[var(--paper)] border border-[var(--rule)] space-y-3"
+                >
+                  <div className="lbl text-[var(--cobalt)]">
+                    {editingCouponId ? 'Edit Cashback Coupon' : 'Create Cashback Coupon'}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                        Coupon Code *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={couponCodeInput}
+                        onChange={(e) => setCouponCodeInput(e.target.value.toUpperCase())}
+                        placeholder="AURAX10"
+                        className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px] font-mono uppercase"
+                      />
+                    </div>
+                    <div>
+                      <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                        Cashback (%) *
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        required
+                        value={couponPercentInput}
+                        onChange={(e) =>
+                          setCouponPercentInput(
+                            e.target.value.replace(/[^0-9.]/g, '').replace(/(\..*)\./g, '$1'),
+                          )
+                        }
+                        placeholder="10"
+                        className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px] tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                        Max Total Redemptions *
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        required
+                        value={couponMaxRedemptionsInput}
+                        onChange={(e) =>
+                          setCouponMaxRedemptionsInput(e.target.value.replace(/[^0-9]/g, ''))
+                        }
+                        placeholder="100"
+                        className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px] tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                        Min Order Total (₹)
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={couponMinInrInput}
+                        onChange={(e) =>
+                          setCouponMinInrInput(e.target.value.replace(/[^0-9]/g, ''))
+                        }
+                        placeholder="0"
+                        className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px] tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                        Expires At (Optional)
+                      </label>
+                      <input
+                        type="datetime-local"
+                        value={couponExpiresAtInput}
+                        onChange={(e) => setCouponExpiresAtInput(e.target.value)}
+                        className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                        Description (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={couponDescInput}
+                        onChange={(e) => setCouponDescInput(e.target.value)}
+                        placeholder="Launch UPI cashback offer"
+                        className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-5 pt-1">
+                    <label className="inline-flex items-center gap-2 text-[12.5px] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={couponOnePerCustomer}
+                        onChange={(e) => setCouponOnePerCustomer(e.target.checked)}
+                      />
+                      <span>Limit 1 per customer</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 text-[12.5px] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={couponEnabled}
+                        onChange={(e) => setCouponEnabled(e.target.checked)}
+                      />
+                      <span>Coupon Active / Enabled</span>
+                    </label>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="submit"
+                      disabled={couponBusy}
+                      className="h-9 px-5 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)] disabled:opacity-60"
+                    >
+                      {couponBusy
+                        ? 'Saving...'
+                        : editingCouponId
+                          ? 'Update Coupon'
+                          : 'Create Coupon'}
+                    </button>
+                    {editingCouponId && (
+                      <button type="button" onClick={resetCouponForm} className="box lbl">
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                </form>
+
+                {/* Active Coupons List */}
+                <div className="divide-y divide-[var(--rule-soft)] border border-[var(--rule-soft)] bg-[var(--paper)]">
+                  {coupons.length === 0 ? (
+                    <div className="p-5 text-[13px] text-[var(--muted)]">
+                      No cashback coupons configured yet.
+                    </div>
+                  ) : (
+                    coupons.map((c) => (
+                      <div
+                        key={c.id}
+                        className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-semibold text-[13.5px] text-[var(--cobalt)]">
+                              {c.code}
+                            </span>
+                            <span className="lbl text-[9px] px-2 py-0.5 border border-[var(--cobalt)] text-[var(--cobalt)]">
+                              {c.cashbackPercent}% Cashback
+                            </span>
+                            <span
+                              className={`lbl text-[9px] px-2 py-0.5 border ${
+                                c.enabled
+                                  ? 'border-[#173A2B] text-[#173A2B]'
+                                  : 'border-[var(--rule-soft)] text-[var(--muted)]'
+                              }`}
+                            >
+                              {c.enabled ? 'Enabled' : 'Disabled'}
+                            </span>
+                          </div>
+                          <div className="text-[12px] text-[var(--muted)]">
+                            Redemptions: {c.successfulRedemptions} / {c.maxRedemptions}
+                            {c.minPurchaseInr > 0 ? ` · Min ₹${c.minPurchaseInr}` : ''}
+                            {c.onePerCustomer ? ' · 1/customer' : ''}
+                            {c.expiresAt
+                              ? ` · Expires ${new Date(c.expiresAt).toLocaleDateString()}`
+                              : ''}
+                          </div>
+                          {c.description && (
+                            <div className="text-[12px] text-[var(--ink)]">{c.description}</div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={couponBusy}
+                            onClick={async () => {
+                              setCouponBusy(true);
+                              await adminUpsertCoupon({
+                                couponId: c.id,
+                                code: c.code,
+                                cashbackPercent: c.cashbackPercent,
+                                enabled: !c.enabled,
+                                maxRedemptions: c.maxRedemptions,
+                                onePerCustomer: c.onePerCustomer,
+                                minPurchaseInr: c.minPurchaseInr,
+                                expiresAt: c.expiresAt,
+                                description: c.description,
+                              });
+                              setCouponBusy(false);
+                              await loadAdminCoupons();
+                            }}
+                            className="box lbl"
+                          >
+                            {c.enabled ? 'Disable' : 'Enable'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingCouponId(c.id);
+                              setCouponCodeInput(c.code);
+                              setCouponPercentInput(String(c.cashbackPercent));
+                              setCouponMaxRedemptionsInput(String(c.maxRedemptions || 100));
+                              setCouponMinInrInput(String(c.minPurchaseInr || 0));
+                              setCouponExpiresAtInput(
+                                c.expiresAt
+                                  ? new Date(c.expiresAt).toISOString().slice(0, 16)
+                                  : '',
+                              );
+                              setCouponOnePerCustomer(Boolean(c.onePerCustomer));
+                              setCouponEnabled(c.enabled);
+                              setCouponDescInput(c.description || '');
+                            }}
+                            className="box lbl"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            disabled={couponBusy}
+                            onClick={async () => {
+                              setCouponBusy(true);
+                              const res = await adminDeleteCoupon(c.id);
+                              setCouponBusy(false);
+                              if (!res.ok) {
+                                setCouponsError(res.error || 'Failed to delete coupon.');
+                              } else {
+                                if (editingCouponId === c.id) resetCouponForm();
+                                await loadAdminCoupons();
+                              }
+                            }}
+                            className="box lbl text-[var(--vermilion)]"
+                          >
+                            Del
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                {/* Recent Redemptions */}
+                <div className="space-y-2.5">
+                  <div className="lbl text-[var(--cobalt)]">
+                    Cashback Redemptions Log ({redemptions.length})
+                  </div>
+                  {redemptions.length === 0 ? (
+                    <p className="text-[12.5px] text-[var(--muted)] m-0">
+                      No coupon redemptions recorded yet.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-[var(--rule-soft)] border border-[var(--rule-soft)] bg-[var(--paper)]">
+                      {redemptions.map((r) => (
+                        <div
+                          key={r.id}
+                          className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[12px]"
+                        >
+                          <div className="space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="lbl text-[var(--cobalt)]">{r.orderId}</span>
+                              <span className="font-mono font-semibold">{r.couponCode}</span>
+                              <span>
+                                {r.cashbackPercent}% ({formatInrExact(r.cashbackAmountInr)})
+                              </span>
+                            </div>
+                            <div className="text-[var(--muted)]">
+                              Customer UPI: <span className="font-mono text-[var(--ink)]">{r.upiId}</span>
+                              {r.payoutReference ? ` · Ref: ${r.payoutReference}` : ''}
+                            </div>
+                          </div>
+                          <span className="lbl text-[9px] px-2 py-0.5 border border-[var(--rule-soft)] capitalize shrink-0">
+                            {r.cashbackStatus}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* 8. PRIVATE CUSTOMER INBOX MESSAGES */}
+            {activeTab === 'MESSAGES' && (
+              <div className="space-y-6">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="lbl text-[var(--cobalt)]">Private Customer Inbox</div>
+                    <h3 className="font-serif-editorial text-2xl m-0">
+                      Direct Account Messages ({adminMessages.length})
+                    </h3>
+                    <p className="text-[12px] text-[var(--muted)] m-0 mt-0.5">
+                      Send private account notifications directly into a verified customer&apos;s Library → Inbox tab.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={messagesLoading}
+                    onClick={() => void loadAdminMessages()}
+                    className="h-8 px-3 border border-[var(--cobalt)] text-[var(--cobalt)] bg-transparent lbl text-[9.5px] inline-flex items-center gap-1.5 cursor-pointer hover:bg-[var(--cobalt)] hover:text-white transition-colors"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${messagesLoading ? 'animate-spin' : ''}`} />
+                    <span>{messagesLoading ? 'Loading...' : 'Refresh Messages'}</span>
+                  </button>
+                </div>
+
+                {messagesError && (
+                  <div
+                    role="alert"
+                    className="p-3 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12.5px] text-[var(--vermilion)]"
+                  >
+                    {messagesError}
+                  </div>
+                )}
+
+                {messageNotice && (
+                  <div className="p-3 bg-[var(--paper)] border border-[var(--cobalt)] text-[12.5px] text-[var(--cobalt)]">
+                    {messageNotice}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={handleSendMessageSubmit}
+                  className="p-5 bg-[var(--paper)] border border-[var(--rule)] space-y-3"
+                >
+                  <div className="lbl text-[var(--cobalt)]">Send New Message</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                        Filter Customers
+                      </label>
+                      <input
+                        type="text"
+                        value={recipientFilter}
+                        onChange={(e) => setRecipientFilter(e.target.value)}
+                        placeholder="Search by customer email or name..."
+                        className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                        Recipient Account *
+                      </label>
+                      <select
+                        required
+                        value={selectedRecipientUserId}
+                        onChange={(e) => setSelectedRecipientUserId(e.target.value)}
+                        className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
+                      >
+                        <option value="">Select customer...</option>
+                        {effectiveCustomers
+                          .filter((c) => {
+                            if (!c.userId) return false;
+                            const q = recipientFilter.trim().toLowerCase();
+                            if (!q) return true;
+                            return (
+                              c.email.toLowerCase().includes(q) ||
+                              c.name.toLowerCase().includes(q)
+                            );
+                          })
+                          .map((c) => (
+                            <option key={c.userId} value={c.userId}>
+                              {c.name} ({c.email})
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                      Subject *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={msgSubject}
+                      onChange={(e) => setMsgSubject(e.target.value)}
+                      placeholder="e.g. Cashback sent to your UPI or Bonus Edition access"
+                      className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                      Message Body *
+                    </label>
+                    <textarea
+                      required
+                      rows={3}
+                      value={msgBody}
+                      onChange={(e) => setMsgBody(e.target.value)}
+                      placeholder="Write a clear message visible only inside this customer's Inbox..."
+                      className="w-full p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={messageBusy}
+                    className="h-9 px-5 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)] disabled:opacity-60"
+                  >
+                    {messageBusy ? 'Sending...' : 'Send Message to Customer'}
+                  </button>
+                </form>
+
+                {/* Sent Messages Log */}
+                <div className="divide-y divide-[var(--rule-soft)] border border-[var(--rule-soft)] bg-[var(--paper)]">
+                  {adminMessages.length === 0 ? (
+                    <div className="p-5 text-[13px] text-[var(--muted)]">
+                      No direct customer messages sent yet.
+                    </div>
+                  ) : (
+                    adminMessages.map((msg) => {
+                      const recip = effectiveCustomers.find(
+                        (c) => c.userId === msg.recipientUserId,
+                      );
+                      const isEditing = editingMessageId === msg.id;
+                      return (
+                        <div key={msg.id} className="p-4 space-y-2">
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="lbl text-[9.5px] text-[var(--cobalt)]">
+                                  To: {recip ? `${recip.name} (${recip.email})` : msg.recipientUserId}
+                                </span>
+                                <span
+                                  className={`lbl text-[8.5px] px-1.5 py-0.5 border ${
+                                    msg.readAt
+                                      ? 'border-[#173A2B] text-[#173A2B]'
+                                      : 'border-[var(--vermilion)] text-[var(--vermilion)]'
+                                  }`}
+                                >
+                                  {msg.readAt
+                                    ? `Read ${new Date(msg.readAt).toLocaleDateString()}`
+                                    : 'Unread'}
+                                </span>
+                                <span className="text-[11px] text-[var(--muted)]">
+                                  Sent {new Date(msg.createdAt).toLocaleString()}
+                                </span>
+                              </div>
+                              {!isEditing && (
+                                <>
+                                  <div className="font-medium text-[13.5px]">{msg.subject}</div>
+                                  <p className="text-[12.5px] text-[var(--muted)] m-0 whitespace-pre-line">
+                                    {msg.body}
+                                  </p>
+                                </>
+                              )}
+                            </div>
+
+                            {!isEditing && (
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingMessageId(msg.id);
+                                    setEditMsgSubject(msg.subject);
+                                    setEditMsgBody(msg.body);
+                                  }}
+                                  className="box lbl"
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={messageBusy}
+                                  onClick={async () => {
+                                    setMessageBusy(true);
+                                    const res = await adminDeleteCustomerMessage(msg.id);
+                                    setMessageBusy(false);
+                                    if (!res.ok) {
+                                      setMessagesError(
+                                        res.error || 'Failed to delete message.',
+                                      );
+                                    } else {
+                                      await loadAdminMessages();
+                                    }
+                                  }}
+                                  className="box lbl text-[var(--vermilion)]"
+                                >
+                                  Del
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {isEditing && (
+                            <div className="p-3 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-2">
+                              <input
+                                type="text"
+                                value={editMsgSubject}
+                                onChange={(e) => setEditMsgSubject(e.target.value)}
+                                className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px]"
+                              />
+                              <textarea
+                                rows={2}
+                                value={editMsgBody}
+                                onChange={(e) => setEditMsgBody(e.target.value)}
+                                className="w-full p-2 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px]"
+                              />
+                              <div className="flex gap-2">
+                                <button
+                                  type="button"
+                                  disabled={messageBusy}
+                                  onClick={async () => {
+                                    setMessageBusy(true);
+                                    const res = await adminUpdateCustomerMessage({
+                                      messageId: msg.id,
+                                      subject: editMsgSubject.trim(),
+                                      body: editMsgBody.trim(),
+                                    });
+                                    setMessageBusy(false);
+                                    if (!res.ok) {
+                                      setMessagesError(
+                                        res.error || 'Failed to update message.',
+                                      );
+                                    } else {
+                                      setEditingMessageId(null);
+                                      await loadAdminMessages();
+                                    }
+                                  }}
+                                  className="h-8 px-3 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer"
+                                >
+                                  Save Changes
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingMessageId(null)}
+                                  className="box lbl"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
                 </div>
               </div>
             )}

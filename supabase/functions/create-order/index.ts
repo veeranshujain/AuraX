@@ -1,7 +1,10 @@
+import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
 import { handleCorsOptions, jsonResponse } from '../_shared/cors.ts';
 import { getServiceClient, requireAuthenticatedUser } from '../_shared/supabaseAdmin.ts';
 import {
   computeAuthoritativeOrderPricing,
+  computeExpectedCashbackInr,
+  isValidUpiId,
   loadLiveCmsProducts,
   resolveSafePaymentUrl,
   type RequestedCartItem,
@@ -13,6 +16,123 @@ function generateOrderId(): string {
   crypto.getRandomValues(bytes);
   const rnd = String(((bytes[0] << 8) | bytes[1]) % 9000 + 1000);
   return `ORD-${ts}${rnd}`;
+}
+
+interface CashbackCouponRow {
+  id: string;
+  code: string;
+  cashback_percent: number;
+  max_redemptions: number;
+  successful_redemptions: number;
+  min_purchase_inr: number;
+  expires_at: string | null;
+  one_per_customer: boolean;
+  enabled: boolean;
+  description: string | null;
+}
+
+type CouponValidationResult =
+  | {
+      valid: true;
+      coupon: CashbackCouponRow;
+      cashbackPercent: number;
+      expectedCashbackInr: number;
+    }
+  | {
+      valid: false;
+      reason: string;
+    };
+
+async function validateCouponForCustomer(
+  serviceClient: SupabaseClient,
+  rawCouponCode: string,
+  customerId: string,
+  finalAmountInr: number,
+): Promise<CouponValidationResult> {
+  const normalizedCode = rawCouponCode.trim().toUpperCase();
+  if (!normalizedCode || normalizedCode.length > 40) {
+    return { valid: false, reason: 'Please enter a valid coupon code.' };
+  }
+
+  const { data: rows, error } = await serviceClient
+    .from('cashback_coupons')
+    .select('*')
+    .ilike('code', normalizedCode)
+    .limit(5);
+
+  if (error) {
+    return { valid: false, reason: `Unable to validate coupon: ${error.message}` };
+  }
+
+  const coupon = (rows || []).find(
+    (r) => typeof r.code === 'string' && r.code.trim().toUpperCase() === normalizedCode,
+  ) as CashbackCouponRow | undefined;
+
+  if (!coupon) {
+    return { valid: false, reason: `Coupon "${normalizedCode}" was not found.` };
+  }
+
+  if (!coupon.enabled) {
+    return { valid: false, reason: `Coupon "${coupon.code}" is currently disabled.` };
+  }
+
+  if (coupon.expires_at && new Date(coupon.expires_at).getTime() <= Date.now()) {
+    return { valid: false, reason: `Coupon "${coupon.code}" has expired.` };
+  }
+
+  if (Number(coupon.successful_redemptions) >= Number(coupon.max_redemptions)) {
+    return { valid: false, reason: `Coupon "${coupon.code}" has reached its maximum redemption limit.` };
+  }
+
+  const minPurchase = Number(coupon.min_purchase_inr || 0);
+  if (finalAmountInr < minPurchase) {
+    return {
+      valid: false,
+      reason: `Coupon "${coupon.code}" requires a minimum purchase of ₹${Math.round(minPurchase).toLocaleString('en-IN')}.`,
+    };
+  }
+
+  if (coupon.one_per_customer) {
+    const { data: existingRedemptions } = await serviceClient
+      .from('order_cashback_redemptions')
+      .select('order_id, cashback_status')
+      .eq('coupon_id', coupon.id)
+      .eq('customer_id', customerId)
+      .neq('cashback_status', 'cancelled')
+      .limit(20);
+
+    const candidateOrderIds = (existingRedemptions || [])
+      .map((r) => r.order_id)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0);
+
+    if (candidateOrderIds.length > 0) {
+      const { data: activeOrders } = await serviceClient
+        .from('orders')
+        .select('id, payment_status')
+        .in('id', candidateOrderIds)
+        .in('payment_status', ['pending', 'paid']);
+
+      if (activeOrders && activeOrders.length > 0) {
+        const hasPaid = activeOrders.some((o) => o.payment_status === 'paid');
+        return {
+          valid: false,
+          reason: hasPaid
+            ? `You have already redeemed coupon "${coupon.code}" (limit 1 per customer).`
+            : `You already have a pending order using coupon "${coupon.code}" (limit 1 per customer).`,
+        };
+      }
+    }
+  }
+
+  const cashbackPercent = Number(coupon.cashback_percent);
+  const expectedCashbackInr = computeExpectedCashbackInr(finalAmountInr, cashbackPercent);
+
+  return {
+    valid: true,
+    coupon,
+    cashbackPercent,
+    expectedCashbackInr,
+  };
 }
 
 Deno.serve(async (req: Request) => {
@@ -29,15 +149,63 @@ Deno.serve(async (req: Request) => {
   }
 
   let body: {
+    action?: 'create_order' | 'validate_coupon';
     items?: RequestedCartItem[];
     customerName?: string;
     customerEmail?: string;
     idempotencyKey?: string;
+    couponCode?: string;
+    upiId?: string;
   };
   try {
     body = await req.json();
   } catch {
     return jsonResponse({ error: 'Invalid JSON request body.' }, 400, {}, req);
+  }
+
+  const action = body.action || 'create_order';
+  const serviceClient = getServiceClient();
+
+  if (action === 'validate_coupon') {
+    const rawCode = typeof body.couponCode === 'string' ? body.couponCode.trim() : '';
+    if (!rawCode) {
+      return jsonResponse({ ok: true, valid: false, reason: 'Please enter a coupon code.' }, 200, {}, req);
+    }
+    try {
+      const cmsProducts = await loadLiveCmsProducts(serviceClient);
+      const pricing = computeAuthoritativeOrderPricing(cmsProducts, body.items || []);
+      const result = await validateCouponForCustomer(
+        serviceClient,
+        rawCode,
+        auth.user.id,
+        pricing.finalAmountInr,
+      );
+      if (!result.valid) {
+        return jsonResponse({ ok: true, valid: false, reason: result.reason }, 200, {}, req);
+      }
+      return jsonResponse(
+        {
+          ok: true,
+          valid: true,
+          coupon: {
+            id: result.coupon.id,
+            code: result.coupon.code,
+            cashbackPercent: result.cashbackPercent,
+            minPurchaseInr: Number(result.coupon.min_purchase_inr || 0),
+            expiresAt: result.coupon.expires_at,
+            description: result.coupon.description,
+            expectedCashbackInr: result.expectedCashbackInr,
+            finalAmountInr: pricing.finalAmountInr,
+          },
+        },
+        200,
+        {},
+        req,
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to validate coupon right now.';
+      return jsonResponse({ ok: true, valid: false, reason: message }, 200, {}, req);
+    }
   }
 
   const customerName =
@@ -56,14 +224,36 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'A valid customer email is required for checkout.' }, 400, {}, req);
   }
 
+  const rawCouponCode = typeof body.couponCode === 'string' ? body.couponCode.trim().toUpperCase() : '';
+  const rawUpiId = typeof body.upiId === 'string' ? body.upiId.trim() : '';
+
+  if (rawCouponCode && !isValidUpiId(rawUpiId)) {
+    return jsonResponse(
+      {
+        error:
+          'Please enter a valid UPI ID (example: name@okaxis) to receive your post-purchase cashback.',
+      },
+      400,
+      {},
+      req,
+    );
+  }
+
+  if (rawUpiId && !isValidUpiId(rawUpiId)) {
+    return jsonResponse(
+      { error: 'The UPI ID format is invalid. Use format like name@bank.' },
+      400,
+      {},
+      req,
+    );
+  }
+
   const idempotencyKey =
     typeof body.idempotencyKey === 'string' && /^[a-zA-Z0-9_-]{8,128}$/.test(body.idempotencyKey.trim())
       ? body.idempotencyKey.trim()
       : null;
 
   try {
-    const serviceClient = getServiceClient();
-
     if (idempotencyKey) {
       const { data: matchingAudits } = await serviceClient
         .from('order_audit_logs')
@@ -92,10 +282,14 @@ Deno.serve(async (req: Request) => {
           .maybeSingle();
 
         if (existingOrder) {
-          const { data: existingItems } = await serviceClient
-            .from('order_items')
-            .select('*')
-            .eq('order_id', existingOrder.id);
+          const [{ data: existingItems }, { data: existingRedemption }] = await Promise.all([
+            serviceClient.from('order_items').select('*').eq('order_id', existingOrder.id),
+            serviceClient
+              .from('order_cashback_redemptions')
+              .select('*')
+              .eq('order_id', existingOrder.id)
+              .maybeSingle(),
+          ]);
 
           let paymentUrl: string | null = null;
           let paymentUrlError: string | null = null;
@@ -121,6 +315,7 @@ Deno.serve(async (req: Request) => {
               idempotent: true,
               order: existingOrder,
               items: existingItems || [],
+              cashbackRedemption: existingRedemption || null,
               paymentUrl,
               paymentUrlError,
             },
@@ -134,6 +329,20 @@ Deno.serve(async (req: Request) => {
 
     const cmsProducts = await loadLiveCmsProducts(serviceClient);
     const pricing = computeAuthoritativeOrderPricing(cmsProducts, body.items || []);
+
+    let validatedCoupon: Extract<CouponValidationResult, { valid: true }> | null = null;
+    if (rawCouponCode) {
+      const couponCheck = await validateCouponForCustomer(
+        serviceClient,
+        rawCouponCode,
+        auth.user.id,
+        pricing.finalAmountInr,
+      );
+      if (!couponCheck.valid) {
+        return jsonResponse({ ok: false, error: couponCheck.reason }, 400, {}, req);
+      }
+      validatedCoupon = couponCheck;
+    }
 
     // Best-effort ensure customer_profiles row exists (without inventing historical login timestamps)
     try {
@@ -216,6 +425,40 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    let insertedRedemption: Record<string, unknown> | null = null;
+    if (validatedCoupon) {
+      const { data: redemptionRow, error: redemptionErr } = await serviceClient
+        .from('order_cashback_redemptions')
+        .insert({
+          order_id: orderId,
+          coupon_id: validatedCoupon.coupon.id,
+          coupon_code: validatedCoupon.coupon.code,
+          customer_id: auth.user.id,
+          upi_id: rawUpiId,
+          paid_amount_inr: pricing.finalAmountInr,
+          cashback_percent: validatedCoupon.cashbackPercent,
+          cashback_amount_inr: validatedCoupon.expectedCashbackInr,
+          cashback_status: 'pending',
+        })
+        .select('*')
+        .single();
+
+      if (redemptionErr || !redemptionRow) {
+        await serviceClient.from('order_items').delete().eq('order_id', orderId);
+        await serviceClient.from('orders').delete().eq('id', orderId);
+        return jsonResponse(
+          {
+            ok: false,
+            error: `Failed to attach cashback coupon: ${redemptionErr?.message || 'Database error'}`,
+          },
+          500,
+          {},
+          req,
+        );
+      }
+      insertedRedemption = redemptionRow;
+    }
+
     const { error: auditErr } = await serviceClient.from('order_audit_logs').insert({
       order_id: orderId,
       actor_type: 'customer',
@@ -232,10 +475,13 @@ Deno.serve(async (req: Request) => {
         item_count: pricing.items.length,
         has_payment_link: Boolean(pricing.paymentUrl),
         payment_url_error: pricing.paymentUrlError,
+        cashback_coupon_code: validatedCoupon ? validatedCoupon.coupon.code : null,
+        expected_cashback_inr: validatedCoupon ? validatedCoupon.expectedCashbackInr : null,
       },
     });
 
     if (auditErr) {
+      await serviceClient.from('order_cashback_redemptions').delete().eq('order_id', orderId);
       await serviceClient.from('order_items').delete().eq('order_id', orderId);
       await serviceClient.from('orders').delete().eq('id', orderId);
       return jsonResponse(
@@ -251,6 +497,7 @@ Deno.serve(async (req: Request) => {
         ok: true,
         order: insertedOrder,
         items: insertedItems,
+        cashbackRedemption: insertedRedemption,
         paymentUrl: pricing.paymentUrl,
         paymentUrlError: pricing.paymentUrlError,
       },

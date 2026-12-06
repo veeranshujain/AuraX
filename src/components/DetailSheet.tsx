@@ -5,6 +5,7 @@ import {
   Download,
   ExternalLink,
   Heart,
+  Lock,
   Pencil,
   ShoppingBag,
   Star,
@@ -17,10 +18,12 @@ import {
   formatInrPrice,
   getBasePriceInr,
   getEffectivePriceInr,
+  sliceReviewsForStorefront,
   validateSafeImageUrl,
 } from '../data/products';
 import { OwnedEdition } from '../utils/storage';
 import { ProductTextures } from '../utils/textures';
+import { fetchProductChapters, type ProductChapterItem } from '../utils/supabaseOrders';
 import { EditableWrapper, type EditTarget } from './EditableOverlay';
 
 interface DetailSheetProps {
@@ -117,6 +120,21 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
   const [downloadingOwned, setDownloadingOwned] = useState<boolean>(false);
   const [unlockedExternalUrl, setUnlockedExternalUrl] = useState<string | null>(null);
   const [downloadErr, setDownloadErr] = useState<string>('');
+  const [chapterState, setChapterState] = useState<{
+    loading: boolean;
+    hasChapterConfig: boolean;
+    unlocked: boolean;
+    totalCount: number;
+    visibleBeforePurchase: number;
+    chapters: ProductChapterItem[];
+  }>({
+    loading: false,
+    hasChapterConfig: false,
+    unlocked: false,
+    totalCount: 0,
+    visibleBeforePurchase: 3,
+    chapters: [],
+  });
 
   useEffect(() => {
     setSelectedMediaIdx(0);
@@ -300,6 +318,41 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
   const isAvailable = active?.available !== false;
   const isVisible = phase !== 'CLOSED' && Boolean(active);
   const canInlineEdit = Boolean(editMode && isAdmin && onEditTarget && active);
+
+  useEffect(() => {
+    if (!isVisible || !active) return;
+    let cancelled = false;
+    setChapterState((prev) => ({
+      ...prev,
+      loading: true,
+    }));
+    void fetchProductChapters(active.id).then((res) => {
+      if (cancelled) return;
+      if (res.ok) {
+        setChapterState({
+          loading: false,
+          hasChapterConfig: res.hasChapterConfig,
+          unlocked: res.unlocked,
+          totalCount: res.totalCount,
+          visibleBeforePurchase: res.visibleBeforePurchase,
+          chapters: res.chapters,
+        });
+      } else {
+        setChapterState({
+          loading: false,
+          hasChapterConfig: false,
+          unlocked: false,
+          totalCount: 0,
+          visibleBeforePurchase: 3,
+          chapters: [],
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isVisible, active?.id, ownedEdition?.orderId, isAdmin]);
+
   const productReviews = active
     ? reviews.filter(
         (r) =>
@@ -307,8 +360,20 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
           (active.id === 'editorialos' && r.productId === 'editorial-os'),
       )
     : [];
-  const averageRating =
-    productReviews.length > 0
+  const visibleProductReviews = active
+    ? sliceReviewsForStorefront(productReviews, active.visibleReviewCount)
+    : [];
+  const totalDisplayReviewCount = active
+    ? typeof active.displayReviewCount === 'number' && Number.isFinite(active.displayReviewCount)
+      ? Math.max(visibleProductReviews.length, Math.floor(active.displayReviewCount))
+      : productReviews.length
+    : 0;
+  const reviewsLockedForStorefront =
+    visibleProductReviews.length < totalDisplayReviewCount ||
+    visibleProductReviews.length < productReviews.length;
+  const averageRating = active?.displayRating
+    ? Number(active.displayRating)
+    : productReviews.length > 0
       ? productReviews.reduce((sum, r) => sum + r.rating, 0) / productReviews.length
       : 0;
   const hasAlreadyReviewed = Boolean(
@@ -747,26 +812,62 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
               </EditableWrapper>
             )}
 
-            {((active.tableOfContents && active.tableOfContents.length > 0) || canInlineEdit) && (
+            {(chapterState.hasChapterConfig ||
+              (active.tableOfContents && active.tableOfContents.length > 0) ||
+              canInlineEdit) && (
               <EditableWrapper
                 active={canInlineEdit}
                 label="Chapters & Curriculum"
                 badgePosition="top-right"
-                onEdit={() =>
-                  onEditTarget?.({
-                    kind: 'PRODUCT_LIST',
-                    productId: active.id,
-                    field: 'tableOfContents',
-                    label: 'Chapters & Curriculum',
-                    mode: 'lines',
-                  })
-                }
+                onEdit={() => {
+                  if (chapterState.hasChapterConfig && onOpenFullProductEditor) {
+                    onOpenFullProductEditor(active);
+                  } else {
+                    onEditTarget?.({
+                      kind: 'PRODUCT_LIST',
+                      productId: active.id,
+                      field: 'tableOfContents',
+                      label: 'Chapters & Curriculum',
+                      mode: 'lines',
+                    });
+                  }
+                }}
               >
-                <div className="border-t border-[var(--rule-soft)] pt-3 space-y-2">
-                  <div className="lbl text-[10px] text-[var(--cobalt)]">
-                    Chapters &amp; Curriculum
+                <div className="border-t border-[var(--rule-soft)] pt-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="lbl text-[10px] text-[var(--cobalt)]">
+                      Chapters &amp; Curriculum
+                      {chapterState.hasChapterConfig && chapterState.totalCount > 0
+                        ? ` (${chapterState.totalCount})`
+                        : ''}
+                    </div>
+                    {chapterState.hasChapterConfig && chapterState.unlocked && (
+                      <span className="lbl text-[9px] px-2 py-0.5 bg-[#173A2B] text-[#E9F7EF]">
+                        Full Access Unlocked
+                      </span>
+                    )}
                   </div>
-                  {active.tableOfContents && active.tableOfContents.length > 0 ? (
+
+                  {chapterState.hasChapterConfig ? (
+                    <>
+                      <ol className="m-0 pl-5 space-y-1.5 text-[13.5px] leading-snug text-[var(--ink)]">
+                        {chapterState.chapters.map((entry) => (
+                          <li key={entry.id}>{entry.title}</li>
+                        ))}
+                      </ol>
+
+                      {!chapterState.unlocked &&
+                        chapterState.totalCount > chapterState.chapters.length && (
+                          <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] flex items-start gap-2 text-[12px] text-[var(--muted)]">
+                            <Lock className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0 mt-0.5" />
+                            <span>
+                              Showing {chapterState.chapters.length} of {chapterState.totalCount}{' '}
+                              chapters. Purchase this edition to unlock all chapters.
+                            </span>
+                          </div>
+                        )}
+                    </>
+                  ) : active.tableOfContents && active.tableOfContents.length > 0 ? (
                     <ol className="m-0 pl-5 space-y-1.5 text-[13.5px] leading-snug text-[var(--ink)]">
                       {active.tableOfContents.map((entry, idx) => (
                         <li key={`${entry}-${idx}`}>{entry}</li>
@@ -1070,10 +1171,10 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                 <div>
                   <div className="lbl text-[var(--cobalt)] mb-1">Reader Reviews</div>
                   <h3 className="font-serif-editorial text-2xl m-0 text-[var(--ink)]">
-                    Reviews ({productReviews.length})
+                    Reviews ({totalDisplayReviewCount})
                   </h3>
                 </div>
-                {productReviews.length > 0 && (
+                {totalDisplayReviewCount > 0 && averageRating > 0 && (
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-1 border border-[var(--rule-soft)] bg-[var(--paper)]">
                     <div className="flex items-center gap-0.5 text-[var(--cobalt)]">
                       {Array.from({ length: 5 }, (_, idx) => (
@@ -1093,41 +1194,60 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
               </div>
 
               {/* Existing Reviews List */}
-              {productReviews.length === 0 ? (
-                <p className="text-[13px] text-[var(--muted)] m-0 p-4 bg-[var(--paper)] border border-[var(--rule-soft)]">
-                  No reader reviews yet for this edition. Be the first to rate and share your thoughts below.
-                </p>
+              {visibleProductReviews.length === 0 ? (
+                reviewsLockedForStorefront ? (
+                  <div className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)] flex items-start gap-2.5 text-[13px] text-[var(--muted)]">
+                    <Lock className="w-4 h-4 text-[var(--cobalt)] shrink-0 mt-0.5" />
+                    <span>Purchase this book to unlock reviews.</span>
+                  </div>
+                ) : (
+                  <p className="text-[13px] text-[var(--muted)] m-0 p-4 bg-[var(--paper)] border border-[var(--rule-soft)]">
+                    No reader reviews yet for this edition. Be the first to rate and share your thoughts below.
+                  </p>
+                )
               ) : (
-                <div className="space-y-3 max-h-[260px] overflow-y-auto pr-1">
-                  {productReviews.map((rev) => (
-                    <article
-                      key={rev.id}
-                      className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <div
-                            className="flex items-center gap-0.5 text-[var(--cobalt)]"
-                            aria-label={`${rev.rating} out of 5 stars`}
-                          >
-                            {Array.from({ length: 5 }, (_, idx) => (
-                              <Star
-                                key={idx}
-                                className={`w-3 h-3 ${idx < rev.rating ? 'fill-current' : 'opacity-25'}`}
-                              />
-                            ))}
+                <div className="space-y-3">
+                  <div className="space-y-3 max-h-[260px] overflow-y-auto pr-1">
+                    {visibleProductReviews.map((rev) => (
+                      <article
+                        key={rev.id}
+                        className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <div
+                              className="flex items-center gap-0.5 text-[var(--cobalt)]"
+                              aria-label={`${rev.rating} out of 5 stars`}
+                            >
+                              {Array.from({ length: 5 }, (_, idx) => (
+                                <Star
+                                  key={idx}
+                                  className={`w-3 h-3 ${idx < rev.rating ? 'fill-current' : 'opacity-25'}`}
+                                />
+                              ))}
+                            </div>
+                            <span className="lbl text-[10px] text-[var(--ink)]">{rev.author}</span>
                           </div>
-                          <span className="lbl text-[10px] text-[var(--ink)]">{rev.author}</span>
+                          <span className="lbl text-[9px] text-[var(--muted)]">
+                            {new Date(rev.createdAt).toLocaleDateString()}
+                          </span>
                         </div>
-                        <span className="lbl text-[9px] text-[var(--muted)]">
-                          {new Date(rev.createdAt).toLocaleDateString()}
-                        </span>
-                      </div>
-                      <p className="text-[13.5px] leading-relaxed text-[var(--ink)] m-0">
-                        {rev.comment}
-                      </p>
-                    </article>
-                  ))}
+                        <p className="text-[13.5px] leading-relaxed text-[var(--ink)] m-0">
+                          {rev.comment}
+                        </p>
+                      </article>
+                    ))}
+                  </div>
+
+                  {reviewsLockedForStorefront && (
+                    <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] flex items-start gap-2 text-[12px] text-[var(--muted)]">
+                      <Lock className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0 mt-0.5" />
+                      <span>
+                        Showing {visibleProductReviews.length} of {totalDisplayReviewCount} reviews ·
+                        Purchase this book to unlock reviews.
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
 

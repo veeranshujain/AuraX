@@ -62,6 +62,23 @@ export type OrderStatus =
   | 'Fulfilled'
   | 'Refunded';
 
+export type CashbackStatus = 'pending' | 'processing' | 'completed' | 'cancelled';
+
+export interface OrderCashbackSummary {
+  id: string;
+  couponId: string;
+  couponCode: string;
+  upiId: string;
+  paidAmountInr: number;
+  cashbackPercent: number;
+  cashbackAmountInr: number;
+  cashbackStatus: CashbackStatus;
+  payoutReference?: string;
+  adminNote?: string;
+  processedAt?: string;
+  createdAt: string;
+}
+
 export interface OrderRecord {
   id: string;
   createdAt: string;
@@ -76,6 +93,7 @@ export interface OrderRecord {
   status: OrderStatus;
   transactionReference?: string;
   verificationNote?: string;
+  cashback?: OrderCashbackSummary;
   items: OrderItem[];
 }
 
@@ -142,7 +160,8 @@ export function loadStoreState(): StoreState {
               digitalFileDataUrl: _stripped,
               deliverableExternalUrl: _strippedExt,
               ...rest
-            } = p;
+            } = p as Product & { chapters?: unknown };
+            delete (rest as { chapters?: unknown }).chapters;
             return rest as Product;
           })
         : DEFAULT_PRODUCTS;
@@ -247,7 +266,8 @@ export function saveStoreState(state: StoreState): void {
           digitalFileDataUrl: _stripped,
           deliverableExternalUrl: _strippedExt,
           ...rest
-        } = p;
+        } = p as Product & { chapters?: unknown };
+        delete (rest as { chapters?: unknown }).chapters;
         return rest as Product;
       }),
     };

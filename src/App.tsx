@@ -12,6 +12,7 @@ import {
 import { AdminDrawer } from './components/AdminDrawer';
 import { EditTarget, EditableWrapper } from './components/EditableOverlay';
 import { ContextualEditModal } from './components/ContextualEditModal';
+import { GiftDeliveryModal } from './components/GiftDeliveryModal';
 import {
   FaqItem,
   Product,
@@ -22,6 +23,7 @@ import {
 import type { HomepageInsightsConfig } from './data/insights';
 import {
   CustomerUser,
+  OrderCashbackSummary,
   OrderRecord,
   OwnedEdition,
   StoreState,
@@ -36,14 +38,17 @@ import {
 import {
   type AdminAuthResult,
   type CmsWriteResult,
+  type CustomerMessage,
   adminDeleteProductReview,
   adminSaveProductReview,
   consumePendingAdminOAuthFlag,
   consumePendingCustomerDrawerFlag,
+  fetchMyCustomerMessages,
   fetchProductReviews,
   fetchRemoteCmsPayload,
   getAuthenticatedCustomerProfile,
   inspectUrlOAuthAndAdminTrigger,
+  markCustomerMessageRead,
   onSupabaseAuthStateChange,
   publishRemoteCmsPayload,
   signOutSupabase,
@@ -102,13 +107,19 @@ export default function App() {
   const [initialAdminEditProduct, setInitialAdminEditProduct] = useState<Product | null>(null);
   const returnToAdminAfterPreviewRef = useRef(false);
   const [drawer, setDrawer] = useState<ActiveDrawer>('NONE');
-  const [libraryInitialTab, setLibraryInitialTab] = useState<'LIBRARY' | 'ORDERS'>('LIBRARY');
+  const [libraryInitialTab, setLibraryInitialTab] = useState<'LIBRARY' | 'ORDERS' | 'INBOX'>('LIBRARY');
   const [libraryAuthMode, setLibraryAuthMode] = useState<CustomerAuthMode>('SIGNIN');
   const [libraryAuthNonce, setLibraryAuthNonce] = useState(0);
   const [passwordRecoveryActive, setPasswordRecoveryActive] = useState(false);
   const [ordersLoading, setOrdersLoading] = useState(false);
   const [ordersError, setOrdersError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [customerMessages, setCustomerMessages] = useState<CustomerMessage[]>([]);
+  const [giftRevealTarget, setGiftRevealTarget] = useState<{
+    edition: OwnedEdition;
+    cashback?: OrderCashbackSummary;
+  } | null>(null);
+  const [activeSectionId, setActiveSectionId] = useState<string>('home');
   const [editMode, setEditMode] = useState(false);
   const [editTarget, setEditTarget] = useState<EditTarget | null>(null);
   const [toast, setToast] = useState<{ message: string; tone: 'info' | 'error' } | null>(null);
@@ -157,6 +168,8 @@ export default function App() {
         orders: [],
         library: [],
       }));
+      setCustomerMessages([]);
+      setGiftRevealTarget(null);
       setOrdersError(null);
       return;
     }
@@ -169,8 +182,14 @@ export default function App() {
     void syncCustomerProfile();
 
     setOrdersLoading(true);
-    const res = await fetchCustomerOrdersAndLibrary();
+    const [res, msgRes] = await Promise.all([
+      fetchCustomerOrdersAndLibrary(),
+      fetchMyCustomerMessages(),
+    ]);
     setOrdersLoading(false);
+    if (msgRes.ok) {
+      setCustomerMessages(msgRes.messages);
+    }
     if (!res.ok) {
       setOrdersError(res.error || 'Failed to load orders from Supabase.');
       return;
@@ -181,6 +200,34 @@ export default function App() {
       orders: res.orders,
       library: res.library,
     }));
+
+    // Auto-trigger verified-paid 3D Mystery Gift Reveal at most once per confirmed paid order
+    if (typeof window !== 'undefined' && res.orders.length > 0 && res.library.length > 0) {
+      for (const order of res.orders) {
+        if (order.status !== 'Paid' && order.status !== 'Fulfilled') continue;
+        const ownedForOrder = res.library.find((ed) => ed.orderId === order.id);
+        if (!ownedForOrder) continue;
+        const seenKey = `aurax_gift_seen:${profile.id}:${order.id}`;
+        let alreadySeen = false;
+        try {
+          alreadySeen = window.localStorage.getItem(seenKey) === '1';
+        } catch {
+          alreadySeen = true;
+        }
+        if (!alreadySeen) {
+          try {
+            window.localStorage.setItem(seenKey, '1');
+          } catch {
+            // ignore storage write failures
+          }
+          setGiftRevealTarget({
+            edition: ownedForOrder,
+            cashback: order.cashback,
+          });
+          break;
+        }
+      }
+    }
   }, []);
 
   const refreshAdminAuth = useCallback(async (): Promise<AdminAuthResult> => {
@@ -391,6 +438,29 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [drawer, inspectingId, editTarget]);
 
+  // Active nav highlight via IntersectionObserver for both desktop & <1024px mobile subnav
+  useEffect(() => {
+    if (notFoundPath || typeof IntersectionObserver === 'undefined') return;
+    const sectionIds = ['home', 'catalog-grid', 'about-us', 'help-support'];
+    const observed = sectionIds
+      .map((id) => document.getElementById(id))
+      .filter((el): el is HTMLElement => Boolean(el));
+    if (observed.length === 0) return;
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting && entry.target.id) {
+            setActiveSectionId(entry.target.id);
+          }
+        }
+      },
+      { rootMargin: '-32% 0px -52% 0px', threshold: 0.01 },
+    );
+    observed.forEach((el) => io.observe(el));
+    return () => io.disconnect();
+  }, [notFoundPath]);
+
   const bagCount = useMemo(
     () => Object.values(store.bag).reduce((sum, n) => sum + n, 0),
     [store.bag],
@@ -568,6 +638,7 @@ export default function App() {
       name: string,
       email: string,
       idempotencyKey?: string,
+      options?: { couponCode?: string; upiId?: string },
     ): Promise<{
       ok: boolean;
       order?: OrderRecord;
@@ -591,6 +662,8 @@ export default function App() {
         customerName: name,
         customerEmail: email,
         idempotencyKey,
+        couponCode: options?.couponCode,
+        upiId: options?.upiId,
       });
 
       if (res.ok && res.order) {
@@ -605,6 +678,42 @@ export default function App() {
     },
     [],
   );
+
+  const handleMarkMessageRead = useCallback(async (messageId: string) => {
+    setCustomerMessages((prev) =>
+      prev.map((m) =>
+        m.id === messageId && !m.readAt
+          ? { ...m, readAt: new Date().toISOString() }
+          : m,
+      ),
+    );
+    await markCustomerMessageRead(messageId);
+  }, []);
+
+  const handleOpenGiftRevealForEdition = useCallback((edition: OwnedEdition) => {
+    const matchedOrder = storeRef.current.orders.find((o) => o.id === edition.orderId);
+    if (!matchedOrder || (matchedOrder.status !== 'Paid' && matchedOrder.status !== 'Fulfilled')) {
+      return;
+    }
+    setGiftRevealTarget({
+      edition,
+      cashback: matchedOrder.cashback,
+    });
+  }, []);
+
+  const handleOpenGiftRevealForOrder = useCallback((order: OrderRecord) => {
+    if (order.status !== 'Paid' && order.status !== 'Fulfilled') return;
+    const owned =
+      storeRef.current.library.find((ed) => ed.orderId === order.id) ||
+      storeRef.current.library.find((ed) =>
+        order.items.some((item) => item.productId === ed.productId),
+      );
+    if (!owned) return;
+    setGiftRevealTarget({
+      edition: owned,
+      cashback: order.cashback,
+    });
+  }, []);
 
   const handleDownloadOwned = useCallback(
     async (edition: OwnedEdition) => {
@@ -682,6 +791,8 @@ export default function App() {
     setPasswordRecoveryActive(false);
     setEditMode(false);
     setEditTarget(null);
+    setCustomerMessages([]);
+    setGiftRevealTarget(null);
     setStore((prev) => ({
       ...prev,
       user: null,
@@ -1106,28 +1217,28 @@ export default function App() {
             <button
               type="button"
               onClick={() => scrollToSection('home')}
-              className="nav-link lbl"
+              className={`nav-link lbl ${activeSectionId === 'home' ? 'is-active' : ''}`}
             >
               Home
             </button>
             <button
               type="button"
               onClick={() => scrollToSection('catalog-grid')}
-              className="nav-link lbl"
+              className={`nav-link lbl ${activeSectionId === 'catalog-grid' ? 'is-active' : ''}`}
             >
               Products
             </button>
             <button
               type="button"
               onClick={() => scrollToSection('about-us')}
-              className="nav-link lbl"
+              className={`nav-link lbl ${activeSectionId === 'about-us' ? 'is-active' : ''}`}
             >
               About Us
             </button>
             <button
               type="button"
               onClick={() => scrollToSection('help-support')}
-              className="nav-link lbl"
+              className={`nav-link lbl ${activeSectionId === 'help-support' ? 'is-active' : ''}`}
             >
               Help
             </button>
@@ -1243,6 +1354,38 @@ export default function App() {
           )}
         </div>
       </header>
+
+      {/* Mobile & Tablet Horizontal Navigation (< 1024px) */}
+      <nav className="mobile-subnav" aria-label="Mobile Navigation">
+        <button
+          type="button"
+          onClick={() => scrollToSection('home')}
+          className={`nav-link lbl ${activeSectionId === 'home' ? 'is-active' : ''}`}
+        >
+          Home
+        </button>
+        <button
+          type="button"
+          onClick={() => scrollToSection('catalog-grid')}
+          className={`nav-link lbl ${activeSectionId === 'catalog-grid' ? 'is-active' : ''}`}
+        >
+          Products
+        </button>
+        <button
+          type="button"
+          onClick={() => scrollToSection('about-us')}
+          className={`nav-link lbl ${activeSectionId === 'about-us' ? 'is-active' : ''}`}
+        >
+          About Us
+        </button>
+        <button
+          type="button"
+          onClick={() => scrollToSection('help-support')}
+          className={`nav-link lbl ${activeSectionId === 'help-support' ? 'is-active' : ''}`}
+        >
+          Help
+        </button>
+      </nav>
 
       {/* Main Content */}
       <main>
@@ -1375,17 +1518,17 @@ export default function App() {
         aria-hidden="true"
       />
 
-      {/* Responsive Tablet & Mobile Navigation Drawer (< 1024px) */}
+      {/* Mobile Account & Vault Drawer (< 768px only) */}
       <aside
         className={`drawer drawer-left ${drawer === 'NAV' ? 'is-open' : ''}`}
-        aria-label="Mobile and Tablet Navigation"
+        aria-label="Mobile Account Menu"
         aria-hidden={drawer !== 'NAV'}
       >
         <div className="px-5 py-4 border-b border-[var(--rule)] flex items-center justify-between gap-3">
           <div>
             <div className="logo-brand text-[var(--cobalt)] !text-[22px]">AuraX</div>
             <div className="lbl text-[8.5px] text-[var(--muted)] mt-1">
-              Navigate Marketplace
+              Customer Account &amp; Vault
             </div>
           </div>
           <button
@@ -1398,27 +1541,47 @@ export default function App() {
           </button>
         </div>
 
-        <nav className="flex-1 overflow-y-auto px-5 py-6 space-y-2" aria-label="Drawer Navigation">
-          <div className="mobile-only-auth-drawer pb-4 mb-4 border-b border-[var(--rule-soft)]">
+        <nav className="flex-1 overflow-y-auto px-5 py-6 space-y-3" aria-label="Mobile Account Navigation">
+          <div className="mobile-only-auth-drawer">
             {store.user ? (
-              <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2.5">
+              <div className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-3">
                 <div className="flex items-center gap-2 min-w-0">
-                  <User className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0" />
+                  <User className="w-4 h-4 text-[var(--cobalt)] shrink-0" />
                   <div className="min-w-0">
-                    <div className="text-[13px] font-medium truncate">{store.user.name}</div>
-                    <div className="text-[11px] text-[var(--muted)] truncate">{store.user.email}</div>
+                    <div className="text-[14px] font-medium truncate">{store.user.name}</div>
+                    <div className="text-[11.5px] text-[var(--muted)] truncate">{store.user.email}</div>
                   </div>
                 </div>
-                <div className="grid grid-cols-2 gap-1.5">
+                <div className="grid grid-cols-1 gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLibraryInitialTab('LIBRARY');
+                      setDrawer('LIBRARY');
+                    }}
+                    className="h-9 px-3 border border-[var(--rule-soft)] bg-[var(--sheet)] text-[var(--ink)] lbl text-[10px] text-left cursor-pointer hover:border-[var(--ink)]"
+                  >
+                    My Digital Library ({store.library.length})
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
                       setLibraryInitialTab('ORDERS');
                       setDrawer('LIBRARY');
                     }}
-                    className="h-8 px-2 border border-[var(--rule-soft)] bg-[var(--sheet)] text-[var(--ink)] lbl text-[9.5px] cursor-pointer hover:border-[var(--ink)]"
+                    className="h-9 px-3 border border-[var(--rule-soft)] bg-[var(--sheet)] text-[var(--ink)] lbl text-[10px] text-left cursor-pointer hover:border-[var(--ink)]"
                   >
-                    My Orders
+                    My Orders ({store.orders.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLibraryInitialTab('INBOX');
+                      setDrawer('LIBRARY');
+                    }}
+                    className="h-9 px-3 border border-[var(--rule-soft)] bg-[var(--sheet)] text-[var(--ink)] lbl text-[10px] text-left cursor-pointer hover:border-[var(--ink)]"
+                  >
+                    Inbox ({customerMessages.filter((m) => !m.readAt).length} unread)
                   </button>
                   <button
                     type="button"
@@ -1426,50 +1589,37 @@ export default function App() {
                       setDrawer('NONE');
                       void handleSignOut();
                     }}
-                    className="h-8 px-2 border border-[var(--rule-soft)] bg-transparent text-[var(--ink)] lbl text-[9.5px] inline-flex items-center justify-center gap-1 cursor-pointer hover:border-[var(--vermilion)] hover:text-[var(--vermilion)]"
+                    className="h-9 px-3 border border-[var(--rule-soft)] bg-transparent text-[var(--ink)] lbl text-[10px] inline-flex items-center justify-center gap-1.5 cursor-pointer hover:border-[var(--vermilion)] hover:text-[var(--vermilion)] mt-1"
                   >
-                    <LogOut className="w-3 h-3" />
+                    <LogOut className="w-3.5 h-3.5" />
                     <span>Sign Out</span>
                   </button>
                 </div>
               </div>
             ) : (
-              <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => openCustomerAuth('SIGNIN')}
-                  className="auth-btn-secondary auth-btn-drawer"
-                >
-                  Login
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openCustomerAuth('SIGNUP')}
-                  className="auth-btn-primary auth-btn-drawer"
-                >
-                  Sign Up
-                </button>
+              <div className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-3">
+                <p className="text-[13px] text-[var(--muted)] m-0 leading-relaxed">
+                  Sign in to access your purchased digital library, order receipts, and direct AuraX messages.
+                </p>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => openCustomerAuth('SIGNIN')}
+                    className="auth-btn-secondary auth-btn-drawer"
+                  >
+                    Login
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openCustomerAuth('SIGNUP')}
+                    className="auth-btn-primary auth-btn-drawer"
+                  >
+                    Sign Up
+                  </button>
+                </div>
               </div>
             )}
           </div>
-
-          {[
-            { id: 'home', label: 'Home & 3D Bookshelf' },
-            { id: 'home-highlights', label: 'Curated Spotlights' },
-            { id: 'catalog-grid', label: 'All Digital Editions' },
-            { id: 'about-us', label: 'About AuraX' },
-            { id: 'help-support', label: 'Help, FAQs & Support' },
-            { id: 'work-with-us', label: 'Work With Us' },
-          ].map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => scrollToSection(item.id)}
-              className="w-full py-3 px-3 text-left bg-[var(--paper)] border border-[var(--rule-soft)] hover:border-[var(--cobalt)] hover:text-[var(--cobalt)] font-serif-editorial text-xl cursor-pointer transition-colors"
-            >
-              {item.label}
-            </button>
-          ))}
         </nav>
       </aside>
 
@@ -1504,6 +1654,7 @@ export default function App() {
           setLibraryInitialTab(initialTab);
           setDrawer('LIBRARY');
         }}
+        onOpenGiftReveal={handleOpenGiftRevealForOrder}
       />
 
       <LibraryDrawer
@@ -1515,6 +1666,7 @@ export default function App() {
         user={store.user}
         library={store.library}
         orders={store.orders}
+        messages={customerMessages}
         ordersLoading={ordersLoading}
         ordersError={ordersError}
         products={store.products}
@@ -1534,6 +1686,8 @@ export default function App() {
         onSignOut={handleSignOut}
         onRefreshOrders={syncCustomerSessionAndOrders}
         onDownloadOwned={handleDownloadOwned}
+        onMarkMessageRead={handleMarkMessageRead}
+        onRevealGift={handleOpenGiftRevealForEdition}
       />
 
       <AdminDrawer
@@ -1585,6 +1739,25 @@ export default function App() {
         onApplyProduct={handleApplyProductPatch}
         onApplyInsights={handleUpdateInsights}
         onApplyFaq={handleSaveFaq}
+      />
+
+      {/* Verified-Paid 3D Mystery Gift Delivery Modal */}
+      <GiftDeliveryModal
+        open={Boolean(giftRevealTarget)}
+        edition={giftRevealTarget?.edition || null}
+        product={
+          giftRevealTarget?.edition
+            ? store.products.find((p) => p.id === giftRevealTarget.edition.productId) || null
+            : null
+        }
+        textures={textures}
+        cashback={giftRevealTarget?.cashback}
+        onClose={() => setGiftRevealTarget(null)}
+        onOpenProduct={handleDownloadOwned}
+        onOpenLibrary={() => {
+          setLibraryInitialTab('LIBRARY');
+          setDrawer('LIBRARY');
+        }}
       />
 
       {/* Floating Edit Mode Bar when enabled by verified admin */}

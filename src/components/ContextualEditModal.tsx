@@ -6,8 +6,12 @@ import {
   type ProductCustomSection,
   type ProductSpecification,
   type SiteContent,
+  computeDiscountPercentFromPrices,
+  computeTargetPriceFromDiscount,
   formatInrPrice,
   getBasePriceInr,
+  getEffectivePriceInr,
+  normalizeDiscountPercent,
   validateSafeImageUrl,
 } from '../data/products';
 import type { HomepageInsightsConfig } from '../data/insights';
@@ -46,6 +50,7 @@ export const ContextualEditModal: React.FC<ContextualEditModalProps> = ({
   const [numPrimary, setNumPrimary] = useState<number>(0);
   const [numSecondary, setNumSecondary] = useState<number>(0);
   const [priceInrStr, setPriceInrStr] = useState<string>('499');
+  const [targetPriceInrStr, setTargetPriceInrStr] = useState<string>('499');
   const [discountStr, setDiscountStr] = useState<string>('0');
   const [imageData, setImageData] = useState<string>('');
   const [specsList, setSpecsList] = useState<ProductSpecification[]>([]);
@@ -71,8 +76,14 @@ export const ContextualEditModal: React.FC<ContextualEditModalProps> = ({
       setTextVal(String((prod && prod[target.field]) ?? target.value ?? ''));
     } else if (target.kind === 'PRODUCT_PRICING') {
       const prod = products.find((p) => p.id === target.productId);
-      setPriceInrStr(String(prod ? getBasePriceInr(prod) : 499));
-      setDiscountStr(String(prod?.discountPercent ?? 0));
+      const base = prod ? getBasePriceInr(prod) : 499;
+      const eff = prod ? getEffectivePriceInr(prod) : base;
+      const disc = normalizeDiscountPercent(
+        prod?.discountPercent ?? computeDiscountPercentFromPrices(base, eff),
+      );
+      setPriceInrStr(String(base));
+      setTargetPriceInrStr(String(eff));
+      setDiscountStr(String(disc));
       setTextVal(prod?.originalPriceLabel || '');
     } else if (target.kind === 'PRODUCT_IMAGE') {
       const prod = products.find((p) => p.id === target.productId);
@@ -176,16 +187,41 @@ export const ContextualEditModal: React.FC<ContextualEditModalProps> = ({
       } else if (target.kind === 'PRODUCT_PRICING') {
         const parsedInr = Number(priceInrStr);
         if (!priceInrStr.trim() || !Number.isFinite(parsedInr) || parsedInr < 1) {
-          setErrorMsg('Please enter a valid positive INR price (₹1 or more, e.g. 49).');
+          setErrorMsg('Please enter a valid positive INR Base Price (₹1 or more, e.g. 149).');
           setSaving(false);
           return;
         }
-        const roundedInr = Math.round(parsedInr);
-        const parsedDisc = Math.min(90, Math.max(0, Math.round(Number(discountStr) || 0)));
+        const roundedBaseInr = Math.round(parsedInr);
+        const parsedTargetRaw = Number(targetPriceInrStr);
+        const parsedDiscRaw = normalizeDiscountPercent(discountStr);
+        let finalTargetInr: number;
+        let finalDiscount: number;
+        if (targetPriceInrStr.trim() && Number.isFinite(parsedTargetRaw)) {
+          if (parsedTargetRaw < 1 || parsedTargetRaw > roundedBaseInr) {
+            setErrorMsg(
+              `Target Selling Price must be between ₹1 and Base Price (${formatInrPrice(roundedBaseInr)}).`,
+            );
+            setSaving(false);
+            return;
+          }
+          finalTargetInr = Math.round(parsedTargetRaw);
+          const computedDisc = computeDiscountPercentFromPrices(roundedBaseInr, finalTargetInr);
+          // Preserve exact 2-decimal discount typed by admin if it maps to the same integer rupee selling price
+          finalDiscount =
+            discountStr.trim() &&
+            computeTargetPriceFromDiscount(roundedBaseInr, parsedDiscRaw) === finalTargetInr
+              ? parsedDiscRaw
+              : computedDisc;
+        } else {
+          finalDiscount = parsedDiscRaw;
+          finalTargetInr = computeTargetPriceFromDiscount(roundedBaseInr, finalDiscount);
+        }
+
         res = await onApplyProduct(target.productId, {
-          priceInr: roundedInr,
-          priceUsd: Math.max(1, Math.round(roundedInr / 85)),
-          discountPercent: parsedDisc,
+          priceInr: roundedBaseInr,
+          targetPriceInr: finalTargetInr,
+          priceUsd: Math.max(1, Math.round(roundedBaseInr / 85)),
+          discountPercent: finalDiscount,
           originalPriceLabel: textVal.trim() || undefined,
         });
       } else if (target.kind === 'PRODUCT_IMAGE') {
@@ -360,17 +396,23 @@ export const ContextualEditModal: React.FC<ContextualEditModalProps> = ({
         {target.kind === 'PRODUCT_PRICING' &&
           (() => {
             const pInr = Math.max(0, Math.round(Number(priceInrStr) || 0));
-            const disc = Math.min(90, Math.max(0, Math.round(Number(discountStr) || 0)));
-            const effInr = pInr > 0 ? Math.max(1, Math.round(pInr * (1 - disc / 100))) : 0;
+            const targetInrNum = Math.max(0, Math.round(Number(targetPriceInrStr) || 0));
+            const disc = normalizeDiscountPercent(discountStr);
+            const effInr =
+              pInr > 0
+                ? targetPriceInrStr.trim() && targetInrNum >= 1 && targetInrNum <= pInr
+                  ? targetInrNum
+                  : computeTargetPriceFromDiscount(pInr, disc)
+                : 0;
             return (
               <div className="space-y-3">
                 <div className="flex items-center justify-between p-2.5 bg-[var(--paper)] border border-[var(--rule-soft)]">
-                  <span className="lbl text-[10px] text-[var(--muted)]">Calculated Storefront Price</span>
+                  <span className="lbl text-[10px] text-[var(--muted)]">Storefront Selling Price</span>
                   <span className="font-serif-editorial text-xl text-[var(--cobalt)] tabular-nums">
-                    {effInr > 0 ? formatInrPrice(effInr) : 'Enter ₹ amount'}
+                    {effInr > 0 ? `${formatInrPrice(effInr)} (-${disc}%)` : 'Enter ₹ amount'}
                   </span>
                 </div>
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
                       Base Price (INR ₹) *
@@ -379,22 +421,76 @@ export const ContextualEditModal: React.FC<ContextualEditModalProps> = ({
                       type="text"
                       inputMode="numeric"
                       value={priceInrStr}
-                      onChange={(e) => setPriceInrStr(e.target.value.replace(/[^0-9]/g, ''))}
-                      placeholder="e.g. 49"
-                      className="w-full h-10 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[14px] focus:border-[var(--cobalt)] focus:outline-none"
+                      onChange={(e) => {
+                        const digits = e.target.value.replace(/[^0-9]/g, '');
+                        setPriceInrStr(digits);
+                        if (digits !== '') {
+                          const baseVal = Number(digits);
+                          if (Number.isFinite(baseVal) && baseVal >= 1) {
+                            const currDisc = normalizeDiscountPercent(discountStr);
+                            setTargetPriceInrStr(
+                              String(computeTargetPriceFromDiscount(baseVal, currDisc)),
+                            );
+                          }
+                        }
+                      }}
+                      placeholder="e.g. 149"
+                      className="w-full h-10 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[14px] focus:border-[var(--cobalt)] focus:outline-none tabular-nums"
                     />
                   </div>
                   <div>
                     <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                      Discount (%)
+                      Target Selling Price (₹)
                     </label>
                     <input
                       type="text"
                       inputMode="numeric"
+                      value={targetPriceInrStr}
+                      onChange={(e) => {
+                        const digits = e.target.value.replace(/[^0-9]/g, '');
+                        setTargetPriceInrStr(digits);
+                        const baseVal = Number(priceInrStr);
+                        if (digits !== '' && Number.isFinite(baseVal) && baseVal >= 1) {
+                          const tVal = Number(digits);
+                          setDiscountStr(
+                            String(computeDiscountPercentFromPrices(baseVal, tVal)),
+                          );
+                        }
+                      }}
+                      placeholder="e.g. 49"
+                      className="w-full h-10 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[14px] focus:border-[var(--cobalt)] focus:outline-none tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                      Discount (0–99.99%)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
                       value={discountStr}
-                      onChange={(e) => setDiscountStr(e.target.value.replace(/[^0-9]/g, ''))}
-                      placeholder="0"
-                      className="w-full h-10 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[14px] focus:border-[var(--cobalt)] focus:outline-none"
+                      onChange={(e) => {
+                        let clean = e.target.value.replace(/[^0-9.]/g, '');
+                        const parts = clean.split('.');
+                        if (parts.length > 2) {
+                          clean = `${parts[0]}.${parts.slice(1).join('')}`;
+                        }
+                        if (parts.length === 2 && parts[1].length > 2) {
+                          clean = `${parts[0]}.${parts[1].slice(0, 2)}`;
+                        }
+                        setDiscountStr(clean);
+                        const baseVal = Number(priceInrStr);
+                        if (clean !== '' && Number.isFinite(baseVal) && baseVal >= 1) {
+                          const norm = normalizeDiscountPercent(clean);
+                          setTargetPriceInrStr(
+                            String(computeTargetPriceFromDiscount(baseVal, norm)),
+                          );
+                        } else if (clean === '' && Number.isFinite(baseVal) && baseVal >= 1) {
+                          setTargetPriceInrStr(String(Math.round(baseVal)));
+                        }
+                      }}
+                      placeholder="e.g. 67.11"
+                      className="w-full h-10 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[14px] focus:border-[var(--cobalt)] focus:outline-none tabular-nums"
                     />
                   </div>
                 </div>

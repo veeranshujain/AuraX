@@ -717,7 +717,8 @@ export async function fetchRemoteCmsPayload(): Promise<CmsFetchResult> {
               digitalFileDataUrl: _protectedBinary,
               deliverableExternalUrl: _protectedExternalUrl,
               ...publicProduct
-            } = p;
+            } = p as Product & { chapters?: unknown };
+            delete (publicProduct as { chapters?: unknown }).chapters;
             return publicProduct;
           })
         : DEFAULT_PRODUCTS,
@@ -806,7 +807,7 @@ export async function publishRemoteCmsPayload(
   }
 
   try {
-    // Strip protected digital deliverable binary data and private access URL before publishing to public aurax_cms_state
+    // Strip protected digital deliverable binary data, private access URL, and private chapters before publishing to public aurax_cms_state
     const sanitizedPayload: CmsSyncPayload = {
       ...payload,
       products: payload.products.map((p) => {
@@ -814,7 +815,8 @@ export async function publishRemoteCmsPayload(
           digitalFileDataUrl: _protectedBinary,
           deliverableExternalUrl: _protectedExternalUrl,
           ...publicProduct
-        } = p;
+        } = p as Product & { chapters?: unknown };
+        delete (publicProduct as { chapters?: unknown }).chapters;
         return publicProduct;
       }),
     };
@@ -1146,6 +1148,105 @@ export async function adminDeleteProductReview(reviewId: string): Promise<{
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Failed to delete review.',
+    };
+  }
+}
+
+export interface CustomerMessage {
+  id: string;
+  recipientUserId: string;
+  senderAdminId: string | null;
+  subject: string;
+  body: string;
+  isRead: boolean;
+  readAt: string | null;
+  createdAt: string;
+}
+
+interface DbCustomerMessageRow {
+  id: string;
+  recipient_user_id: string;
+  sender_admin_id: string | null;
+  subject: string;
+  body: string;
+  is_read: boolean;
+  read_at: string | null;
+  created_at: string;
+}
+
+export async function fetchMyCustomerMessages(): Promise<{
+  ok: boolean;
+  messages: CustomerMessage[];
+  tableMissing?: boolean;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, messages: [], error: 'Supabase is not configured.' };
+  const { data: sessionData } = await client.auth.getSession();
+  const userId = sessionData.session?.user?.id;
+  if (!userId) return { ok: true, messages: [] };
+
+  try {
+    const { data, error } = await client
+      .from('customer_messages')
+      .select('id, recipient_user_id, sender_admin_id, subject, body, is_read, read_at, created_at')
+      .eq('recipient_user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(200);
+
+    if (error) {
+      const msg = (error.message || '').toLowerCase();
+      if (error.code === 'PGRST205' || error.code === '42P01' || msg.includes('customer_messages')) {
+        return { ok: true, messages: [], tableMissing: true };
+      }
+      return { ok: false, messages: [], error: error.message };
+    }
+
+    const mapped: CustomerMessage[] = ((data || []) as DbCustomerMessageRow[]).map((r) => ({
+      id: r.id,
+      recipientUserId: r.recipient_user_id,
+      senderAdminId: r.sender_admin_id,
+      subject: r.subject,
+      body: r.body,
+      isRead: Boolean(r.is_read),
+      readAt: r.read_at,
+      createdAt: r.created_at,
+    }));
+
+    return { ok: true, messages: mapped };
+  } catch (err) {
+    return {
+      ok: false,
+      messages: [],
+      error: err instanceof Error ? err.message : 'Unable to fetch inbox messages.',
+    };
+  }
+}
+
+export async function markCustomerMessageRead(messageId: string): Promise<{
+  ok: boolean;
+  readAt?: string | null;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase is not configured.' };
+
+  try {
+    const { data, error } = await client.rpc('mark_my_message_read', {
+      p_message_id: messageId,
+    });
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    const resObj = (data || {}) as { ok?: boolean; read_at?: string | null; error?: string };
+    if (resObj.ok === false) {
+      return { ok: false, error: resObj.error || 'Unable to mark message read.' };
+    }
+    return { ok: true, readAt: resObj.read_at ?? new Date().toISOString() };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to mark message read.',
     };
   }
 }

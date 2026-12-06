@@ -53,6 +53,25 @@ export async function requireAuthenticatedUser(
   return { user: data.user, authHeader };
 }
 
+export async function tryGetAuthenticatedUser(
+  req: Request,
+): Promise<{ user: User; authHeader: string } | null> {
+  const authHeader = req.headers.get('Authorization') || req.headers.get('authorization');
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return null;
+  }
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) {
+    return null;
+  }
+  const serviceClient = getServiceClient();
+  const { data, error } = await serviceClient.auth.getUser(token);
+  if (error || !data?.user) {
+    return null;
+  }
+  return { user: data.user, authHeader };
+}
+
 export async function requireVerifiedAdmin(
   req: Request,
 ): Promise<{ user: User; authHeader: string } | { error: string; status: number }> {
@@ -74,3 +93,4 @@ export async function requireVerifiedAdmin(
 
   return authResult;
 }
+

@@ -1,14 +1,46 @@
 import { handleCorsOptions, jsonResponse } from '../_shared/cors.ts';
 import {
   getServiceClient,
+  getUserScopedClient,
   requireAuthenticatedUser,
   requireVerifiedAdmin,
+  tryGetAuthenticatedUser,
 } from '../_shared/supabaseAdmin.ts';
 
 const DELIVERABLES_BUCKET = 'aurax-deliverables';
 const MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB
 const MAX_LEGACY_DATA_URL_CHARS = 2_000_000;
 const SAFE_STORAGE_PATH_RE = /^products\/[a-zA-Z0-9_-]{1,80}\/[a-zA-Z0-9._-]{1,180}$/;
+
+interface ChapterItem {
+  id: string;
+  title: string;
+}
+
+function normalizeChapterItems(raw: unknown): ChapterItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: ChapterItem[] = [];
+  for (let i = 0; i < raw.length && items.length < 300; i += 1) {
+    const entry = raw[i];
+    if (typeof entry === 'string') {
+      const title = entry.trim().slice(0, 200);
+      if (title) {
+        items.push({ id: `ch-${i + 1}`, title });
+      }
+    } else if (entry && typeof entry === 'object') {
+      const rec = entry as { id?: unknown; title?: unknown };
+      const title = typeof rec.title === 'string' ? rec.title.trim().slice(0, 200) : '';
+      if (title) {
+        const id =
+          typeof rec.id === 'string' && rec.id.trim()
+            ? rec.id.trim().slice(0, 80)
+            : `ch-${i + 1}`;
+        items.push({ id, title });
+      }
+    }
+  }
+  return items;
+}
 
 function isSafeStoragePath(path: unknown): path is string {
   if (typeof path !== 'string') return false;
@@ -61,7 +93,7 @@ Deno.serve(async (req: Request) => {
   }
 
   let body: {
-    action?: 'upsert' | 'download' | 'get_meta';
+    action?: 'upsert' | 'download' | 'get_meta' | 'get_chapters' | 'upsert_chapters';
     productId?: string;
     orderId?: string;
     fileName?: string | null;
@@ -72,6 +104,8 @@ Deno.serve(async (req: Request) => {
     fileDataUrl?: string | null;
     externalUrl?: string | null;
     clearFile?: boolean;
+    chapters?: Array<{ id?: string; title?: string } | string>;
+    visibleBeforePurchase?: number;
   };
   try {
     body = await req.json();
@@ -80,6 +114,140 @@ Deno.serve(async (req: Request) => {
   }
 
   const serviceClient = getServiceClient();
+
+  if (body.action === 'get_chapters') {
+    const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
+    if (!productId || !/^[a-zA-Z0-9_-]{1,80}$/.test(productId)) {
+      return jsonResponse({ error: 'Valid productId is required.' }, 400, {}, req);
+    }
+
+    const { data: chapterRow, error: chErr } = await serviceClient
+      .from('product_chapters')
+      .select('chapters, visible_before_purchase')
+      .eq('product_id', productId)
+      .maybeSingle();
+
+    if (chErr) {
+      return jsonResponse({ error: `Failed to load product chapters: ${chErr.message}` }, 500, {}, req);
+    }
+
+    let unlocked = false;
+    const authUser = await tryGetAuthenticatedUser(req);
+    if (authUser) {
+      const userClient = getUserScopedClient(authUser.authHeader);
+      const { data: isAdminFlag } = await userClient.rpc('is_admin');
+      if (isAdminFlag === true) {
+        unlocked = true;
+      } else {
+        const { data: libRows } = await serviceClient
+          .from('customer_library')
+          .select('order_id')
+          .eq('customer_id', authUser.user.id)
+          .eq('product_id', productId)
+          .limit(25);
+
+        const orderIds = (libRows || [])
+          .map((r) => r.order_id)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0);
+
+        if (orderIds.length > 0) {
+          const { data: paidOrders } = await serviceClient
+            .from('orders')
+            .select('id')
+            .in('id', orderIds)
+            .eq('customer_id', authUser.user.id)
+            .eq('payment_status', 'paid')
+            .limit(1);
+
+          if (paidOrders && paidOrders.length > 0) {
+            unlocked = true;
+          }
+        }
+      }
+    }
+
+    if (!chapterRow) {
+      return jsonResponse(
+        {
+          ok: true,
+          hasChapterConfig: false,
+          unlocked,
+          totalCount: 0,
+          visibleBeforePurchase: 3,
+          chapters: [],
+        },
+        200,
+        {},
+        req,
+      );
+    }
+
+    const allChapters = normalizeChapterItems(chapterRow.chapters);
+    const visibleBeforePurchase = Math.max(
+      0,
+      Math.min(allChapters.length, Number(chapterRow.visible_before_purchase ?? 3)),
+    );
+    const visibleChapters = unlocked ? allChapters : allChapters.slice(0, visibleBeforePurchase);
+
+    return jsonResponse(
+      {
+        ok: true,
+        hasChapterConfig: true,
+        unlocked,
+        totalCount: allChapters.length,
+        visibleBeforePurchase,
+        chapters: visibleChapters,
+      },
+      200,
+      {},
+      req,
+    );
+  }
+
+  if (body.action === 'upsert_chapters') {
+    const adminAuth = await requireVerifiedAdmin(req);
+    if ('error' in adminAuth) {
+      return jsonResponse({ error: adminAuth.error }, adminAuth.status, {}, req);
+    }
+
+    const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
+    if (!productId || !/^[a-zA-Z0-9_-]{1,80}$/.test(productId)) {
+      return jsonResponse({ error: 'Valid productId is required.' }, 400, {}, req);
+    }
+
+    const normalizedChapters = normalizeChapterItems(body.chapters);
+    const rawVisible = Number(body.visibleBeforePurchase ?? 3);
+    const visibleBeforePurchase = Number.isFinite(rawVisible)
+      ? Math.max(0, Math.min(500, Math.floor(rawVisible)))
+      : 3;
+
+    const { error: upsertErr } = await serviceClient.from('product_chapters').upsert(
+      {
+        product_id: productId,
+        chapters: normalizedChapters,
+        visible_before_purchase: visibleBeforePurchase,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'product_id' },
+    );
+
+    if (upsertErr) {
+      return jsonResponse({ error: `Failed to save chapters: ${upsertErr.message}` }, 500, {}, req);
+    }
+
+    return jsonResponse(
+      {
+        ok: true,
+        productId,
+        totalCount: normalizedChapters.length,
+        visibleBeforePurchase,
+        chapters: normalizedChapters,
+      },
+      200,
+      {},
+      req,
+    );
+  }
 
   if (body.action === 'get_meta') {
     const adminAuth = await requireVerifiedAdmin(req);

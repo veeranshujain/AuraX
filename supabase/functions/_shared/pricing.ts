@@ -9,6 +9,7 @@ export interface CmsProductRecord {
   version: string;
   priceInr?: number;
   priceUsd?: number;
+  targetPriceInr?: number;
   discountPercent?: number;
   visible?: boolean;
   available?: boolean;
@@ -44,6 +45,32 @@ export interface OrderPricingSnapshot {
   primaryProductTitle: string;
   paymentUrl: string | null;
   paymentUrlError: string | null;
+}
+
+const UPI_ID_RE = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/;
+
+export function isValidUpiId(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 100) return false;
+  return UPI_ID_RE.test(trimmed);
+}
+
+export function roundTo2Decimals(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+export function normalizeDiscountPercent(raw: unknown): number {
+  const n = Number(raw ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return roundTo2Decimals(Math.min(99.99, Math.max(0, n)));
+}
+
+export function computeExpectedCashbackInr(finalAmountInr: number, cashbackPercent: number): number {
+  if (!Number.isFinite(finalAmountInr) || finalAmountInr <= 0) return 0;
+  if (!Number.isFinite(cashbackPercent) || cashbackPercent <= 0) return 0;
+  const clampedPct = Math.min(100, Math.max(0, cashbackPercent));
+  return roundTo2Decimals((finalAmountInr * clampedPct) / 100);
 }
 
 function isDisallowedServerHost(hostname: string): boolean {
@@ -140,8 +167,7 @@ export function getEffectivePriceUsd(product: Pick<CmsProductRecord, 'priceUsd' 
   if (!Number.isFinite(base) || base <= 0) {
     throw new Error('Invalid product base price in CMS.');
   }
-  const rawDisc = Number(product.discountPercent ?? 0);
-  const disc = Number.isFinite(rawDisc) ? Math.min(90, Math.max(0, rawDisc)) : 0;
+  const disc = normalizeDiscountPercent(product.discountPercent);
   return Math.max(1, Math.round(base * (1 - disc / 100)));
 }
 
@@ -166,12 +192,15 @@ export function getBasePriceInr(product: Pick<CmsProductRecord, 'priceInr' | 'pr
 }
 
 export function getEffectivePriceInr(
-  product: Pick<CmsProductRecord, 'priceInr' | 'priceUsd' | 'discountPercent'>,
+  product: Pick<CmsProductRecord, 'priceInr' | 'priceUsd' | 'targetPriceInr' | 'discountPercent'>,
 ): number {
-  const rawDisc = Number(product.discountPercent ?? 0);
-  const disc = Number.isFinite(rawDisc) ? Math.min(90, Math.max(0, rawDisc)) : 0;
   if (hasDirectInrPrice(product)) {
     const baseInr = getBasePriceInr(product);
+    const target = Number(product.targetPriceInr);
+    if (Number.isFinite(target) && target >= 1 && target <= baseInr) {
+      return Math.max(1, Math.round(target));
+    }
+    const disc = normalizeDiscountPercent(product.discountPercent);
     return Math.max(1, Math.round(baseInr * (1 - disc / 100)));
   }
   const effectiveUsd = getEffectivePriceUsd(product);
@@ -262,8 +291,7 @@ export function computeAuthoritativeOrderPricing(
     }
     matchedProduct = product;
 
-    const rawDisc = Number(product.discountPercent ?? 0);
-    const discountPercent = Number.isFinite(rawDisc) ? Math.min(90, Math.max(0, rawDisc)) : 0;
+    const discountPercent = normalizeDiscountPercent(product.discountPercent);
 
     let originalUnitPriceInr: number;
     let finalUnitPriceInr: number;

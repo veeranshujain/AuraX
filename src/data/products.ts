@@ -37,6 +37,7 @@ export interface Product {
   language?: string;
   priceInr?: number;
   priceUsd: number;
+  targetPriceInr?: number;
   discountPercent?: number;
   originalPriceLabel?: string;
   version: string;
@@ -64,6 +65,7 @@ export interface Product {
   recommended?: boolean;
   displayRating?: number;
   displayReviewCount?: number;
+  visibleReviewCount?: number;
   visible?: boolean;
   available?: boolean;
   toropayPaymentLink?: string;
@@ -120,8 +122,67 @@ export const CURRENCY_META: Record<
   EUR: { code: 'EUR', symbol: '€', rate: 0.92, locale: 'de-DE' },
 };
 
+export function roundTo2Decimals(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+export function normalizeDiscountPercent(raw: unknown): number {
+  const n = Number(raw ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return roundTo2Decimals(Math.min(99.99, Math.max(0, n)));
+}
+
+export function computeDiscountPercentFromPrices(
+  basePriceInr: number,
+  targetSellingPriceInr: number,
+): number {
+  const base = Number(basePriceInr);
+  const target = Number(targetSellingPriceInr);
+  if (!Number.isFinite(base) || base <= 0) return 0;
+  if (!Number.isFinite(target) || target <= 0 || target >= base) return 0;
+  return normalizeDiscountPercent(((base - target) / base) * 100);
+}
+
+export function computeTargetPriceFromDiscount(
+  basePriceInr: number,
+  discountPercent: number,
+): number {
+  const base = Math.max(1, Math.round(Number(basePriceInr) || 1));
+  const disc = normalizeDiscountPercent(discountPercent);
+  return Math.max(1, Math.round(base * (1 - disc / 100)));
+}
+
+export function computeCashbackAmountInr(
+  finalPaidAmountInr: number,
+  cashbackPercent: number,
+): number {
+  if (!Number.isFinite(finalPaidAmountInr) || finalPaidAmountInr <= 0) return 0;
+  if (!Number.isFinite(cashbackPercent) || cashbackPercent <= 0) return 0;
+  const pct = Math.min(100, Math.max(0, cashbackPercent));
+  return roundTo2Decimals((finalPaidAmountInr * pct) / 100);
+}
+
+const STORE_UPI_ID_RE = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/;
+
+export function isValidUpiId(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 100) return false;
+  return STORE_UPI_ID_RE.test(trimmed);
+}
+
+export function sliceReviewsForStorefront(
+  reviews: ProductReview[],
+  visibleReviewCount?: number,
+): ProductReview[] {
+  if (typeof visibleReviewCount !== 'number' || !Number.isFinite(visibleReviewCount)) {
+    return reviews;
+  }
+  const limit = Math.max(0, Math.floor(visibleReviewCount));
+  return reviews.slice(0, limit);
+}
+
 export function getEffectivePriceUsd(product: Pick<Product, 'priceUsd' | 'discountPercent'>): number {
-  const disc = product.discountPercent ? Math.min(90, Math.max(0, product.discountPercent)) : 0;
+  const disc = normalizeDiscountPercent(product.discountPercent);
   return Math.max(1, Math.round(product.priceUsd * (1 - disc / 100)));
 }
 
@@ -144,12 +205,19 @@ export function getBasePriceInr(product: Pick<Product, 'priceInr' | 'priceUsd'>)
 }
 
 export function getEffectivePriceInr(
-  product: Pick<Product, 'priceInr' | 'priceUsd' | 'discountPercent'>,
+  product: Pick<Product, 'priceInr' | 'priceUsd' | 'targetPriceInr' | 'discountPercent'>,
 ): number {
-  const disc = product.discountPercent ? Math.min(90, Math.max(0, product.discountPercent)) : 0;
   if (hasDirectInrPrice(product)) {
     const baseInr = getBasePriceInr(product);
-    return Math.max(1, Math.round(baseInr * (1 - disc / 100)));
+    if (
+      typeof product.targetPriceInr === 'number' &&
+      Number.isFinite(product.targetPriceInr) &&
+      product.targetPriceInr >= 1 &&
+      product.targetPriceInr <= baseInr
+    ) {
+      return Math.max(1, Math.round(product.targetPriceInr));
+    }
+    return computeTargetPriceFromDiscount(baseInr, product.discountPercent ?? 0);
   }
   const effectiveUsd = getEffectivePriceUsd(product);
   return Math.max(1, convertAmount(effectiveUsd, 'INR'));
@@ -161,6 +229,17 @@ export function formatInrPrice(amountInr: number): string {
     currency: 'INR',
     maximumFractionDigits: 0,
   }).format(Math.max(0, Math.round(Number(amountInr) || 0)));
+}
+
+export function formatInrExact(amountInr: number): string {
+  const val = Math.max(0, roundTo2Decimals(Number(amountInr) || 0));
+  const hasDecimals = Math.round(val) !== val;
+  return new Intl.NumberFormat('en-IN', {
+    style: 'currency',
+    currency: 'INR',
+    minimumFractionDigits: hasDecimals ? 2 : 0,
+    maximumFractionDigits: hasDecimals ? 2 : 0,
+  }).format(val);
 }
 
 export function formatPrice(usd: number, _currency: Currency = 'INR'): string {

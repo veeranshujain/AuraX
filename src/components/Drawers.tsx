@@ -9,13 +9,17 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Gift,
   Heart,
   Lock,
   LogOut,
+  Mail,
   Minus,
   Plus,
   RefreshCw,
   ShoppingBag,
+  Sparkles,
+  Tag,
   Trash2,
   User,
   X,
@@ -24,14 +28,17 @@ import {
 import {
   Currency,
   Product,
+  formatInrExact,
   formatInrPrice,
   getBasePriceInr,
   getEffectivePriceInr,
+  isValidUpiId,
   validateToroPayPaymentLink,
 } from '../data/products';
 import { CustomerUser, OrderRecord, OrderStatus, OwnedEdition } from '../utils/storage';
 import { ProductTextures } from '../utils/textures';
 import {
+  type CustomerMessage,
   isSupabaseConfigured,
   requestCustomerPasswordReset,
   signInCustomerGoogle,
@@ -39,7 +46,7 @@ import {
   signUpCustomerWithPassword,
   updateCustomerPassword,
 } from '../utils/supabaseCms';
-import { formatInrAmount } from '../utils/supabaseOrders';
+import { formatInrAmount, validateCheckoutCoupon } from '../utils/supabaseOrders';
 
 function getOrderStatusBadgeClasses(status: OrderStatus): string {
   switch (status) {
@@ -652,6 +659,7 @@ interface BagDrawerProps {
     name: string,
     email: string,
     idempotencyKey?: string,
+    options?: { couponCode?: string; upiId?: string },
   ) => Promise<{
     ok: boolean;
     order?: OrderRecord;
@@ -666,7 +674,8 @@ interface BagDrawerProps {
     externalUrls?: { title: string; url: string }[];
     error?: string;
   } | void> | void;
-  onOpenLibrary: (initialTab?: 'LIBRARY' | 'ORDERS') => void;
+  onOpenLibrary: (initialTab?: 'LIBRARY' | 'ORDERS' | 'INBOX') => void;
+  onOpenGiftReveal?: (order: OrderRecord) => void;
 }
 
 export const BagDrawer: React.FC<BagDrawerProps> = ({
@@ -685,6 +694,7 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
   onCustomerAuthSuccess,
   onDownloadOrder,
   onOpenLibrary,
+  onOpenGiftReveal,
 }) => {
   const [name, setName] = useState(user?.name || '');
   const [email, setEmail] = useState(user?.email || '');
@@ -698,6 +708,16 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
   const [checkingStatus, setCheckingStatus] = useState(false);
   const [statusNotice, setStatusNotice] = useState('');
   const [receipt, setReceipt] = useState<OrderRecord | null>(null);
+  const [couponCodeInput, setCouponCodeInput] = useState('');
+  const [upiIdInput, setUpiIdInput] = useState('');
+  const [couponBusy, setCouponBusy] = useState(false);
+  const [couponError, setCouponError] = useState('');
+  const [appliedCoupon, setAppliedCoupon] = useState<{
+    code: string;
+    cashbackPercent: number;
+    expectedCashbackInr: number;
+    description: string | null;
+  } | null>(null);
   const checkoutLockRef = useRef(false);
   const idempotencyKeyRef = useRef<{ sig: string; key: string } | null>(null);
 
@@ -714,6 +734,7 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
       setStatusNotice('');
       setPaymentRedirectError('');
       setPaidDownloadError('');
+      setCouponError('');
     }
   }, [open]);
 
@@ -747,6 +768,11 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
 
   const bagSignature = items.map((e) => `${e.product.id}:${e.qty}`).join('|');
 
+  useEffect(() => {
+    setAppliedCoupon(null);
+    setCouponError('');
+  }, [bagSignature]);
+
   const originalTotalInr = items.reduce(
     (sum, entry) => sum + getBasePriceInr(entry.product) * entry.qty,
     0,
@@ -766,6 +792,38 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
       }
     });
     setErrorMsg('');
+  };
+
+  const handleApplyCoupon = async () => {
+    const cleanCode = couponCodeInput.trim().toUpperCase();
+    if (!cleanCode) {
+      setAppliedCoupon(null);
+      setCouponError('Please enter a coupon code.');
+      return;
+    }
+    if (!user) {
+      setCouponError('Please sign in first to validate a cashback coupon.');
+      return;
+    }
+    setCouponBusy(true);
+    setCouponError('');
+    const res = await validateCheckoutCoupon({
+      items: items.map((i) => ({ productId: i.product.id, quantity: i.qty })),
+      couponCode: cleanCode,
+    });
+    setCouponBusy(false);
+    if (!res.ok || !res.valid || !res.coupon) {
+      setAppliedCoupon(null);
+      setCouponError(res.reason || res.error || 'Coupon code is not valid for this order.');
+      return;
+    }
+    setCouponCodeInput(res.coupon.code);
+    setAppliedCoupon({
+      code: res.coupon.code,
+      cashbackPercent: res.coupon.cashbackPercent,
+      expectedCashbackInr: res.coupon.expectedCashbackInr,
+      description: res.coupon.description,
+    });
   };
 
   const handleCheckout = async (e: React.FormEvent) => {
@@ -788,12 +846,24 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
       return;
     }
 
-    if (!idempotencyKeyRef.current || idempotencyKeyRef.current.sig !== bagSignature) {
+    if (couponCodeInput.trim() && !appliedCoupon) {
+      setErrorMsg('Click "Apply" to verify your cashback coupon code, or clear the coupon input.');
+      return;
+    }
+
+    const cleanUpi = upiIdInput.trim();
+    if (appliedCoupon && !isValidUpiId(cleanUpi)) {
+      setErrorMsg('Please enter a valid UPI ID (for example: yourname@okicici) for cashback.');
+      return;
+    }
+
+    const idempSig = `${bagSignature}|${appliedCoupon?.code || ''}|${appliedCoupon ? cleanUpi : ''}`;
+    if (!idempotencyKeyRef.current || idempotencyKeyRef.current.sig !== idempSig) {
       const randKey =
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
           : `ax_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-      idempotencyKeyRef.current = { sig: bagSignature, key: randKey };
+      idempotencyKeyRef.current = { sig: idempSig, key: randKey };
     }
 
     checkoutLockRef.current = true;
@@ -814,6 +884,9 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
         trimmedName,
         trimmedEmail,
         idempotencyKeyRef.current.key,
+        appliedCoupon
+          ? { couponCode: appliedCoupon.code, upiId: cleanUpi }
+          : undefined,
       );
     } finally {
       checkoutLockRef.current = false;
@@ -826,6 +899,10 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
     }
 
     idempotencyKeyRef.current = null;
+    setCouponCodeInput('');
+    setUpiIdInput('');
+    setAppliedCoupon(null);
+    setCouponError('');
     setReceipt(res.order);
     setOpenedPaymentLink(false);
 
@@ -947,6 +1024,31 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                     {activeReceipt.totalFormatted}
                   </span>
                 </div>
+
+                {activeReceipt.cashback && (
+                  <div className="mt-2 p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-1 text-[12px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="lbl text-[9.5px] text-[var(--cobalt)]">
+                        Cashback Coupon · {activeReceipt.cashback.couponCode}
+                      </span>
+                      <span className="lbl text-[9px] px-1.5 py-0.5 border border-[var(--rule-soft)] text-[var(--ink)]">
+                        {activeReceipt.cashback.cashbackStatus}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-[var(--ink)]">
+                      <span>Expected UPI Cashback ({activeReceipt.cashback.cashbackPercent}%)</span>
+                      <strong className="tabular-nums">
+                        {formatInrExact(activeReceipt.cashback.cashbackAmountInr)}
+                      </strong>
+                    </div>
+                    <div className="text-[11px] text-[var(--muted)]">
+                      Payout UPI ID: <code className="font-mono text-[var(--ink)]">{activeReceipt.cashback.upiId}</code>
+                    </div>
+                    <div className="text-[11px] text-[var(--muted)]">
+                      Cashback is sent manually to your UPI ID after your full order payment is verified.
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1028,6 +1130,17 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
 
               {isPaidReceipt && (
                 <>
+                  {onOpenGiftReveal && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenGiftReveal(activeReceipt)}
+                      className="h-10 px-4 bg-[#151412] text-[#E7C983] lbl inline-flex items-center justify-center gap-2 border border-[#D8B66B] hover:bg-[#D8B66B] hover:text-[#151412] cursor-pointer transition-colors"
+                    >
+                      <Gift className="w-4 h-4" />
+                      <span>Open 3D Edition Reveal</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={async () => {
@@ -1280,6 +1393,89 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                 />
               </div>
 
+              {/* Optional Cashback Coupon & UPI ID */}
+              <div className="p-3 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="lbl text-[9.5px] text-[var(--cobalt)] inline-flex items-center gap-1">
+                    <Tag className="w-3 h-3" />
+                    <span>Cashback Coupon (Optional)</span>
+                  </span>
+                  {appliedCoupon && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAppliedCoupon(null);
+                        setCouponCodeInput('');
+                        setUpiIdInput('');
+                        setCouponError('');
+                      }}
+                      className="lbl text-[9px] text-[var(--vermilion)] underline bg-transparent border-0 p-0 cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={couponCodeInput}
+                    onChange={(e) => {
+                      const next = e.target.value.toUpperCase();
+                      setCouponCodeInput(next);
+                      if (appliedCoupon && next.trim() !== appliedCoupon.code) {
+                        setAppliedCoupon(null);
+                      }
+                      if (couponError) setCouponError('');
+                    }}
+                    placeholder="Enter cashback code"
+                    aria-label="Cashback coupon code"
+                    className="flex-1 h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] uppercase tracking-wider focus:border-[var(--cobalt)] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={couponBusy || !couponCodeInput.trim()}
+                    onClick={() => void handleApplyCoupon()}
+                    className="h-8 px-3 bg-[var(--ink)] text-[var(--paper)] lbl text-[9.5px] border-0 cursor-pointer hover:bg-[var(--cobalt)] disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {couponBusy ? 'Checking...' : 'Apply'}
+                  </button>
+                </div>
+
+                {couponError && (
+                  <p role="alert" className="text-[11.5px] text-[var(--vermilion)] m-0">
+                    {couponError}
+                  </p>
+                )}
+
+                {appliedCoupon && (
+                  <div className="space-y-2 pt-1 border-t border-[var(--rule-soft)]">
+                    <div className="flex items-center justify-between text-[12px] text-[#173A2B]">
+                      <span>
+                        <strong>{appliedCoupon.code}</strong> · {appliedCoupon.cashbackPercent}% UPI Cashback
+                      </span>
+                      <strong className="tabular-nums">
+                        +{formatInrExact(appliedCoupon.expectedCashbackInr)}
+                      </strong>
+                    </div>
+                    <input
+                      type="text"
+                      value={upiIdInput}
+                      onChange={(e) => setUpiIdInput(e.target.value)}
+                      placeholder="Your UPI ID for cashback (e.g. name@okicici)"
+                      aria-label="UPI ID for cashback payout"
+                      className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--cobalt)] text-[12.5px] focus:outline-none"
+                    />
+                    <p className="text-[11px] text-[var(--muted)] m-0 leading-snug">
+                      Pay full checkout amount (<strong>{formatInrPrice(subtotalInr)}</strong>) via
+                      ToroPay. Cashback of{' '}
+                      <strong>{formatInrExact(appliedCoupon.expectedCashbackInr)}</strong> is sent
+                      manually to your UPI ID after payment confirmation.
+                    </p>
+                  </div>
+                )}
+              </div>
+
               {errorMsg && (
                 <div
                   role="alert"
@@ -1319,13 +1515,14 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
 
 interface LibraryDrawerProps {
   open: boolean;
-  initialTab?: 'LIBRARY' | 'ORDERS';
+  initialTab?: 'LIBRARY' | 'ORDERS' | 'INBOX';
   initialAuthMode?: CustomerAuthMode;
   authModeNonce?: number;
   passwordRecoveryActive?: boolean;
   user: CustomerUser | null;
   library: OwnedEdition[];
   orders: OrderRecord[];
+  messages?: CustomerMessage[];
   ordersLoading?: boolean;
   ordersError?: string | null;
   products: Product[];
@@ -1336,6 +1533,8 @@ interface LibraryDrawerProps {
   onCancelPasswordRecovery?: () => void;
   onSignOut: () => Promise<void> | void;
   onRefreshOrders: () => Promise<void>;
+  onMarkMessageRead?: (messageId: string) => Promise<void> | void;
+  onRevealGift?: (edition: OwnedEdition) => void;
   onDownloadOwned: (edition: OwnedEdition) => Promise<{
     ok?: boolean;
     externalUrl?: string | null;
@@ -1352,6 +1551,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   user,
   library,
   orders,
+  messages = [],
   ordersLoading = false,
   ordersError = null,
   products,
@@ -1362,13 +1562,18 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   onCancelPasswordRecovery,
   onSignOut,
   onRefreshOrders,
+  onMarkMessageRead,
+  onRevealGift,
   onDownloadOwned,
 }) => {
-  const [tab, setTab] = useState<'LIBRARY' | 'ORDERS'>(initialTab);
+  const [tab, setTab] = useState<'LIBRARY' | 'ORDERS' | 'INBOX'>(initialTab);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [unlockedExternalLinks, setUnlockedExternalLinks] = useState<Record<string, string>>({});
   const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({});
+  const [expandedMessageId, setExpandedMessageId] = useState<string | null>(null);
+
+  const unreadMessagesCount = messages.filter((m) => !m.isRead).length;
 
   useEffect(() => {
     if (open) {
@@ -1406,13 +1611,13 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   return (
     <aside
       className={`drawer drawer-right ${open ? 'is-open' : ''}`}
-      aria-label="Customer Account, Library, and Orders"
+      aria-label="Customer Account, Library, Orders, and Inbox"
       aria-hidden={!open}
     >
       <div className="px-4 sm:px-6 py-4 sm:py-5 border-b border-[var(--rule)] flex items-center justify-between gap-3">
         <div className="min-w-0">
           <div className="lbl text-[var(--cobalt)]">Customer Vault</div>
-          <h2 className="font-serif-editorial text-2xl m-0 mt-0.5">Library &amp; My Orders</h2>
+          <h2 className="font-serif-editorial text-2xl m-0 mt-0.5">Library, Orders &amp; Inbox</h2>
         </div>
         <button type="button" className="box lbl shrink-0" onClick={onClose}>
           <X className="w-3 h-3 mr-1" />
@@ -1450,7 +1655,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                 disabled={ordersLoading}
                 onClick={() => void onRefreshOrders()}
                 className="box lbl inline-flex items-center gap-1"
-                title="Refresh orders and library"
+                title="Refresh orders, library, and inbox"
               >
                 <RefreshCw className={`w-3 h-3 ${ordersLoading ? 'animate-spin' : ''}`} />
                 <span>Sync</span>
@@ -1471,18 +1676,18 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
             initialMode={initialAuthMode}
             modeNonce={authModeNonce}
             title={initialAuthMode === 'SIGNUP' ? 'Create Your Account' : 'Sign In to Your Account'}
-            subtitle="Access your orders, payment receipts, and protected downloads."
+            subtitle="Access your orders, payment receipts, inbox updates, and protected downloads."
             onAuthSuccess={onCustomerAuthSuccess}
           />
         )}
       </div>
 
       {/* Tabs */}
-      <div className="grid grid-cols-2 border-b border-[var(--rule)]">
+      <div className="grid grid-cols-3 border-b border-[var(--rule)]">
         <button
           type="button"
           onClick={() => setTab('LIBRARY')}
-          className={`h-10 lbl border-0 cursor-pointer transition-colors ${
+          className={`h-10 lbl text-[9.5px] border-0 cursor-pointer transition-colors ${
             tab === 'LIBRARY'
               ? 'bg-[var(--cobalt)] text-white'
               : 'bg-transparent text-[var(--ink)] hover:bg-[var(--paper)]'
@@ -1493,13 +1698,35 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
         <button
           type="button"
           onClick={() => setTab('ORDERS')}
-          className={`h-10 lbl border-0 border-l border-[var(--rule-soft)] cursor-pointer transition-colors ${
+          className={`h-10 lbl text-[9.5px] border-0 border-l border-[var(--rule-soft)] cursor-pointer transition-colors ${
             tab === 'ORDERS'
               ? 'bg-[var(--cobalt)] text-white'
               : 'bg-transparent text-[var(--ink)] hover:bg-[var(--paper)]'
           }`}
         >
-          My Orders ({orders.length})
+          Orders ({orders.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('INBOX')}
+          className={`h-10 lbl text-[9.5px] border-0 border-l border-[var(--rule-soft)] cursor-pointer transition-colors inline-flex items-center justify-center gap-1 ${
+            tab === 'INBOX'
+              ? 'bg-[var(--cobalt)] text-white'
+              : 'bg-transparent text-[var(--ink)] hover:bg-[var(--paper)]'
+          }`}
+        >
+          <span>Inbox</span>
+          {unreadMessagesCount > 0 ? (
+            <span
+              className={`px-1.5 py-0.5 text-[8.5px] ${
+                tab === 'INBOX' ? 'bg-white text-[var(--cobalt)]' : 'bg-[var(--vermilion)] text-white'
+              }`}
+            >
+              {unreadMessagesCount}
+            </span>
+          ) : (
+            <span>({messages.length})</span>
+          )}
         </button>
       </div>
 
@@ -1519,7 +1746,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
             <Lock className="w-6 h-6 mx-auto text-[var(--muted)]" strokeWidth={1.4} />
             <p className="font-serif-editorial text-2xl m-0">Protected Customer Vault</p>
             <p className="text-[13px] text-[var(--muted)] m-0">
-              Sign in above to view your order history and download paid editions.
+              Sign in above to view your order history, messages, and download paid editions.
             </p>
           </div>
         ) : tab === 'LIBRARY' ? (
@@ -1570,19 +1797,33 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                     </button>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={downloadingId === item.productId}
-                    onClick={() => void handleDownloadClick(item)}
-                    className="w-full h-9 bg-[var(--ink)] text-[var(--paper)] lbl border-0 inline-flex items-center justify-center gap-2 hover:bg-[var(--cobalt)] cursor-pointer transition-colors disabled:opacity-60"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>
-                      {downloadingId === item.productId
-                        ? 'Preparing Download...'
-                        : 'Download Edition Bundle'}
-                    </span>
-                  </button>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <button
+                      type="button"
+                      disabled={downloadingId === item.productId}
+                      onClick={() => void handleDownloadClick(item)}
+                      className="flex-1 h-9 bg-[var(--ink)] text-[var(--paper)] lbl border-0 inline-flex items-center justify-center gap-2 hover:bg-[var(--cobalt)] cursor-pointer transition-colors disabled:opacity-60"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>
+                        {downloadingId === item.productId
+                          ? 'Preparing Download...'
+                          : 'Download Edition Bundle'}
+                      </span>
+                    </button>
+
+                    {onRevealGift && (
+                      <button
+                        type="button"
+                        onClick={() => onRevealGift(item)}
+                        className="h-9 px-3 bg-[#151412] text-[#E7C983] border border-[#D8B66B]/60 lbl text-[9.5px] inline-flex items-center justify-center gap-1.5 hover:bg-[#D8B66B] hover:text-[#151412] cursor-pointer transition-colors shrink-0"
+                        title="Replay 3D edition reveal"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>Reveal</span>
+                      </button>
+                    )}
+                  </div>
 
                   {unlockedExternalLinks[item.productId] && (
                     <a
@@ -1606,6 +1847,68 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                   )}
                 </div>
               ))}
+            </div>
+          )
+        ) : tab === 'INBOX' ? (
+          messages.length === 0 ? (
+            <div className="py-14 text-center space-y-2">
+              <Mail className="w-6 h-6 mx-auto text-[var(--muted)]" strokeWidth={1.4} />
+              <p className="font-serif-editorial text-2xl m-0">Your inbox is empty.</p>
+              <p className="text-[13px] text-[var(--muted)] m-0">
+                Direct updates, order notes, and cashback payout notifications from AuraX will appear here.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {messages.map((msg) => {
+                const isExpanded = expandedMessageId === msg.id;
+                return (
+                  <div
+                    key={msg.id}
+                    className={`p-4 border transition-colors ${
+                      msg.isRead
+                        ? 'bg-[var(--paper)] border-[var(--rule-soft)]'
+                        : 'bg-[var(--sheet)] border-[var(--cobalt)]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExpandedMessageId(isExpanded ? null : msg.id);
+                        if (!msg.isRead) {
+                          void onMarkMessageRead?.(msg.id);
+                        }
+                      }}
+                      className="w-full text-left bg-transparent border-0 p-0 cursor-pointer space-y-1.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-serif-editorial text-xl text-[var(--ink)]">
+                          {msg.subject}
+                        </span>
+                        {!msg.isRead ? (
+                          <span className="lbl text-[8.5px] px-1.5 py-0.5 bg-[var(--cobalt)] text-white">
+                            Unread
+                          </span>
+                        ) : (
+                          <span className="lbl text-[8.5px] text-[var(--muted)]">Read</span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-[var(--muted)]">
+                        {new Date(msg.createdAt).toLocaleString()}
+                      </div>
+                    </button>
+                    {isExpanded ? (
+                      <div className="mt-3 pt-3 border-t border-[var(--rule-soft)] text-[13.5px] leading-relaxed text-[var(--ink)] whitespace-pre-line">
+                        {msg.body}
+                      </div>
+                    ) : (
+                      <p className="text-[12.5px] text-[var(--muted)] m-0 mt-1.5 line-clamp-2">
+                        {msg.body}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )
         ) : orders.length === 0 ? (
@@ -1683,6 +1986,32 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                       {order.totalFormatted}
                     </span>
                   </div>
+
+                  {order.cashback && (
+                    <div className="p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-1 text-[11.5px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="lbl text-[9px] text-[var(--cobalt)]">
+                          Cashback · {order.cashback.couponCode}
+                        </span>
+                        <span className="lbl text-[8.5px] px-1.5 py-0.5 border border-[var(--rule-soft)]">
+                          {order.cashback.cashbackStatus}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span>
+                          UPI: <code className="font-mono">{order.cashback.upiId}</code>
+                        </span>
+                        <strong className="tabular-nums">
+                          {formatInrExact(order.cashback.cashbackAmountInr)}
+                        </strong>
+                      </div>
+                      {order.cashback.payoutReference && (
+                        <div className="text-[11px] text-[var(--muted)]">
+                          Payout Ref: <code className="font-mono">{order.cashback.payoutReference}</code>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {isPending && (() => {
                     const matchedProd = products.find((p) => p.id === order.items[0]?.productId);
