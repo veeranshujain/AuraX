@@ -6,3 +6,9 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local AI Studio and temporary files
+.aistudio/
+supabase/.temp/
+*.swp
+AuraX-complete-project.zip
