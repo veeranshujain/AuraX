@@ -69,6 +69,7 @@ Deno.serve(async (req: Request) => {
     // Admin Review Management & Per-Customer Unlock fields
     productId?: string;
     reviewId?: string;
+    id?: string;
     author?: string;
     rating?: number;
     comment?: string;
@@ -315,7 +316,12 @@ Deno.serve(async (req: Request) => {
       createdAtIso = parsedDate.toISOString();
     }
 
-    const reviewId = typeof body.reviewId === 'string' && body.reviewId.trim() ? body.reviewId.trim() : '';
+    const reviewId =
+      typeof body.reviewId === 'string' && body.reviewId.trim()
+        ? body.reviewId.trim()
+        : typeof body.id === 'string' && body.id.trim()
+          ? body.id.trim()
+          : '';
     if (reviewId) {
       const { data: existing } = await serviceClient
         .from('product_reviews')
@@ -387,7 +393,12 @@ Deno.serve(async (req: Request) => {
   }
 
   if (action === 'delete_product_review') {
-    const reviewId = typeof body.reviewId === 'string' ? body.reviewId.trim() : '';
+    const reviewId =
+      typeof body.reviewId === 'string' && body.reviewId.trim()
+        ? body.reviewId.trim()
+        : typeof body.id === 'string' && body.id.trim()
+          ? body.id.trim()
+          : '';
     if (!reviewId) {
       return jsonResponse({ error: 'reviewId is required.' }, 400, {}, req);
     }

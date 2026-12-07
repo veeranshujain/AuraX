@@ -215,8 +215,8 @@ Deno.serve(async (req: Request) => {
       | 'submit_support_request'
       | 'list_my_support_requests'
       | 'mark_support_reply_read';
-    productId?: string;
-    orderId?: string;
+    productId?: string | null;
+    orderId?: string | null;
     chapterId?: string;
     fileName?: string | null;
     mimeType?: string | null;
@@ -228,7 +228,7 @@ Deno.serve(async (req: Request) => {
     clearFile?: boolean;
     chapters?: Array<Record<string, unknown> | string>;
     visibleBeforePurchase?: number;
-    // Support request fields
+    // Support request fields (optional productId / orderId for general vs product/order inquiries)
     requesterName?: string;
     requesterEmail?: string;
     topic?: string;
@@ -580,6 +580,7 @@ Deno.serve(async (req: Request) => {
             visibleCount: 0,
             lockedCount: 0,
             averageRating: 0,
+            displayReviewCount: null,
             displayRating: null,
             unlockedForCustomer: isAdmin || unlockedForCustomer,
             visibleReviewLimit: null,
@@ -628,6 +629,10 @@ Deno.serve(async (req: Request) => {
         visibleCount: permitted.length,
         lockedCount: Math.max(0, totalCount - permitted.length),
         averageRating,
+        displayReviewCount:
+          settingRow && typeof settingRow.display_review_count === 'number'
+            ? settingRow.display_review_count
+            : null,
         displayRating:
           settingRow && typeof settingRow.display_rating === 'number'
             ? settingRow.display_rating
@@ -647,6 +652,8 @@ Deno.serve(async (req: Request) => {
     const requesterEmail = normalizeSupportEmail(body.requesterEmail);
     const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
     const message = typeof body.message === 'string' ? body.message.trim() : '';
+    const rawProductId = typeof body.productId === 'string' ? body.productId.trim() : '';
+    const rawOrderId = typeof body.orderId === 'string' ? body.orderId.trim() : '';
 
     if (!requesterName || requesterName.length > 160) {
       return jsonResponse({ error: 'Please enter your name (1–160 characters).' }, 400, {}, req);
@@ -660,8 +667,41 @@ Deno.serve(async (req: Request) => {
     if (!message || message.length > 5000) {
       return jsonResponse({ error: 'Please describe how we can help (1–5000 characters).' }, 400, {}, req);
     }
+    if (rawProductId && !/^[a-zA-Z0-9_-]{1,80}$/.test(rawProductId)) {
+      return jsonResponse({ error: 'Invalid optional productId format.' }, 400, {}, req);
+    }
+    if (rawOrderId && rawOrderId.length > 120) {
+      return jsonResponse({ error: 'Optional orderId must be 120 characters or fewer.' }, 400, {}, req);
+    }
 
     const authUser = await tryGetAuthenticatedUser(req);
+    let verifiedOrderId: string | null = null;
+    if (rawOrderId) {
+      if (!authUser) {
+        return jsonResponse(
+          { error: 'Please sign in to attach a specific order to a support request.' },
+          401,
+          {},
+          req,
+        );
+      }
+      const { data: ownOrder, error: ownOrderErr } = await serviceClient
+        .from('orders')
+        .select('id')
+        .eq('id', rawOrderId)
+        .eq('customer_id', authUser.user.id)
+        .maybeSingle();
+      if (ownOrderErr || !ownOrder) {
+        return jsonResponse(
+          { error: 'The selected order could not be verified for your account.' },
+          403,
+          {},
+          req,
+        );
+      }
+      verifiedOrderId = ownOrder.id;
+    }
+
     const rateBuckets = await buildSupportRateLimitBuckets({
       normalizedEmail: requesterEmail,
       userId: authUser?.user.id ?? null,
@@ -725,20 +765,49 @@ Deno.serve(async (req: Request) => {
     }
 
     const ticketCode = `AX-SUP-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+    const insertPayload: Record<string, unknown> = {
+      ticket_code: ticketCode,
+      customer_id: authUser ? authUser.user.id : null,
+      requester_name: requesterName,
+      requester_email: requesterEmail,
+      topic,
+      message,
+      product_id: rawProductId || null,
+      order_id: verifiedOrderId,
+      status: 'open',
+    };
 
-    const { data: created, error: createErr } = await serviceClient
+    let { data: created, error: createErr } = await serviceClient
       .from('support_requests')
-      .insert({
+      .insert(insertPayload)
+      .select('id, ticket_code, customer_id, requester_name, requester_email, topic, message, product_id, order_id, status, admin_reply, replied_by, replied_at, customer_read_at, created_at')
+      .single();
+
+    // Backward-compatible fallback if live DB hasn't applied 20261207000002 optional columns yet
+    if (createErr && String(createErr.message || '').toLowerCase().includes('column')) {
+      const legacyPayload = {
         ticket_code: ticketCode,
         customer_id: authUser ? authUser.user.id : null,
         requester_name: requesterName,
         requester_email: requesterEmail,
         topic,
-        message,
+        message: [
+          rawProductId ? `Product: ${rawProductId}` : '',
+          verifiedOrderId ? `Order: ${verifiedOrderId}` : '',
+          message,
+        ]
+          .filter(Boolean)
+          .join('\n'),
         status: 'open',
-      })
-      .select('id, ticket_code, customer_id, requester_name, requester_email, topic, message, status, admin_reply, replied_at, customer_read_at, created_at')
-      .single();
+      };
+      const retryRes = await serviceClient
+        .from('support_requests')
+        .insert(legacyPayload)
+        .select('id, ticket_code, customer_id, requester_name, requester_email, topic, message, status, admin_reply, replied_at, customer_read_at, created_at')
+        .single();
+      created = retryRes.data;
+      createErr = retryRes.error;
+    }
 
     if (createErr) {
       return jsonResponse({ error: `Failed to submit assistance request: ${createErr.message}` }, 500, {}, req);
@@ -755,7 +824,7 @@ Deno.serve(async (req: Request) => {
 
     const { data, error } = await serviceClient
       .from('support_requests')
-      .select('id, ticket_code, customer_id, requester_name, requester_email, topic, message, status, admin_reply, replied_at, customer_read_at, created_at')
+      .select('*')
       .eq('customer_id', auth.user.id)
       .order('created_at', { ascending: false })
       .limit(100);
@@ -970,6 +1039,16 @@ Deno.serve(async (req: Request) => {
     }
 
     return jsonResponse({ ok: true, productId }, 200, {}, req);
+  }
+
+  // Guard: never allow named non-download actions to fall through into productId/orderId validation
+  if (body.action !== undefined && body.action !== 'download') {
+    return jsonResponse(
+      { error: `Unsupported deliverable action "${String(body.action)}".` },
+      400,
+      {},
+      req,
+    );
   }
 
   // Customer product download: strictly require authenticated user + verified paid entitlement

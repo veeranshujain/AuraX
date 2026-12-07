@@ -1912,6 +1912,20 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                           <div className="text-[12.5px] text-[var(--ink)] line-clamp-2">
                             {sr.message}
                           </div>
+                          {(sr.productId || sr.orderId) && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {sr.productId && (
+                                <span className="lbl text-[8.5px] px-1.5 py-0.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[var(--muted)]">
+                                  Product: {sr.productId}
+                                </span>
+                              )}
+                              {sr.orderId && (
+                                <span className="lbl text-[8.5px] px-1.5 py-0.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[var(--muted)]">
+                                  Order: {sr.orderId}
+                                </span>
+                              )}
+                            </div>
+                          )}
                           <div className="text-[11px] text-[var(--muted)]">
                             Submitted {new Date(sr.createdAt).toLocaleString()}
                           </div>

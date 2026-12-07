@@ -36,7 +36,7 @@ import {
   getEffectivePriceInr,
 } from '../data/products';
 import { HomepageInsightsConfig } from '../data/insights';
-import { OwnedEdition } from '../utils/storage';
+import { OrderRecord, OwnedEdition } from '../utils/storage';
 import { ProductTextures } from '../utils/textures';
 import { EditTarget, EditableWrapper } from './EditableOverlay';
 
@@ -86,6 +86,8 @@ interface StorefrontSectionsProps {
   bag: Record<string, number>;
   wishlist: string[];
   library: OwnedEdition[];
+  orders?: OrderRecord[];
+  isSignedIn?: boolean;
   siteContent: SiteContent;
   insights: HomepageInsightsConfig;
   faqs: FaqItem[];
@@ -101,6 +103,8 @@ interface StorefrontSectionsProps {
     email: string;
     topic: string;
     message: string;
+    productId?: string | null;
+    orderId?: string | null;
   }) => Promise<{ ok: boolean; ticketCode?: string; error?: string }> | void;
   onNavigateSection?: (sectionId: string) => void;
 }
@@ -115,6 +119,8 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
   bag,
   wishlist,
   library,
+  orders = [],
+  isSignedIn = false,
   siteContent,
   insights,
   faqs,
@@ -142,6 +148,8 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
   const [ticketName, setTicketName] = useState('');
   const [ticketEmail, setTicketEmail] = useState('');
   const [ticketTopic, setTicketTopic] = useState('Purchase & Checkout');
+  const [ticketProductId, setTicketProductId] = useState('');
+  const [ticketOrderId, setTicketOrderId] = useState('');
   const [ticketMsg, setTicketMsg] = useState('');
   const [ticketError, setTicketError] = useState('');
   const [ticketSent, setTicketSent] = useState(false);
@@ -413,6 +421,8 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
         email: cleanEmail,
         topic: ticketTopic,
         message: cleanMsg,
+        productId: ticketProductId.trim() || null,
+        orderId: ticketOrderId.trim() || null,
       });
       if (res && !res.ok) {
         setTicketError(res.error || 'Could not submit support request. Please try again.');
@@ -420,6 +430,8 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
       }
       setTicketName('');
       setTicketEmail('');
+      setTicketProductId('');
+      setTicketOrderId('');
       setTicketMsg('');
       setSubmittedTicketCode(res?.ticketCode || '');
       setTicketSent(true);
@@ -1891,6 +1903,41 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                 <option value="License Key & Account">License Key &amp; Account</option>
                 <option value="Custom Studio Inquiry">Custom Studio Inquiry</option>
               </select>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <select
+                  value={ticketProductId}
+                  onChange={(e) => setTicketProductId(e.target.value)}
+                  aria-label="Related product (optional)"
+                  className="h-10 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] text-[var(--ink)] focus:border-[var(--cobalt)] focus:outline-none"
+                >
+                  <option value="">General Inquiry (No Specific Product)</option>
+                  {products.map((prod) => (
+                    <option key={prod.id} value={prod.id}>
+                      {prod.title}
+                    </option>
+                  ))}
+                </select>
+                {isSignedIn && orders.length > 0 ? (
+                  <select
+                    value={ticketOrderId}
+                    onChange={(e) => setTicketOrderId(e.target.value)}
+                    aria-label="Related order (optional)"
+                    className="h-10 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] text-[var(--ink)] focus:border-[var(--cobalt)] focus:outline-none"
+                  >
+                    <option value="">No Specific Order</option>
+                    {orders.map((ord) => (
+                      <option key={ord.id} value={ord.id}>
+                        Order {ord.id} ({ord.status})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="h-10 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[11.5px] text-[var(--muted)] flex items-center">
+                    No order selection required for general requests
+                  </div>
+                )}
+              </div>
 
               <textarea
                 required

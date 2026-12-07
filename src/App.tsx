@@ -962,6 +962,8 @@ export default function App() {
       email: string;
       topic: string;
       message: string;
+      productId?: string | null;
+      orderId?: string | null;
     }): Promise<{ ok: boolean; ticketCode?: string; error?: string }> => {
       if (isSupabaseConfigured()) {
         const res = await submitCustomerSupportRequest({
@@ -969,6 +971,8 @@ export default function App() {
           requesterEmail: ticket.email,
           topic: ticket.topic,
           message: ticket.message,
+          productId: ticket.productId ?? null,
+          orderId: ticket.orderId ?? null,
         });
         if (!res.ok || !res.request) {
           const msg = res.error || 'Unable to submit support request.';
@@ -1627,6 +1631,8 @@ export default function App() {
               bag={store.bag}
               wishlist={store.wishlist}
               library={store.library}
+              orders={store.orders}
+              isSignedIn={Boolean(store.user)}
               siteContent={store.siteContent}
               insights={store.insights}
               faqs={store.faqs}

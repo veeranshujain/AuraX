@@ -5386,6 +5386,16 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                   <span className="lbl text-[9px] text-[var(--muted)]">
                                     {sr.topic}
                                   </span>
+                                  {sr.productId && (
+                                    <span className="lbl text-[9px] px-1.5 py-0.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[var(--ink)]">
+                                      Product: {sr.productId}
+                                    </span>
+                                  )}
+                                  {sr.orderId && (
+                                    <span className="lbl text-[9px] px-1.5 py-0.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[var(--ink)]">
+                                      Order: {sr.orderId}
+                                    </span>
+                                  )}
                                   <span className="lbl text-[9px] text-[var(--muted)]">
                                     {new Date(sr.createdAt).toLocaleString()}
                                   </span>

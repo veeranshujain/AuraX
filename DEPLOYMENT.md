@@ -85,6 +85,11 @@ Execute the following SQL files in **Supabase Dashboard -> SQL Editor** (or `sup
 5. `supabase/migrations/20261206000001_chapters_cashback_messages.sql`
 6. `supabase/migrations/20261206000002_reviews_unlocks_assistance_chapters.sql`
 7. `supabase/migrations/20261207000001_security_and_support_rate_limit.sql`
+8. `supabase/migrations/20261207000002_consolidated_recovery_and_support_fields.sql` (idempotent consolidated recovery + optional `support_requests.product_id`/`order_id` columns + `displayReviewCount` in `get_storefront_product_reviews`)
+
+### Future SQL-Only Recovery & Diagnostics
+- Read-only health check: run `supabase/sql/aurax_diagnostic_readonly.sql` in **Supabase Dashboard -> SQL Editor** to verify tables, columns, indexes, RLS policies, grants, `aurax-deliverables` privacy, H1 authorization, and `INVALID_RATE_LIMIT` validation without modifying data.
+- Safe re-runnable repair: run `supabase/sql/aurax_safe_repair.sql` to non-destructively repair missing schema columns/indexes, backfill `customer_library` entries for already-paid orders, and re-enforce RLS/grants/RPCs. Note: SQL-only recovery repairs database objects only; frontend UI and Edge Function fixes require deploying the updated frontend build and Edge Functions.
 
 These migrations configure:
 - Private `aurax-deliverables` bucket (`public = false`, 50 MB limit), admin-only permissive policies, and a bucket-specific `AS RESTRICTIVE FOR ALL` policy (`aurax_deliverables_restrict_to_admin`) on `storage.objects` so non-admins cannot bypass bucket restrictions via legacy permissive policies, while preserving `service_role` signed-URL downloads and keeping other buckets unaffected.
@@ -92,7 +97,7 @@ These migrations configure:
 - Zero-parameter `public.sync_my_customer_profile()` (dropping legacy `(BOOLEAN)` overload) that derives login events strictly from `auth.users.last_sign_in_at > customer_profiles.last_login_at` so repeated calls never inflate `login_count`.
 - Immutable `customer_id`, `product_id`, `is_admin_curated`, and `created_at` enforcement on customer `product_reviews` updates, plus unique customer-per-product review index `uidx_product_reviews_one_per_customer`.
 - Hardened transactional `aurax_admin_decide_order_payment` RPC (removing the `SECURITY DEFINER` `current_user` bypass, locking `search_path = public, auth, pg_temp`, enforcing `service_role` or verified `authenticated` `auth.uid()` + `public.is_admin() IS TRUE`, preserving `service_role`-only grants).
-- Chapter management & per-chapter protected downloads (`product_chapters`, defaulting to `visible_before_purchase = 2`), cashback coupons & redemption ledger (`cashback_coupons`, `order_cashback_redemptions`), private admin-to-customer inbox (`customer_messages` + `mark_my_message_read`), per-product review visibility settings (`product_review_settings`) and per-customer manual review unlocks (`customer_review_unlocks`), persisted customer assistance requests (`support_requests`), and hashed support-request rate limiting (`support_request_rate_limits` + `aurax_consume_support_rate_limit`).
+- Chapter management & per-chapter protected downloads (`product_chapters`, defaulting to `visible_before_purchase = 2`), cashback coupons & redemption ledger (`cashback_coupons`, `order_cashback_redemptions`), private admin-to-customer inbox (`customer_messages` + `mark_my_message_read`), per-product review visibility settings (`product_review_settings`) and per-customer manual review unlocks (`customer_review_unlocks`), persisted customer assistance requests (`support_requests` with optional nullable `product_id` and `order_id`), and hashed support-request rate limiting (`support_request_rate_limits` + `aurax_consume_support_rate_limit`).
 
 ## 3. Configure Supabase Edge Function Secrets & Deploy Functions
 Ensure the standard Supabase project secrets are active in your project (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`) and optionally set:

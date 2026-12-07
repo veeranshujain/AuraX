@@ -1826,6 +1826,7 @@ export interface StorefrontReviewsResult {
   visibleCount: number;
   lockedCount: number;
   averageRating: number;
+  displayReviewCount?: number | null;
   displayRating?: number | null;
   unlockedForCustomer: boolean;
   visibleReviewLimit: number | null;
@@ -1909,6 +1910,8 @@ export async function fetchStorefrontProductReviews(
       visibleCount?: number;
       lockedCount?: number;
       averageRating?: number;
+      displayReviewCount?: number | null;
+      displayRating?: number | null;
       unlockedForCustomer?: boolean;
       visibleReviewLimit?: number | null;
       reviews?: Array<{
@@ -1941,6 +1944,14 @@ export async function fetchStorefrontProductReviews(
       visibleCount: mapped.length,
       lockedCount: Number(rpcObj.lockedCount ?? 0),
       averageRating: Number(rpcObj.averageRating ?? 0),
+      displayReviewCount:
+        typeof rpcObj.displayReviewCount === 'number' && Number.isFinite(rpcObj.displayReviewCount)
+          ? rpcObj.displayReviewCount
+          : null,
+      displayRating:
+        typeof rpcObj.displayRating === 'number' && Number.isFinite(rpcObj.displayRating)
+          ? rpcObj.displayRating
+          : null,
       unlockedForCustomer: Boolean(rpcObj.unlockedForCustomer),
       visibleReviewLimit:
         rpcObj.visibleReviewLimit === undefined ? null : rpcObj.visibleReviewLimit,
@@ -1962,6 +1973,10 @@ export async function fetchStorefrontProductReviews(
     visibleCount: Number(payload.visibleCount ?? 0),
     lockedCount: Number(payload.lockedCount ?? 0),
     averageRating: Number(payload.averageRating ?? 0),
+    displayReviewCount:
+      typeof payload.displayReviewCount === 'number' && Number.isFinite(payload.displayReviewCount)
+        ? payload.displayReviewCount
+        : null,
     displayRating:
       typeof payload.displayRating === 'number' && Number.isFinite(payload.displayRating)
         ? payload.displayRating
@@ -1971,6 +1986,14 @@ export async function fetchStorefrontProductReviews(
       payload.visibleReviewLimit === undefined ? null : payload.visibleReviewLimit,
     reviews: Array.isArray(payload.reviews) ? payload.reviews : [],
   };
+}
+
+function normalizeAdminActionError(raw: string | undefined, fallback: string): string {
+  const msg = raw || fallback;
+  if (msg === 'Unsupported admin action.') {
+    return 'The deployed "admin-orders" Supabase Edge Function does not yet include review management actions. Deploy the updated "admin-orders" function to Supabase and retry.';
+  }
+  return msg;
 }
 
 export async function adminFetchReviewsWorkspace(productId?: string): Promise<{
@@ -2037,7 +2060,7 @@ export async function adminFetchReviewsWorkspace(productId?: string): Promise<{
       reviews: [],
       settings: [],
       unlocks: [],
-      error: payload.error || 'Failed to load reviews workspace.',
+      error: normalizeAdminActionError(payload.error, 'Failed to load reviews workspace.'),
     };
   }
 
@@ -2112,7 +2135,7 @@ export async function adminSaveManagedReview(input: {
 
   if (error && !payload.error) return { ok: false, error: error.message };
   if (!payload.ok || !payload.review) {
-    return { ok: false, error: payload.error || 'Failed to save review.' };
+    return { ok: false, error: normalizeAdminActionError(payload.error, 'Failed to save review.') };
   }
 
   const r = payload.review;
@@ -2149,7 +2172,9 @@ export async function adminDeleteManagedReview(
   const errDetails = error ? await parseFunctionErrorPayload(error, fnName) : { payload: null };
   const payload = (data || errDetails.payload || {}) as { ok?: boolean; error?: string };
   if (error && !payload.error) return { ok: false, error: error.message };
-  if (!payload.ok) return { ok: false, error: payload.error || 'Failed to delete review.' };
+  if (!payload.ok) {
+    return { ok: false, error: normalizeAdminActionError(payload.error, 'Failed to delete review.') };
+  }
   return { ok: true };
 }
 
@@ -2171,7 +2196,9 @@ export async function adminReorderManagedReviews(
   const errDetails = error ? await parseFunctionErrorPayload(error, fnName) : { payload: null };
   const payload = (data || errDetails.payload || {}) as { ok?: boolean; error?: string };
   if (error && !payload.error) return { ok: false, error: error.message };
-  if (!payload.ok) return { ok: false, error: payload.error || 'Failed to reorder reviews.' };
+  if (!payload.ok) {
+    return { ok: false, error: normalizeAdminActionError(payload.error, 'Failed to reorder reviews.') };
+  }
   return { ok: true };
 }
 
@@ -2206,7 +2233,10 @@ export async function adminSaveReviewVisibilitySettings(input: {
   };
   if (error && !payload.error) return { ok: false, error: error.message };
   if (!payload.ok || !payload.setting) {
-    return { ok: false, error: payload.error || 'Failed to save review visibility settings.' };
+    return {
+      ok: false,
+      error: normalizeAdminActionError(payload.error, 'Failed to save review visibility settings.'),
+    };
   }
   return {
     ok: true,
@@ -2253,7 +2283,10 @@ export async function adminSetCustomerReviewUnlock(input: {
   };
   if (error && !payload.error) return { ok: false, error: error.message };
   if (!payload.ok || !payload.unlock) {
-    return { ok: false, error: payload.error || 'Failed to update customer review unlock.' };
+    return {
+      ok: false,
+      error: normalizeAdminActionError(payload.error, 'Failed to update customer review unlock.'),
+    };
   }
   return {
     ok: true,
@@ -2277,6 +2310,8 @@ export interface SupportRequestRecord {
   requesterEmail: string;
   topic: string;
   message: string;
+  productId: string | null;
+  orderId: string | null;
   status: 'open' | 'in_progress' | 'resolved';
   adminReply: string | null;
   repliedBy: string | null;
@@ -2293,6 +2328,8 @@ interface DbSupportRequestApiRow {
   requester_email: string;
   topic: string;
   message: string;
+  product_id?: string | null;
+  order_id?: string | null;
   status: 'open' | 'in_progress' | 'resolved';
   admin_reply: string | null;
   replied_by?: string | null;
@@ -2310,6 +2347,8 @@ function mapDbSupportRequest(r: DbSupportRequestApiRow): SupportRequestRecord {
     requesterEmail: r.requester_email,
     topic: r.topic,
     message: r.message,
+    productId: r.product_id ?? null,
+    orderId: r.order_id ?? null,
     status: r.status,
     adminReply: r.admin_reply ?? null,
     repliedBy: r.replied_by ?? null,
@@ -2324,6 +2363,8 @@ export async function submitCustomerSupportRequest(input: {
   requesterEmail: string;
   topic: string;
   message: string;
+  productId?: string | null;
+  orderId?: string | null;
 }): Promise<{ ok: boolean; request?: SupportRequestRecord; error?: string }> {
   const client = getSupabaseClient();
   if (!client) return { ok: false, error: 'Supabase is not configured.' };
@@ -2334,9 +2375,23 @@ export async function submitCustomerSupportRequest(input: {
     headers = { Authorization: `Bearer ${sessionData.session.access_token}` };
   }
 
+  const requestBody: Record<string, unknown> = {
+    action: 'submit_support_request',
+    requesterName: input.requesterName,
+    requesterEmail: input.requesterEmail,
+    topic: input.topic,
+    message: input.message,
+  };
+  if (input.productId && input.productId.trim()) {
+    requestBody.productId = input.productId.trim();
+  }
+  if (input.orderId && input.orderId.trim()) {
+    requestBody.orderId = input.orderId.trim();
+  }
+
   const fnName = 'product-deliverable';
   const { data, error } = await client.functions.invoke(fnName, {
-    body: { action: 'submit_support_request', ...input },
+    body: requestBody,
     headers,
   });
 
@@ -2349,7 +2404,12 @@ export async function submitCustomerSupportRequest(input: {
 
   if (error && !payload.error) return { ok: false, error: error.message };
   if (!payload.ok || !payload.request) {
-    return { ok: false, error: payload.error || 'Unable to submit support request.' };
+    const rawErr = payload.error || 'Unable to submit support request.';
+    const friendlyErr =
+      rawErr === 'productId and orderId are required.'
+        ? 'Direct Assistance requires redeploying the updated "product-deliverable" Supabase Edge Function so general support actions are handled separately from product downloads.'
+        : rawErr;
+    return { ok: false, error: friendlyErr };
   }
   return { ok: true, request: mapDbSupportRequest(payload.request) };
 }
@@ -2374,7 +2434,7 @@ export async function fetchMySupportRequests(): Promise<{
   if (errDetails.httpStatus === 404) {
     const { data: rows, error: tblErr } = await client
       .from('support_requests')
-      .select('id, ticket_code, customer_id, requester_name, requester_email, topic, message, status, admin_reply, replied_by, replied_at, customer_read_at, created_at')
+      .select('*')
       .eq('customer_id', sessionData.session.user.id)
       .order('created_at', { ascending: false })
       .limit(100);
