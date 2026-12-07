@@ -48,12 +48,14 @@ import {
   SiteContent,
   computeDiscountPercentFromPrices,
   computeTargetPriceFromDiscount,
+  formatDisplayRating,
   formatInrExact,
   formatInrPrice,
   getBasePriceInr,
   getCategoryLabel,
   getEffectivePriceInr,
   normalizeDiscountPercent,
+  normalizeDisplayRating,
   validateHexColor,
   validateSafeHttpsUrl,
   validateSafeImageUrl,
@@ -78,25 +80,39 @@ import {
 } from '../utils/supabaseCms';
 import {
   type AdminCashbackRedemption,
+  type AdminReviewRow,
   type CashbackCoupon,
+  type CustomerReviewUnlockRow,
   type OrderAuditEntry,
   type ProductChapterItem,
+  type ProductReviewSettingsRow,
+  type SupportRequestRecord,
   adminDecideOrderPayment,
   adminDeleteCoupon,
   adminDeleteCustomerMessage,
+  adminDeleteManagedReview,
   adminFetchAllOrders,
   adminFetchCoupons,
   adminFetchCustomerMessages,
   adminFetchDeliverableMeta,
   adminFetchRegisteredCustomers,
+  adminFetchReviewsWorkspace,
+  adminFetchSupportRequests,
+  adminReorderManagedReviews,
+  adminReplySupportRequest,
+  adminSaveManagedReview,
+  adminSaveReviewVisibilitySettings,
   adminSendCustomerMessage,
+  adminSetCustomerReviewUnlock,
   adminUpdateCustomerMessage,
   adminUpdateOrderCashbackStatus,
+  adminUpdateSupportRequestStatus,
   adminUpsertCoupon,
   adminUpsertProductChapters,
   fetchProductChapters,
   formatFileSizeLabel,
   formatInrAmount,
+  uploadPrivateProductChapterFile,
   validateDeliverableFile,
 } from '../utils/supabaseOrders';
 import { compressImageToWebpDataUrl } from '../utils/imageOptimize';
@@ -141,6 +157,7 @@ interface AdminDrawerProps {
   onDeleteProduct: (productId: string) => Promise<CmsWriteResult>;
   onUpdateOrderStatus?: (orderId: string, status: OrderStatus) => void;
   onAdminOrdersUpdated?: () => Promise<void> | void;
+  onReviewsChanged?: () => void;
   onUpdateSiteContent: (content: SiteContent) => Promise<CmsWriteResult>;
   onUpdateInsights: (insights: HomepageInsightsConfig) => Promise<CmsWriteResult>;
   onSaveFaq: (faq: FaqItem) => Promise<CmsWriteResult>;
@@ -220,6 +237,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   onPreviewProduct,
   onDeleteProduct,
   onAdminOrdersUpdated,
+  onReviewsChanged,
   onUpdateSiteContent,
   onUpdateInsights,
   onSaveFaq,
@@ -241,6 +259,8 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const [supaError, setSupaError] = useState('');
   const [actionError, setActionError] = useState('');
   const [cmsSaving, setCmsSaving] = useState(false);
+  const [quickRatingProductId, setQuickRatingProductId] = useState<string | null>(null);
+  const [quickRatingDraft, setQuickRatingDraft] = useState('');
 
   // Supabase Admin Orders & Audit Logs state
   const [adminOrders, setAdminOrders] = useState<OrderRecord[]>([]);
@@ -296,6 +316,31 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editMsgSubject, setEditMsgSubject] = useState('');
   const [editMsgBody, setEditMsgBody] = useState('');
+
+  // Supabase Reviews Workspace & Individual Customer Unlocks
+  const [adminReviews, setAdminReviews] = useState<AdminReviewRow[]>([]);
+  const [adminReviewSettings, setAdminReviewSettings] = useState<ProductReviewSettingsRow[]>([]);
+  const [adminReviewUnlocks, setAdminReviewUnlocks] = useState<CustomerReviewUnlockRow[]>([]);
+  const [reviewsWorkspaceLoading, setReviewsWorkspaceLoading] = useState(false);
+  const [reviewsWorkspaceLoaded, setReviewsWorkspaceLoaded] = useState(false);
+  const [reviewsWorkspaceError, setReviewsWorkspaceError] = useState('');
+  const [settingsVisibleCountDraft, setSettingsVisibleCountDraft] = useState('');
+  const [settingsDisplayTotalDraft, setSettingsDisplayTotalDraft] = useState('');
+  const [settingsDisplayRatingDraft, setSettingsDisplayRatingDraft] = useState('');
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [settingsNotice, setSettingsNotice] = useState('');
+  const [unlockCustomerSearch, setUnlockCustomerSearch] = useState('');
+  const [unlockBusyKey, setUnlockBusyKey] = useState<string | null>(null);
+
+  // Supabase Direct Assistance Inbox state
+  const [supportRequestsList, setSupportRequestsList] = useState<SupportRequestRecord[]>([]);
+  const [supportRequestsLoading, setSupportRequestsLoading] = useState(false);
+  const [supportRequestsLoaded, setSupportRequestsLoaded] = useState(false);
+  const [supportRequestsError, setSupportRequestsError] = useState('');
+  const [supportReplyDrafts, setSupportReplyDrafts] = useState<Record<string, string>>({});
+  const [supportReplyBusyId, setSupportReplyBusyId] = useState<string | null>(null);
+  const [supportStatusBusyId, setSupportStatusBusyId] = useState<string | null>(null);
+  const [supportNotice, setSupportNotice] = useState('');
 
   const loadAdminOrders = async () => {
     setOrdersLoading(true);
@@ -365,6 +410,43 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     setAdminMessages(res.messages);
   };
 
+  const loadAdminReviewsWorkspace = async () => {
+    setReviewsWorkspaceLoading(true);
+    setReviewsWorkspaceError('');
+    const res = await adminFetchReviewsWorkspace();
+    setReviewsWorkspaceLoading(false);
+    if (!res.ok) {
+      setReviewsWorkspaceError(res.error || 'Failed to load reviews workspace.');
+      return;
+    }
+    setAdminReviews(res.reviews);
+    setAdminReviewSettings(res.settings);
+    setAdminReviewUnlocks(res.unlocks);
+    setReviewsWorkspaceLoaded(true);
+  };
+
+  const loadAdminSupportRequests = async () => {
+    setSupportRequestsLoading(true);
+    setSupportRequestsError('');
+    const res = await adminFetchSupportRequests();
+    setSupportRequestsLoading(false);
+    if (!res.ok) {
+      setSupportRequestsError(res.error || 'Failed to load support inbox.');
+      return;
+    }
+    setSupportRequestsList(res.requests);
+    setSupportRequestsLoaded(true);
+    setSupportReplyDrafts((prev) => {
+      const next = { ...prev };
+      for (const req of res.requests) {
+        if (next[req.id] === undefined) {
+          next[req.id] = req.adminReply || '';
+        }
+      }
+      return next;
+    });
+  };
+
   // Refresh admin verification whenever the drawer opens
   useEffect(() => {
     if (open && supabaseReady) {
@@ -372,13 +454,15 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     }
   }, [open, supabaseReady, onRefreshAdminAuth]);
 
-  // Fetch all Supabase orders, audit logs, customers, coupons & messages whenever verified admin opens drawer
+  // Fetch all Supabase orders, audit logs, customers, coupons, messages, reviews & support inbox whenever verified admin opens drawer
   useEffect(() => {
     if (open && unlocked) {
       void loadAdminOrders();
       void loadAdminCustomers();
       void loadAdminCoupons();
       void loadAdminMessages();
+      void loadAdminReviewsWorkspace();
+      void loadAdminSupportRequests();
     }
   }, [open, unlocked]);
 
@@ -401,9 +485,10 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const [newGalleryUrl, setNewGalleryUrl] = useState('');
   const [chaptersDraft, setChaptersDraft] = useState<ProductChapterItem[]>([]);
   const [newChapterTitle, setNewChapterTitle] = useState('');
-  const [chaptersVisibleBeforePurchaseInput, setChaptersVisibleBeforePurchaseInput] = useState('3');
+  const [chaptersVisibleBeforePurchaseInput, setChaptersVisibleBeforePurchaseInput] = useState('2');
   const [chaptersLoadedFromServer, setChaptersLoadedFromServer] = useState(false);
   const [chaptersLoading, setChaptersLoading] = useState(false);
+  const [chapterFileUploadingId, setChapterFileUploadingId] = useState<string | null>(null);
   const [displayReviewCountInput, setDisplayReviewCountInput] = useState('');
   const [visibleReviewCountInput, setVisibleReviewCountInput] = useState('');
   const [displayRatingInput, setDisplayRatingInput] = useState('');
@@ -446,6 +531,32 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const [revCreatedAt, setRevCreatedAt] = useState<string>('');
   const [revSavedNotice, setRevSavedNotice] = useState<string>('');
 
+  // Sync per-product review visibility setting inputs whenever filter or server settings change
+  useEffect(() => {
+    if (reviewFilterProd === 'ALL') return;
+    const serverSetting = adminReviewSettings.find((s) => s.productId === reviewFilterProd);
+    const prod = products.find((p) => p.id === reviewFilterProd);
+    const vis =
+      serverSetting?.visibleReviewCount !== undefined
+        ? serverSetting.visibleReviewCount
+        : prod?.visibleReviewCount ?? null;
+    const dispTotal =
+      serverSetting?.displayReviewCount !== undefined
+        ? serverSetting.displayReviewCount
+        : prod?.displayReviewCount ?? null;
+    const dispRating =
+      serverSetting?.displayRating !== undefined
+        ? serverSetting.displayRating
+        : prod?.displayRating ?? null;
+    setSettingsVisibleCountDraft(vis !== null && vis !== undefined ? String(vis) : '');
+    setSettingsDisplayTotalDraft(
+      dispTotal !== null && dispTotal !== undefined ? String(dispTotal) : '',
+    );
+    setSettingsDisplayRatingDraft(
+      dispRating !== null && dispRating !== undefined ? String(dispRating) : '',
+    );
+  }, [reviewFilterProd, adminReviewSettings, products]);
+
   // Analytics calculations (only verified Paid / Fulfilled orders count toward revenue)
   const stats = useMemo(() => {
     let revenueInr = 0;
@@ -471,7 +582,9 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       }
     }
 
-    const openTickets = supportTickets.filter((t) => !t.resolved).length;
+    const openTickets = supportRequestsLoaded
+      ? supportRequestsList.filter((t) => t.status !== 'resolved').length
+      : supportTickets.filter((t) => !t.resolved).length;
     const visibleCount = products.filter((p) => p.visible !== false).length;
 
     return {
@@ -483,7 +596,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       visibleCount,
       categoryRevInr,
     };
-  }, [effectiveOrders, products, supportTickets]);
+  }, [effectiveOrders, products, supportTickets, supportRequestsList, supportRequestsLoaded]);
 
   const filteredAdminOrders = useMemo(() => {
     const q = orderSearch.trim().toLowerCase();
@@ -536,7 +649,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     });
     setCashbackBusyOrderId(null);
     if (!res.ok) {
-      setOrdersError(res.error || 'Failed to update cashback payout status.');
+      setOrdersError(res.error || 'Failed to update test cashback status.');
       return;
     }
     await loadAdminOrders();
@@ -701,7 +814,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     setNewGalleryUrl('');
     setChaptersDraft([]);
     setNewChapterTitle('');
-    setChaptersVisibleBeforePurchaseInput('3');
+    setChaptersVisibleBeforePurchaseInput('2');
     setChaptersLoadedFromServer(false);
     setExistingBinaryOnServer(false);
     setPendingDeliverableFile(null);
@@ -733,7 +846,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
         setChaptersLoading(false);
         if (chapRes.ok) {
           setChaptersDraft(chapRes.chapters);
-          setChaptersVisibleBeforePurchaseInput(String(chapRes.visibleBeforePurchase ?? 3));
+          setChaptersVisibleBeforePurchaseInput(String(chapRes.visibleBeforePurchase ?? 2));
           setChaptersLoadedFromServer(chapRes.hasChapterConfig);
         }
       });
@@ -1023,17 +1136,26 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     }
 
     if (chaptersDraft.length > 0 || chaptersLoadedFromServer) {
-      const cleanChapters = chaptersDraft
+      const cleanChapters: ProductChapterItem[] = chaptersDraft
         .map((c, idx) => ({
           id: c.id || `chap-${idx + 1}`,
           title: c.title.trim(),
+          description: (c.description || '').trim(),
           sortOrder: idx,
+          fileName: c.clearFile ? null : (c.fileName ?? undefined),
+          mimeType: c.clearFile ? null : (c.mimeType ?? undefined),
+          fileSizeBytes: c.clearFile ? null : (c.fileSizeBytes ?? undefined),
+          storageBucket: c.clearFile ? null : (c.storageBucket ?? undefined),
+          storagePath: c.clearFile ? null : (c.storagePath ?? undefined),
+          externalUrl: c.externalUrl ?? undefined,
+          clearFile: Boolean(c.clearFile),
         }))
         .filter((c) => c.title.length > 0);
-      const visibleLimit = Math.max(
-        0,
-        Math.round(Number(chaptersVisibleBeforePurchaseInput) || 3),
-      );
+      const parsedVisible =
+        chaptersVisibleBeforePurchaseInput.trim() === ''
+          ? 2
+          : Math.max(0, Math.round(Number(chaptersVisibleBeforePurchaseInput)));
+      const visibleLimit = Number.isFinite(parsedVisible) ? parsedVisible : 2;
       const chapRes = await adminUpsertProductChapters({
         productId: built.product.id,
         chapters: cleanChapters,
@@ -1118,35 +1240,66 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
 
   const resetReviewForm = () => {
     setEditingReviewId(null);
-    setRevProdId(products[0]?.id || '');
+    setRevProdId(
+      reviewFilterProd !== 'ALL' ? reviewFilterProd : products[0]?.id || '',
+    );
     setRevAuthor('');
     setRevRating(5);
     setRevComment('');
-    setRevCreatedAt('');
+    setRevCreatedAt(new Date().toISOString().slice(0, 10));
   };
 
   const handleSaveReviewSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const targetProductId = revProdId || products[0]?.id || '';
+    const targetProductId = revProdId || (reviewFilterProd !== 'ALL' ? reviewFilterProd : products[0]?.id) || '';
     if (!targetProductId || !revComment.trim()) return;
     setActionError('');
+    setReviewsWorkspaceError('');
     setCmsSaving(true);
+
+    const parsedDateIso = revCreatedAt.trim()
+      ? new Date(`${revCreatedAt.trim()}T12:00:00.000Z`).toISOString()
+      : new Date().toISOString();
+
+    if (supabaseReady) {
+      const res = await adminSaveManagedReview({
+        reviewId: editingReviewId || undefined,
+        productId: targetProductId,
+        author: revAuthor.trim() || 'AuraX Reader',
+        rating: Math.min(5, Math.max(1, Number(revRating) || 5)),
+        comment: revComment.trim(),
+        createdAt: parsedDateIso,
+      });
+      setCmsSaving(false);
+      if (!res.ok) {
+        setReviewsWorkspaceError(res.error || 'Failed to save review to Supabase.');
+        return;
+      }
+      const wasEditing = Boolean(editingReviewId);
+      resetReviewForm();
+      setRevSavedNotice(wasEditing ? 'Review updated in Supabase.' : 'Review added in Supabase.');
+      window.setTimeout(() => setRevSavedNotice(''), 3000);
+      await loadAdminReviewsWorkspace();
+      onReviewsChanged?.();
+      return;
+    }
+
     const res = await onSaveReview({
       id: editingReviewId || `rev-${Date.now().toString(36)}`,
       productId: targetProductId,
       author: revAuthor.trim() || 'AuraX Reader',
       rating: Math.min(5, Math.max(1, Number(revRating) || 5)),
       comment: revComment.trim(),
-      createdAt: revCreatedAt || new Date().toISOString(),
+      createdAt: parsedDateIso,
     });
     setCmsSaving(false);
     if (!res.ok) {
-      setActionError(res.error || 'Failed to save review to Supabase.');
+      setActionError(res.error || 'Failed to save review.');
       return;
     }
     const wasEditing = Boolean(editingReviewId);
     resetReviewForm();
-    setRevSavedNotice(wasEditing ? 'Review updated in Supabase.' : 'Review published to Supabase.');
+    setRevSavedNotice(wasEditing ? 'Review updated.' : 'Review published.');
     window.setTimeout(() => setRevSavedNotice(''), 3000);
   };
 
@@ -1387,7 +1540,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                 { id: 'ANALYTICS', label: 'Analytics', icon: BarChart3 },
                 { id: 'PRODUCTS', label: `Products (${products.length})`, icon: Package },
                 { id: 'INSIGHTS', label: 'Homepage Insights', icon: Sparkles },
-                { id: 'REVIEWS', label: `Reviews (${reviews.length})`, icon: Star },
+                { id: 'REVIEWS', label: `Reviews (${reviewsWorkspaceLoaded ? adminReviews.length : reviews.length})`, icon: Star },
                 { id: 'ORDERS', label: `Orders (${effectiveOrders.length})`, icon: ShoppingBag },
                 { id: 'COUPONS', label: `Coupons (${coupons.length})`, icon: Tag },
                 { id: 'MESSAGES', label: `Messages (${adminMessages.length})`, icon: Mail },
@@ -2599,7 +2752,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                       e.target.value.replace(/[^0-9]/g, ''),
                                     )
                                   }
-                                  placeholder="3"
+                                  placeholder="2"
                                   className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
                                 />
                               </div>
@@ -2618,6 +2771,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                         {
                                           id: `chap-${Date.now().toString(36)}-${prev.length}`,
                                           title,
+                                          description: '',
                                           sortOrder: prev.length,
                                         },
                                       ]);
@@ -2637,6 +2791,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                       {
                                         id: `chap-${Date.now().toString(36)}-${prev.length}`,
                                         title,
+                                        description: '',
                                         sortOrder: prev.length,
                                       },
                                     ]);
@@ -2651,68 +2806,179 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                             </div>
 
                             {chaptersDraft.length > 0 && (
-                              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                              <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
                                 {chaptersDraft.map((chap, idx) => (
                                   <div
                                     key={chap.id || idx}
-                                    className="flex items-center gap-1.5 bg-[var(--paper)] p-1.5 border border-[var(--rule-soft)]"
+                                    className="bg-[var(--paper)] p-2.5 border border-[var(--rule-soft)] space-y-2"
                                   >
-                                    <span className="lbl text-[9.5px] text-[var(--cobalt)] w-7 text-center tabular-nums">
-                                      {String(idx + 1).padStart(2, '0')}
-                                    </span>
-                                    <input
-                                      type="text"
-                                      value={chap.title}
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="lbl text-[9.5px] text-[var(--cobalt)] w-7 text-center tabular-nums">
+                                        {String(idx + 1).padStart(2, '0')}
+                                      </span>
+                                      <input
+                                        type="text"
+                                        value={chap.title}
+                                        placeholder="Chapter title"
+                                        onChange={(e) => {
+                                          const next = [...chaptersDraft];
+                                          next[idx] = { ...next[idx], title: e.target.value };
+                                          setChaptersDraft(next);
+                                        }}
+                                        className="flex-1 h-7 px-2 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={idx === 0}
+                                        onClick={() => {
+                                          if (idx === 0) return;
+                                          setChaptersDraft((prev) => {
+                                            const copy = [...prev];
+                                            [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
+                                            return copy;
+                                          });
+                                        }}
+                                        aria-label="Move chapter up"
+                                        className="box lbl disabled:opacity-40"
+                                      >
+                                        ↑
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={idx === chaptersDraft.length - 1}
+                                        onClick={() => {
+                                          if (idx === chaptersDraft.length - 1) return;
+                                          setChaptersDraft((prev) => {
+                                            const copy = [...prev];
+                                            [copy[idx + 1], copy[idx]] = [copy[idx], copy[idx + 1]];
+                                            return copy;
+                                          });
+                                        }}
+                                        aria-label="Move chapter down"
+                                        className="box lbl disabled:opacity-40"
+                                      >
+                                        ↓
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setChaptersDraft((prev) =>
+                                            prev.filter((_, i) => i !== idx),
+                                          )
+                                        }
+                                        className="box lbl text-[var(--vermilion)]"
+                                      >
+                                        Del
+                                      </button>
+                                    </div>
+
+                                    <textarea
+                                      rows={2}
+                                      value={chap.description || ''}
+                                      placeholder="Protected chapter content / summary (hidden until purchase)..."
                                       onChange={(e) => {
                                         const next = [...chaptersDraft];
-                                        next[idx] = { ...next[idx], title: e.target.value };
+                                        next[idx] = { ...next[idx], description: e.target.value };
                                         setChaptersDraft(next);
                                       }}
-                                      className="flex-1 h-7 px-2 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                                      className="w-full p-2 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
                                     />
-                                    <button
-                                      type="button"
-                                      disabled={idx === 0}
-                                      onClick={() => {
-                                        if (idx === 0) return;
-                                        setChaptersDraft((prev) => {
-                                          const copy = [...prev];
-                                          [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
-                                          return copy;
-                                        });
-                                      }}
-                                      aria-label="Move chapter up"
-                                      className="box lbl disabled:opacity-40"
-                                    >
-                                      ↑
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={idx === chaptersDraft.length - 1}
-                                      onClick={() => {
-                                        if (idx === chaptersDraft.length - 1) return;
-                                        setChaptersDraft((prev) => {
-                                          const copy = [...prev];
-                                          [copy[idx + 1], copy[idx]] = [copy[idx], copy[idx + 1]];
-                                          return copy;
-                                        });
-                                      }}
-                                      aria-label="Move chapter down"
-                                      className="box lbl disabled:opacity-40"
-                                    >
-                                      ↓
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setChaptersDraft((prev) =>
-                                          prev.filter((_, i) => i !== idx),
-                                        )
-                                      }
-                                      className="box lbl text-[var(--vermilion)]"
-                                    >
-                                      Del
-                                    </button>
+
+                                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                        <label className="inline-flex items-center gap-1.5 cursor-pointer px-2 py-1 border border-[var(--rule-soft)] bg-[var(--sheet)] lbl text-[9px] text-[var(--cobalt)] hover:border-[var(--cobalt)]">
+                                          <Upload className="w-3 h-3" />
+                                          <span>
+                                            {chapterFileUploadingId === chap.id
+                                              ? 'Uploading...'
+                                              : chap.fileName && !chap.clearFile
+                                                ? 'Replace Chapter File'
+                                                : 'Attach Chapter PDF/ZIP'}
+                                          </span>
+                                          <input
+                                            type="file"
+                                            accept=".pdf,.epub,.zip,.txt,.md,.csv,.json,.fig,.mp3,.wav,.mp4"
+                                            disabled={chapterFileUploadingId === chap.id}
+                                            className="hidden"
+                                            onChange={async (e) => {
+                                              const file = e.target.files?.[0];
+                                              e.target.value = '';
+                                              if (!file || !editingProduct) return;
+                                              setProductEditorError('');
+                                              setChapterFileUploadingId(chap.id);
+                                              const upRes = await uploadPrivateProductChapterFile(
+                                                editingProduct.id,
+                                                chap.id,
+                                                file,
+                                              );
+                                              setChapterFileUploadingId(null);
+                                              if (!upRes.ok || !upRes.bucket || !upRes.path) {
+                                                setProductEditorError(
+                                                  upRes.error || 'Failed to upload chapter file.',
+                                                );
+                                                return;
+                                              }
+                                              setChaptersDraft((prev) =>
+                                                prev.map((c, ci) =>
+                                                  ci === idx
+                                                    ? {
+                                                        ...c,
+                                                        fileName: upRes.fileName || file.name,
+                                                        mimeType: upRes.mimeType || file.type,
+                                                        fileSizeBytes: upRes.fileSizeBytes ?? file.size,
+                                                        storageBucket: upRes.bucket,
+                                                        storagePath: upRes.path,
+                                                        hasFile: true,
+                                                        clearFile: false,
+                                                      }
+                                                    : c,
+                                                ),
+                                              );
+                                            }}
+                                          />
+                                        </label>
+
+                                        {chap.fileName && !chap.clearFile ? (
+                                          <span className="text-[var(--ink)] truncate max-w-[220px]">
+                                            {chap.fileName}
+                                            {chap.fileSizeBytes
+                                              ? ` (${formatFileSizeLabel(chap.fileSizeBytes)})`
+                                              : ''}
+                                          </span>
+                                        ) : (
+                                          <span className="text-[var(--muted)]">
+                                            No chapter file attached
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      {chap.fileName && !chap.clearFile && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setChaptersDraft((prev) =>
+                                              prev.map((c, ci) =>
+                                                ci === idx
+                                                  ? {
+                                                      ...c,
+                                                      fileName: null,
+                                                      mimeType: null,
+                                                      fileSizeBytes: null,
+                                                      storageBucket: null,
+                                                      storagePath: null,
+                                                      hasFile: false,
+                                                      clearFile: true,
+                                                    }
+                                                  : c,
+                                              ),
+                                            )
+                                          }
+                                          className="underline bg-transparent border-0 text-[var(--vermilion)] cursor-pointer text-[10.5px]"
+                                        >
+                                          Clear File
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
                                 ))}
                               </div>
@@ -2761,13 +3027,13 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                               </div>
                               <div>
                                 <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
-                                  Display Rating (1.0 – 5.0)
+                                  Storefront Rating Above Cover (1.0 – 5.0)
                                 </label>
                                 <input
                                   type="text"
                                   inputMode="decimal"
                                   value={displayRatingInput}
-                                  placeholder="Default = live avg"
+                                  placeholder="Blank = no badge shown"
                                   onChange={(e) =>
                                     setDisplayRatingInput(
                                       e.target.value
@@ -2780,7 +3046,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                               </div>
                             </div>
                             <p className="text-[10.5px] text-[var(--muted)] m-0">
-                              If Visible Reviews Shown is fewer than Total Reviews, non-visible entries show a locked &ldquo;Purchase this book to unlock reviews&rdquo; notice on the storefront.
+                              If Visible Reviews Shown is fewer than Total Reviews, non-visible reviews remain server-locked on the storefront until you manually unlock them for an individual customer in Admin → Reviews.
                             </p>
                           </div>
                         </section>
@@ -2870,6 +3136,22 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                               </span>
                             )}
                           </div>
+
+                          {!deliverableLoading &&
+                            !pendingDeliverableFile &&
+                            (clearDigitalFile ||
+                              (!editingProduct.digitalFileName && !existingBinaryOnServer)) &&
+                            !editingProduct.deliverableExternalUrl?.trim() && (
+                              <div
+                                role="alert"
+                                className="p-3 bg-[var(--paper)] border border-[var(--vermilion)] text-[12px] text-[var(--vermilion)] flex items-start gap-2"
+                              >
+                                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                                <span>
+                                  No PDF/ZIP deliverable or external download URL is attached yet. Verified buyers will only see their License (.txt) until you upload the actual product file below.
+                                </span>
+                              </div>
+                            )}
 
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2">
@@ -3023,6 +3305,9 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                       const effInr = getEffectivePriceInr(p);
                       const isHidden = p.visible === false;
                       const hasToroLink = Boolean(p.toropayPaymentLink?.trim());
+                      const hasDeliverable = Boolean(
+                        p.digitalFileName?.trim() || p.deliverableExternalUrl?.trim(),
+                      );
                       return (
                         <div
                           key={p.id}
@@ -3069,15 +3354,126 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                               >
                                 {hasToroLink ? 'ToroPay Linked' : 'No Payment Link'}
                               </span>
+                              <span
+                                className={`lbl text-[9px] px-1.5 py-0.5 border ${
+                                  hasDeliverable
+                                    ? 'border-[#173A2B] text-[#173A2B] bg-transparent'
+                                    : 'border-[var(--vermilion)] text-[var(--vermilion)] bg-transparent'
+                                }`}
+                              >
+                                {hasDeliverable ? 'Deliverable Ready' : 'No PDF/ZIP Attached'}
+                              </span>
+                              {formatDisplayRating(p.displayRating) && (
+                                <span className="lbl text-[9px] px-1.5 py-0.5 border border-[#D8B66B] bg-[#171614] text-[#E7C983] inline-flex items-center gap-0.5 tabular-nums">
+                                  <Star className="w-2.5 h-2.5 fill-current text-[#D8B66B]" />
+                                  <span>{formatDisplayRating(p.displayRating)}</span>
+                                </span>
+                              )}
                             </div>
                             <div className="text-[12px] text-[var(--muted)] mt-0.5">
                               {formatInrPrice(effInr)} · {p.shortFormat}
                               {p.author ? ` · ${p.author}` : ''}
                               {p.digitalFileName ? ` · File: ${p.digitalFileName}` : ''}
                             </div>
+                            {quickRatingProductId === p.id && (
+                              <div className="mt-2 flex flex-wrap items-center gap-1.5 p-2 bg-[var(--sheet)] border border-[var(--rule-soft)]">
+                                <span className="lbl text-[9.5px] text-[var(--cobalt)]">
+                                  Rating (1.0–5.0):
+                                </span>
+                                <input
+                                  type="text"
+                                  inputMode="decimal"
+                                  value={quickRatingDraft}
+                                  placeholder="e.g. 4.8"
+                                  aria-label={`Display rating for ${p.title}`}
+                                  onChange={(e) =>
+                                    setQuickRatingDraft(
+                                      e.target.value
+                                        .replace(/[^0-9.]/g, '')
+                                        .replace(/(\..*)\./g, '$1'),
+                                    )
+                                  }
+                                  className="w-20 h-7 px-2 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12px] tabular-nums"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={cmsSaving}
+                                  onClick={async () => {
+                                    setActionError('');
+                                    const trimmed = quickRatingDraft.trim();
+                                    let nextRating: number | undefined;
+                                    if (trimmed !== '') {
+                                      const n = Number(trimmed);
+                                      if (!Number.isFinite(n) || n < 1 || n > 5) {
+                                        setActionError('Rating must be between 1.0 and 5.0.');
+                                        return;
+                                      }
+                                      nextRating = normalizeDisplayRating(n);
+                                    }
+                                    setCmsSaving(true);
+                                    const res = await onSaveProduct({ ...p, displayRating: nextRating });
+                                    setCmsSaving(false);
+                                    if (!res.ok && res.error) {
+                                      setActionError(res.error);
+                                      return;
+                                    }
+                                    setQuickRatingProductId(null);
+                                  }}
+                                  className="h-7 px-2.5 bg-[var(--cobalt)] text-white lbl text-[9px] cursor-pointer hover:bg-[var(--ink)] disabled:opacity-50"
+                                >
+                                  Save
+                                </button>
+                                {p.displayRating !== undefined && (
+                                  <button
+                                    type="button"
+                                    disabled={cmsSaving}
+                                    onClick={async () => {
+                                      setActionError('');
+                                      setCmsSaving(true);
+                                      const res = await onSaveProduct({ ...p, displayRating: undefined });
+                                      setCmsSaving(false);
+                                      if (!res.ok && res.error) {
+                                        setActionError(res.error);
+                                        return;
+                                      }
+                                      setQuickRatingProductId(null);
+                                      setQuickRatingDraft('');
+                                    }}
+                                    className="h-7 px-2 border border-[var(--rule-soft)] text-[var(--vermilion)] bg-transparent lbl text-[9px] cursor-pointer hover:border-[var(--vermilion)] disabled:opacity-50"
+                                  >
+                                    Clear
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setQuickRatingProductId(null)}
+                                  className="h-7 px-2 border border-[var(--rule-soft)] text-[var(--muted)] bg-transparent lbl text-[9px] cursor-pointer hover:text-[var(--ink)]"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            )}
                           </div>
 
                           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={cmsSaving}
+                              onClick={() => {
+                                if (quickRatingProductId === p.id) {
+                                  setQuickRatingProductId(null);
+                                } else {
+                                  setQuickRatingProductId(p.id);
+                                  setQuickRatingDraft(formatDisplayRating(p.displayRating) || '');
+                                }
+                              }}
+                              title="Edit rating shown above book cover"
+                              className="h-7 px-2 border border-[var(--rule-soft)] bg-[var(--sheet)] lbl text-[9.5px] inline-flex items-center gap-1 cursor-pointer hover:border-[#D8B66B] disabled:opacity-50"
+                            >
+                              <Star className="w-3 h-3 text-[#C19538]" />
+                              <span>{formatDisplayRating(p.displayRating) || 'Rating'}</span>
+                            </button>
+
                             <button
                               type="button"
                               disabled={cmsSaving}
@@ -3683,7 +4079,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                             </div>
                           </div>
 
-                          {/* Cashback Payout Controls if coupon applied */}
+                          {/* Test-Only Cashback Controls if coupon applied */}
                           {order.cashback && (
                             <div className="p-3 bg-[var(--sheet)] border border-[var(--cobalt)]/35 space-y-2.5">
                               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3695,8 +4091,8 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                     {formatInrExact(order.cashback.cashbackAmountInr)})
                                   </span>
                                 </span>
-                                <span className="font-mono text-[11.5px] text-[var(--ink)]">
-                                  UPI: {order.cashback.upiId}
+                                <span className="lbl text-[9px] px-1.5 py-0.5 border border-[var(--rule-soft)] text-[var(--muted)]">
+                                  Test Mode Only
                                 </span>
                               </div>
                               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -3732,7 +4128,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                       [order.id]: e.target.value,
                                     }))
                                   }
-                                  placeholder="UPI / UTR payout reference"
+                                  placeholder="Test cashback reference"
                                   className="h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12px]"
                                 />
                                 <div className="flex gap-1.5">
@@ -3749,7 +4145,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                         [order.id]: e.target.value,
                                       }))
                                     }
-                                    placeholder="Payout note"
+                                    placeholder="Test note"
                                     className="flex-1 min-w-0 h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12px]"
                                   />
                                   <button
@@ -4303,149 +4699,470 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
               </form>
             )}
 
-            {/* 5b. PRODUCT REVIEWS MANAGER */}
-            {activeTab === 'REVIEWS' && (
-              <div className="space-y-6">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="lbl text-[var(--cobalt)]">Customer Feedback Control</div>
-                    <h3 className="font-serif-editorial text-2xl m-0">
-                      Product Reviews ({reviews.length})
-                    </h3>
-                  </div>
+            {/* 5b. PRODUCT REVIEWS & INDIVIDUAL CUSTOMER UNLOCKS */}
+            {activeTab === 'REVIEWS' && (() => {
+              const reviewRowsSource = supabaseReady
+                ? adminReviews
+                : reviews.map((r, i) => ({
+                    id: r.id,
+                    productId: r.productId,
+                    customerId: r.customerId || null,
+                    author: r.author,
+                    rating: r.rating,
+                    comment: r.comment,
+                    isAdminCurated: Boolean(r.isAdminCurated),
+                    sortOrder: i,
+                    createdAt: r.createdAt,
+                  }));
 
-                  <select
-                    value={reviewFilterProd}
-                    onChange={(e) => setReviewFilterProd(e.target.value)}
-                    aria-label="Filter reviews by product"
-                    className="h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] lbl text-[var(--ink)]"
-                  >
-                    <option value="ALL">All Products ({reviews.length})</option>
-                    {products.map((p) => {
-                      const countForProd = reviews.filter((r) => r.productId === p.id).length;
-                      return (
-                        <option key={p.id} value={p.id}>
-                          {p.title} ({countForProd})
-                        </option>
-                      );
-                    })}
-                  </select>
-                </div>
+              const filteredReviewRows = reviewRowsSource
+                .filter((r) => reviewFilterProd === 'ALL' || r.productId === reviewFilterProd)
+                .sort((a, b) => {
+                  if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+                  return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+                });
 
-                {/* Add / Edit Review Form */}
-                <form
-                  onSubmit={handleSaveReviewSubmit}
-                  className="p-5 bg-[var(--paper)] border border-[var(--rule)] space-y-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="lbl text-[var(--cobalt)]">
-                      {editingReviewId ? 'Edit Product Review' : 'Add Product Review'}
-                    </div>
-                    {revSavedNotice && (
-                      <span className="lbl text-[10px] text-[var(--cobalt)]">{revSavedNotice}</span>
-                    )}
-                  </div>
+              const selectedProdObj =
+                reviewFilterProd !== 'ALL'
+                  ? products.find((p) => p.id === reviewFilterProd) || null
+                  : null;
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              const unlockableCustomers = effectiveCustomers.filter((c) => {
+                if (!c.userId) return false;
+                const q = unlockCustomerSearch.trim().toLowerCase();
+                if (!q) return true;
+                return (
+                  c.name.toLowerCase().includes(q) ||
+                  c.email.toLowerCase().includes(q) ||
+                  c.userId.toLowerCase().includes(q)
+                );
+              });
+
+              return (
+                <div className="space-y-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                        Product
-                      </label>
+                      <div className="lbl text-[var(--cobalt)]">
+                        Admin Curated Reviews &amp; Access Control
+                      </div>
+                      <h3 className="font-serif-editorial text-2xl m-0">
+                        Product Reviews ({reviewRowsSource.length})
+                      </h3>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {supabaseReady && (
+                        <button
+                          type="button"
+                          disabled={reviewsWorkspaceLoading}
+                          onClick={() => void loadAdminReviewsWorkspace()}
+                          className="box lbl"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 mr-1 ${reviewsWorkspaceLoading ? 'animate-spin' : ''}`}
+                          />
+                          Refresh
+                        </button>
+                      )}
                       <select
-                        value={revProdId || products[0]?.id || ''}
-                        onChange={(e) => setRevProdId(e.target.value)}
-                        className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
+                        value={reviewFilterProd}
+                        onChange={(e) => {
+                          const nextProd = e.target.value;
+                          setReviewFilterProd(nextProd);
+                          if (nextProd !== 'ALL' && !editingReviewId) {
+                            setRevProdId(nextProd);
+                          }
+                        }}
+                        aria-label="Filter reviews by product"
+                        className="h-9 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] lbl text-[var(--ink)]"
                       >
-                        {products.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.title}
-                          </option>
-                        ))}
+                        <option value="ALL">All Products ({reviewRowsSource.length})</option>
+                        {products.map((p) => {
+                          const countForProd = reviewRowsSource.filter(
+                            (r) => r.productId === p.id,
+                          ).length;
+                          return (
+                            <option key={p.id} value={p.id}>
+                              {p.title} ({countForProd})
+                            </option>
+                          );
+                        })}
                       </select>
                     </div>
+                  </div>
+
+                  {reviewsWorkspaceError && (
+                    <div
+                      role="alert"
+                      className="p-3 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12.5px] text-[var(--vermilion)]"
+                    >
+                      {reviewsWorkspaceError}
+                    </div>
+                  )}
+
+                  {/* Per-Product Visibility Limit & Customer Review Unlock Manager */}
+                  {supabaseReady && selectedProdObj && (
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                      {/* Visibility Settings */}
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          setReviewsWorkspaceError('');
+                          setSettingsNotice('');
+                          const visCount =
+                            settingsVisibleCountDraft.trim() === ''
+                              ? null
+                              : Math.min(
+                                  10000,
+                                  Math.max(0, Math.round(Number(settingsVisibleCountDraft))),
+                                );
+                          const dispTotal =
+                            settingsDisplayTotalDraft.trim() === ''
+                              ? null
+                              : Math.max(0, Math.round(Number(settingsDisplayTotalDraft)));
+                          const dispRating =
+                            settingsDisplayRatingDraft.trim() === ''
+                              ? null
+                              : Math.min(
+                                  5,
+                                  Math.max(
+                                    1,
+                                    Math.round(Number(settingsDisplayRatingDraft) * 10) / 10,
+                                  ),
+                                );
+                          setSettingsBusy(true);
+                          const res = await adminSaveReviewVisibilitySettings({
+                            productId: selectedProdObj.id,
+                            visibleReviewCount: visCount,
+                            displayReviewCount: dispTotal,
+                            displayRating: dispRating,
+                          });
+                          if (!res.ok) {
+                            setSettingsBusy(false);
+                            setReviewsWorkspaceError(
+                              res.error || 'Failed to save review visibility settings.',
+                            );
+                            return;
+                          }
+                          await onSaveProduct({
+                            ...selectedProdObj,
+                            visibleReviewCount: visCount ?? undefined,
+                            displayReviewCount: dispTotal ?? undefined,
+                            displayRating: dispRating ?? undefined,
+                          });
+                          setSettingsBusy(false);
+                          setSettingsNotice('Visibility settings saved.');
+                          window.setTimeout(() => setSettingsNotice(''), 3000);
+                          await loadAdminReviewsWorkspace();
+                          onReviewsChanged?.();
+                        }}
+                        className="p-4 bg-[var(--paper)] border border-[var(--rule)] space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="lbl text-[var(--cobalt)]">
+                            Visibility Settings · {selectedProdObj.title}
+                          </div>
+                          {settingsNotice && (
+                            <span className="lbl text-[9.5px] text-[var(--cobalt)]">
+                              {settingsNotice}
+                            </span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              Public Visible Count
+                            </label>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              value={settingsVisibleCountDraft}
+                              placeholder="Blank = all"
+                              onChange={(e) =>
+                                setSettingsVisibleCountDraft(
+                                  e.target.value.replace(/[^0-9]/g, ''),
+                                )
+                              }
+                              className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
+                            />
+                          </div>
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              Display Total Count
+                            </label>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              value={settingsDisplayTotalDraft}
+                              placeholder="Auto"
+                              onChange={(e) =>
+                                setSettingsDisplayTotalDraft(
+                                  e.target.value.replace(/[^0-9]/g, ''),
+                                )
+                              }
+                              className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
+                            />
+                          </div>
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              Display Rating
+                            </label>
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              value={settingsDisplayRatingDraft}
+                              placeholder="1.0 - 5.0"
+                              onChange={(e) =>
+                                setSettingsDisplayRatingDraft(
+                                  e.target.value
+                                    .replace(/[^0-9.]/g, '')
+                                    .replace(/(\..*)\./g, '$1'),
+                                )
+                              }
+                              className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
+                            />
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-[var(--muted)] m-0 leading-relaxed">
+                          Public storefront receives only the first N reviews; locked reviews stay hidden on the server until manually unlocked for a specific customer.
+                        </p>
+                        <button
+                          type="submit"
+                          disabled={settingsBusy}
+                          className="h-8 px-4 bg-[var(--cobalt)] text-white lbl text-[9.5px] border-0 cursor-pointer hover:bg-[var(--ink)] disabled:opacity-60"
+                        >
+                          {settingsBusy ? 'Saving...' : 'Save Visibility Settings'}
+                        </button>
+                      </form>
+
+                      {/* Individual Customer Review Unlocks */}
+                      <div className="p-4 bg-[var(--paper)] border border-[var(--rule)] space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="lbl text-[var(--cobalt)]">
+                            Customer Review Unlocks (Manual Only)
+                          </div>
+                          <span className="lbl text-[9px] text-[var(--muted)]">
+                            {
+                              adminReviewUnlocks.filter(
+                                (u) => u.productId === selectedProdObj.id && u.unlocked,
+                              ).length
+                            }{' '}
+                            unlocked
+                          </span>
+                        </div>
+                        <input
+                          type="text"
+                          value={unlockCustomerSearch}
+                          onChange={(e) => setUnlockCustomerSearch(e.target.value)}
+                          placeholder="Filter registered customers by name or email..."
+                          className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                        />
+                        <div className="max-h-40 overflow-y-auto divide-y divide-[var(--rule-soft)] border border-[var(--rule-soft)] bg-[var(--sheet)]">
+                          {unlockableCustomers.length === 0 ? (
+                            <div className="p-3 text-[12px] text-[var(--muted)]">
+                              No verified customer profiles found.
+                            </div>
+                          ) : (
+                            unlockableCustomers.map((cust) => {
+                              const cid = cust.userId!;
+                              const isUnlocked = adminReviewUnlocks.some(
+                                (u) =>
+                                  u.customerId === cid &&
+                                  u.productId === selectedProdObj.id &&
+                                  u.unlocked,
+                              );
+                              const busyKey = `${cid}:${selectedProdObj.id}`;
+                              return (
+                                <div
+                                  key={cid}
+                                  className="px-3 py-2 flex items-center justify-between gap-2 text-[12px]"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="font-medium truncate">{cust.name}</div>
+                                    <div className="text-[11px] text-[var(--muted)] truncate">
+                                      {cust.email}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={unlockBusyKey === busyKey}
+                                    onClick={async () => {
+                                      setReviewsWorkspaceError('');
+                                      setUnlockBusyKey(busyKey);
+                                      const res = await adminSetCustomerReviewUnlock({
+                                        customerId: cid,
+                                        productId: selectedProdObj.id,
+                                        unlocked: !isUnlocked,
+                                      });
+                                      setUnlockBusyKey(null);
+                                      if (!res.ok) {
+                                        setReviewsWorkspaceError(
+                                          res.error || 'Failed to toggle review unlock.',
+                                        );
+                                        return;
+                                      }
+                                      await loadAdminReviewsWorkspace();
+                                      onReviewsChanged?.();
+                                    }}
+                                    className={`h-7 px-2.5 lbl text-[9px] border cursor-pointer shrink-0 disabled:opacity-50 ${
+                                      isUnlocked
+                                        ? 'border-[#173A2B] bg-[#173A2B] text-[#E9F7EF]'
+                                        : 'border-[var(--rule)] bg-[var(--paper)] text-[var(--ink)] hover:border-[var(--cobalt)]'
+                                    }`}
+                                  >
+                                    {unlockBusyKey === busyKey
+                                      ? '...'
+                                      : isUnlocked
+                                        ? 'Unlocked · Lock'
+                                        : 'Locked · Unlock'}
+                                  </button>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {supabaseReady && !selectedProdObj && (
+                    <div className="p-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px] text-[var(--muted)]">
+                      Select a specific product above to configure public visible review count, reorder reviews, or unlock locked reviews for individual customers.
+                    </div>
+                  )}
+
+                  {/* Add / Edit Review Form */}
+                  <form
+                    onSubmit={handleSaveReviewSubmit}
+                    className="p-5 bg-[var(--paper)] border border-[var(--rule)] space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="lbl text-[var(--cobalt)]">
+                        {editingReviewId ? 'Edit Product Review' : 'Add Product Review'}
+                      </div>
+                      {revSavedNotice && (
+                        <span className="lbl text-[10px] text-[var(--cobalt)]">
+                          {revSavedNotice}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                          Product
+                        </label>
+                        <select
+                          value={revProdId || products[0]?.id || ''}
+                          onChange={(e) => setRevProdId(e.target.value)}
+                          className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
+                        >
+                          {products.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.title}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                          Reviewer Display Name
+                        </label>
+                        <input
+                          type="text"
+                          value={revAuthor}
+                          onChange={(e) => setRevAuthor(e.target.value)}
+                          placeholder="Reviewer name"
+                          className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                          Review Date
+                        </label>
+                        <input
+                          type="date"
+                          value={revCreatedAt}
+                          onChange={(e) => setRevCreatedAt(e.target.value)}
+                          className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span className="lbl text-[10px] text-[var(--muted)]">Star Rating</span>
+                      <div className="flex items-center gap-1">
+                        {[1, 2, 3, 4, 5].map((starVal) => {
+                          const activeStar = starVal <= revRating;
+                          return (
+                            <button
+                              key={starVal}
+                              type="button"
+                              onClick={() => setRevRating(starVal)}
+                              aria-label={`Set rating to ${starVal} stars`}
+                              className={`p-1 bg-transparent border-0 cursor-pointer ${
+                                activeStar
+                                  ? 'text-[var(--cobalt)]'
+                                  : 'text-[var(--muted)] opacity-40'
+                              }`}
+                            >
+                              <Star className={`w-4 h-4 ${activeStar ? 'fill-current' : ''}`} />
+                            </button>
+                          );
+                        })}
+                        <span className="lbl text-[10px] text-[var(--ink)] ml-1 tabular-nums">
+                          {revRating} / 5
+                        </span>
+                      </div>
+                    </div>
 
                     <div>
                       <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                        Reviewer Name
+                        Review Comment
                       </label>
-                      <input
-                        type="text"
-                        value={revAuthor}
-                        onChange={(e) => setRevAuthor(e.target.value)}
-                        placeholder="Reviewer name"
-                        className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
+                      <textarea
+                        required
+                        rows={3}
+                        value={revComment}
+                        onChange={(e) => setRevComment(e.target.value)}
+                        placeholder="Review comment..."
+                        className="w-full p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
                       />
                     </div>
-                  </div>
 
-                  <div className="flex flex-wrap items-center gap-3">
-                    <span className="lbl text-[10px] text-[var(--muted)]">Star Rating</span>
-                    <div className="flex items-center gap-1">
-                      {[1, 2, 3, 4, 5].map((starVal) => {
-                        const activeStar = starVal <= revRating;
-                        return (
-                          <button
-                            key={starVal}
-                            type="button"
-                            onClick={() => setRevRating(starVal)}
-                            aria-label={`Set rating to ${starVal} stars`}
-                            className={`p-1 bg-transparent border-0 cursor-pointer ${
-                              activeStar ? 'text-[var(--cobalt)]' : 'text-[var(--muted)] opacity-40'
-                            }`}
-                          >
-                            <Star className={`w-4 h-4 ${activeStar ? 'fill-current' : ''}`} />
-                          </button>
-                        );
-                      })}
-                      <span className="lbl text-[10px] text-[var(--ink)] ml-1 tabular-nums">
-                        {revRating} / 5
-                      </span>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                      Review Comment
-                    </label>
-                    <textarea
-                      required
-                      rows={3}
-                      value={revComment}
-                      onChange={(e) => setRevComment(e.target.value)}
-                      placeholder="Review comment..."
-                      className="w-full p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="submit"
-                      disabled={cmsSaving}
-                      className="h-9 px-5 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)] disabled:opacity-60 disabled:cursor-not-allowed"
-                    >
-                      {cmsSaving ? 'Saving...' : editingReviewId ? 'Update Review' : 'Add Review'}
-                    </button>
-                    {editingReviewId && (
-                      <button type="button" onClick={resetReviewForm} className="box lbl">
-                        Cancel
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="submit"
+                        disabled={cmsSaving}
+                        className="h-9 px-5 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)] disabled:opacity-60 disabled:cursor-not-allowed"
+                      >
+                        {cmsSaving
+                          ? 'Saving...'
+                          : editingReviewId
+                            ? 'Update Review'
+                            : 'Add Review'}
                       </button>
-                    )}
-                  </div>
-                </form>
-
-                {/* Reviews List */}
-                <div className="divide-y divide-[var(--rule-soft)] border border-[var(--rule-soft)] bg-[var(--paper)]">
-                  {reviews.filter((r) => reviewFilterProd === 'ALL' || r.productId === reviewFilterProd)
-                    .length === 0 ? (
-                    <div className="p-6 text-center text-[13px] text-[var(--muted)]">
-                      No reviews found for this selection.
+                      {editingReviewId && (
+                        <button type="button" onClick={resetReviewForm} className="box lbl">
+                          Cancel
+                        </button>
+                      )}
                     </div>
-                  ) : (
-                    reviews
-                      .filter((r) => reviewFilterProd === 'ALL' || r.productId === reviewFilterProd)
-                      .map((rev) => {
+                  </form>
+
+                  {/* Reviews List */}
+                  <div className="divide-y divide-[var(--rule-soft)] border border-[var(--rule-soft)] bg-[var(--paper)]">
+                    {filteredReviewRows.length === 0 ? (
+                      <div className="p-6 text-center text-[13px] text-[var(--muted)]">
+                        No reviews found for this selection.
+                      </div>
+                    ) : (
+                      filteredReviewRows.map((rev, idx) => {
                         const prodTitle =
                           products.find((p) => p.id === rev.productId)?.title || rev.productId;
+                        const canReorder = supabaseReady && reviewFilterProd !== 'ALL';
                         return (
                           <div
                             key={rev.id}
@@ -4457,17 +5174,20 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                   {prodTitle}
                                 </span>
                                 <span className="inline-flex items-center gap-0.5 text-[var(--cobalt)]">
-                                  {Array.from({ length: 5 }, (_, idx) => (
+                                  {Array.from({ length: 5 }, (_, sIdx) => (
                                     <Star
-                                      key={idx}
+                                      key={sIdx}
                                       className={`w-3 h-3 ${
-                                        idx < rev.rating ? 'fill-current' : 'opacity-25'
+                                        sIdx < rev.rating ? 'fill-current' : 'opacity-25'
                                       }`}
                                     />
                                   ))}
                                 </span>
                                 <span className="lbl text-[9.5px] text-[var(--ink)]">
                                   {rev.author}
+                                </span>
+                                <span className="lbl text-[8.5px] px-1.5 py-0.5 border border-[var(--rule-soft)] text-[var(--muted)]">
+                                  {rev.isAdminCurated ? 'Curated' : 'Customer'}
                                 </span>
                                 <span className="lbl text-[9px] text-[var(--muted)]">
                                   {new Date(rev.createdAt).toLocaleDateString()}
@@ -4479,6 +5199,62 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                             </div>
 
                             <div className="flex items-center gap-1.5 shrink-0">
+                              {canReorder && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={idx === 0 || cmsSaving}
+                                    onClick={async () => {
+                                      if (idx === 0) return;
+                                      const ids = filteredReviewRows.map((r) => r.id);
+                                      [ids[idx - 1], ids[idx]] = [ids[idx], ids[idx - 1]];
+                                      setReviewsWorkspaceError('');
+                                      const res = await adminReorderManagedReviews(
+                                        reviewFilterProd,
+                                        ids,
+                                      );
+                                      if (!res.ok) {
+                                        setReviewsWorkspaceError(
+                                          res.error || 'Failed to reorder reviews.',
+                                        );
+                                        return;
+                                      }
+                                      await loadAdminReviewsWorkspace();
+                                      onReviewsChanged?.();
+                                    }}
+                                    aria-label="Move review up"
+                                    className="box lbl disabled:opacity-40"
+                                  >
+                                    ↑
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={idx === filteredReviewRows.length - 1 || cmsSaving}
+                                    onClick={async () => {
+                                      if (idx === filteredReviewRows.length - 1) return;
+                                      const ids = filteredReviewRows.map((r) => r.id);
+                                      [ids[idx + 1], ids[idx]] = [ids[idx], ids[idx + 1]];
+                                      setReviewsWorkspaceError('');
+                                      const res = await adminReorderManagedReviews(
+                                        reviewFilterProd,
+                                        ids,
+                                      );
+                                      if (!res.ok) {
+                                        setReviewsWorkspaceError(
+                                          res.error || 'Failed to reorder reviews.',
+                                        );
+                                        return;
+                                      }
+                                      await loadAdminReviewsWorkspace();
+                                      onReviewsChanged?.();
+                                    }}
+                                    aria-label="Move review down"
+                                    className="box lbl disabled:opacity-40"
+                                  >
+                                    ↓
+                                  </button>
+                                </>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => {
@@ -4487,7 +5263,9 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                   setRevAuthor(rev.author);
                                   setRevRating(rev.rating);
                                   setRevComment(rev.comment);
-                                  setRevCreatedAt(rev.createdAt);
+                                  setRevCreatedAt(
+                                    rev.createdAt ? rev.createdAt.slice(0, 10) : '',
+                                  );
                                 }}
                                 className="box lbl"
                               >
@@ -4498,9 +5276,22 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                 disabled={cmsSaving}
                                 onClick={async () => {
                                   setActionError('');
+                                  setReviewsWorkspaceError('');
                                   if (editingReviewId === rev.id) resetReviewForm();
-                                  const res = await onDeleteReview(rev.id);
-                                  if (!res.ok && res.error) setActionError(res.error);
+                                  if (supabaseReady) {
+                                    const res = await adminDeleteManagedReview(rev.id);
+                                    if (!res.ok) {
+                                      setReviewsWorkspaceError(
+                                        res.error || 'Failed to delete review.',
+                                      );
+                                      return;
+                                    }
+                                    await loadAdminReviewsWorkspace();
+                                    onReviewsChanged?.();
+                                  } else {
+                                    const res = await onDeleteReview(rev.id);
+                                    if (!res.ok && res.error) setActionError(res.error);
+                                  }
                                 }}
                                 className="box lbl text-[var(--vermilion)]"
                               >
@@ -4510,25 +5301,214 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                           </div>
                         );
                       })
-                  )}
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
-            {/* 6. FAQS & SUPPORT TICKETS */}
+            {/* 6. FAQS & DIRECT ASSISTANCE ADMIN INBOX */}
             {activeTab === 'SUPPORT' && (
               <div className="space-y-8">
-                {/* Support Tickets */}
+                {/* Direct Assistance Inbox (Supabase support_requests) */}
                 <div className="space-y-3">
-                  <div className="lbl text-[var(--vermilion)]">
-                    Customer Support Tickets ({supportTickets.length})
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="lbl text-[var(--vermilion)]">
+                        Direct Assistance Inbox ({supportRequestsList.length})
+                      </div>
+                      <p className="text-[12px] text-[var(--muted)] m-0 mt-0.5">
+                        Customer submissions from Help &amp; Support persist here. Replies appear in the signed-in customer&apos;s Vault Inbox.
+                      </p>
+                    </div>
+                    {supabaseReady && (
+                      <button
+                        type="button"
+                        disabled={supportRequestsLoading}
+                        onClick={() => void loadAdminSupportRequests()}
+                        className="box lbl"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 mr-1 ${supportRequestsLoading ? 'animate-spin' : ''}`}
+                        />
+                        Refresh
+                      </button>
+                    )}
                   </div>
-                  {supportTickets.length === 0 ? (
+
+                  {supportRequestsError && (
+                    <div
+                      role="alert"
+                      className="p-3 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12.5px] text-[var(--vermilion)]"
+                    >
+                      {supportRequestsError}
+                    </div>
+                  )}
+
+                  {supportNotice && (
+                    <div className="p-3 bg-[var(--paper)] border border-[var(--cobalt)] text-[12.5px] text-[var(--cobalt)]">
+                      {supportNotice}
+                    </div>
+                  )}
+
+                  {supportRequestsLoading && !supportRequestsLoaded ? (
                     <p className="text-[13px] text-[var(--muted)]">
-                      No support requests submitted yet.
+                      Loading Direct Assistance requests...
+                    </p>
+                  ) : supportRequestsList.length === 0 ? (
+                    <p className="text-[13px] text-[var(--muted)]">
+                      No Direct Assistance requests submitted yet.
                     </p>
                   ) : (
                     <div className="space-y-3">
+                      {supportRequestsList.map((sr) => {
+                        const statusColor =
+                          sr.status === 'resolved'
+                            ? 'border-[#173A2B] text-[#173A2B]'
+                            : sr.status === 'in_progress'
+                              ? 'border-[var(--cobalt)] text-[var(--cobalt)]'
+                              : 'border-[var(--vermilion)] text-[var(--vermilion)]';
+                        return (
+                          <div
+                            key={sr.id}
+                            className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-3"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div className="space-y-1 min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="lbl text-[var(--cobalt)]">{sr.ticketCode}</span>
+                                  <span className={`lbl text-[9px] px-1.5 py-0.5 border ${statusColor}`}>
+                                    {sr.status === 'in_progress' ? 'In Progress' : sr.status}
+                                  </span>
+                                  <span className="lbl text-[9px] px-1.5 py-0.5 border border-[var(--rule-soft)] text-[var(--muted)]">
+                                    {sr.customerId ? 'Verified Account' : 'Guest'}
+                                  </span>
+                                  <span className="lbl text-[9px] text-[var(--muted)]">
+                                    {sr.topic}
+                                  </span>
+                                  <span className="lbl text-[9px] text-[var(--muted)]">
+                                    {new Date(sr.createdAt).toLocaleString()}
+                                  </span>
+                                </div>
+                                <div className="text-[13.5px] font-medium">
+                                  {sr.requesterName} ·{' '}
+                                  <span className="text-[var(--muted)] font-normal">
+                                    {sr.requesterEmail}
+                                  </span>
+                                </div>
+                                <p className="text-[13px] text-[var(--ink)] m-0 leading-relaxed whitespace-pre-wrap">
+                                  {sr.message}
+                                </p>
+                              </div>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <select
+                                  value={sr.status}
+                                  disabled={supportStatusBusyId === sr.id}
+                                  aria-label={`Status for ${sr.ticketCode}`}
+                                  onChange={async (e) => {
+                                    const nextStatus = e.target.value as
+                                      | 'open'
+                                      | 'in_progress'
+                                      | 'resolved';
+                                    setSupportRequestsError('');
+                                    setSupportStatusBusyId(sr.id);
+                                    const res = await adminUpdateSupportRequestStatus({
+                                      requestId: sr.id,
+                                      supportStatus: nextStatus,
+                                    });
+                                    setSupportStatusBusyId(null);
+                                    if (!res.ok) {
+                                      setSupportRequestsError(
+                                        res.error || 'Failed to update status.',
+                                      );
+                                      return;
+                                    }
+                                    await loadAdminSupportRequests();
+                                  }}
+                                  className="h-8 px-2 bg-[var(--sheet)] border border-[var(--rule-soft)] lbl text-[9.5px]"
+                                >
+                                  <option value="open">Open</option>
+                                  <option value="in_progress">In Progress</option>
+                                  <option value="resolved">Resolved</option>
+                                </select>
+                              </div>
+                            </div>
+
+                            {/* Admin Reply Composer */}
+                            <div className="pt-2.5 border-t border-[var(--rule-soft)] space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="lbl text-[9.5px] text-[var(--cobalt)]">
+                                  {sr.adminReply ? 'Admin Reply' : 'Compose Admin Reply'}
+                                </span>
+                                {sr.adminReply && (
+                                  <span className="lbl text-[9px] text-[var(--muted)]">
+                                    {sr.customerReadAt
+                                      ? `Customer Read (${new Date(sr.customerReadAt).toLocaleDateString()})`
+                                      : 'Unread by Customer'}
+                                  </span>
+                                )}
+                              </div>
+                              <textarea
+                                rows={2}
+                                value={supportReplyDrafts[sr.id] ?? ''}
+                                onChange={(e) =>
+                                  setSupportReplyDrafts((prev) => ({
+                                    ...prev,
+                                    [sr.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="Write a response visible to this customer in their Vault Inbox..."
+                                className="w-full p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px]"
+                              />
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={
+                                    supportReplyBusyId === sr.id ||
+                                    !(supportReplyDrafts[sr.id] || '').trim()
+                                  }
+                                  onClick={async () => {
+                                    const replyText = (supportReplyDrafts[sr.id] || '').trim();
+                                    if (!replyText) return;
+                                    setSupportRequestsError('');
+                                    setSupportNotice('');
+                                    setSupportReplyBusyId(sr.id);
+                                    const res = await adminReplySupportRequest({
+                                      requestId: sr.id,
+                                      adminReply: replyText,
+                                      supportStatus:
+                                        sr.status === 'open' ? 'resolved' : sr.status,
+                                    });
+                                    setSupportReplyBusyId(null);
+                                    if (!res.ok) {
+                                      setSupportRequestsError(
+                                        res.error || 'Failed to send reply.',
+                                      );
+                                      return;
+                                    }
+                                    setSupportNotice(`Reply saved for ${sr.ticketCode}.`);
+                                    window.setTimeout(() => setSupportNotice(''), 3000);
+                                    await loadAdminSupportRequests();
+                                  }}
+                                  className="h-8 px-4 bg-[var(--cobalt)] text-white lbl text-[9.5px] border-0 cursor-pointer hover:bg-[var(--ink)] disabled:opacity-50"
+                                >
+                                  {supportReplyBusyId === sr.id
+                                    ? 'Sending...'
+                                    : sr.adminReply
+                                      ? 'Update Reply'
+                                      : 'Send Reply & Resolve'}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {!supabaseReady && supportTickets.length > 0 && (
+                    <div className="space-y-3 pt-2">
                       {supportTickets.map((t) => (
                         <div
                           key={t.id}
@@ -4651,12 +5631,12 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
               <div className="space-y-6">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <div className="lbl text-[var(--cobalt)]">Post-Purchase UPI Cashback</div>
+                    <div className="lbl text-[var(--cobalt)]">Test-Only Cashback Coupons</div>
                     <h3 className="font-serif-editorial text-2xl m-0">
                       Cashback Coupons ({coupons.length})
                     </h3>
                     <p className="text-[12px] text-[var(--muted)] m-0 mt-0.5">
-                      Customers pay the full ToroPay checkout total; cashback % is recorded cleanly for manual UPI payout after verification.
+                      Customers pay the full ToroPay checkout total; redemptions and cashback amounts are logged in test mode only (no UPI details collected, no real payouts initiated).
                     </p>
                   </div>
                   <button
@@ -4774,7 +5754,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                         type="text"
                         value={couponDescInput}
                         onChange={(e) => setCouponDescInput(e.target.value)}
-                        placeholder="Launch UPI cashback offer"
+                        placeholder="Test cashback promo description"
                         className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
                       />
                     </div>
@@ -4953,7 +5933,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                               </span>
                             </div>
                             <div className="text-[var(--muted)]">
-                              Customer UPI: <span className="font-mono text-[var(--ink)]">{r.upiId}</span>
+                              Test Mode · Paid ₹{Math.round(r.paidAmountInr).toLocaleString('en-IN')}
                               {r.payoutReference ? ` · Ref: ${r.payoutReference}` : ''}
                             </div>
                           </div>
@@ -5064,7 +6044,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                       required
                       value={msgSubject}
                       onChange={(e) => setMsgSubject(e.target.value)}
-                      placeholder="e.g. Cashback sent to your UPI or Bonus Edition access"
+                      placeholder="e.g. Order update or Bonus Edition access"
                       className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
                     />
                   </div>

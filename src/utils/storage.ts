@@ -68,7 +68,7 @@ export interface OrderCashbackSummary {
   id: string;
   couponId: string;
   couponCode: string;
-  upiId: string;
+  upiId?: string;
   paidAmountInr: number;
   cashbackPercent: number;
   cashbackAmountInr: number;
@@ -289,62 +289,90 @@ export function generateOrderId(): string {
   return `ORD-${num}`;
 }
 
-export async function downloadEditionBundle(
+export async function triggerSignedOrBinaryDownload(
+  url: string,
+  fileName: string,
+): Promise<boolean> {
+  if (!url) return false;
+  if (url.startsWith('data:')) {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    return true;
+  }
+
+  try {
+    const response = await fetch(url);
+    if (!response.ok) {
+      return false;
+    }
+    const assetBlob = await response.blob();
+    if (!assetBlob || assetBlob.size === 0) {
+      return false;
+    }
+    const objectUrl = URL.createObjectURL(assetBlob);
+    const fileLink = document.createElement('a');
+    fileLink.href = objectUrl;
+    fileLink.download = fileName;
+    document.body.appendChild(fileLink);
+    fileLink.click();
+    document.body.removeChild(fileLink);
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+    return true;
+  } catch {
+    // Only fall back to direct browser download on CORS/network fetch exception, never HTTP 4xx/5xx
+    const directLink = document.createElement('a');
+    directLink.href = url;
+    directLink.download = fileName;
+    directLink.rel = 'noopener noreferrer';
+    document.body.appendChild(directLink);
+    directLink.click();
+    document.body.removeChild(directLink);
+    return true;
+  }
+}
+
+export async function downloadPrimaryDeliverableFile(
   edition: OwnedEdition,
   product?: Product,
-  customerName?: string,
   protectedAsset?: {
     signedDownloadUrl?: string | null;
     fileName?: string | null;
   },
-): Promise<void> {
-  let triggeredPrimaryAsset = false;
+): Promise<{ downloaded: boolean; fileName: string }> {
   const resolvedFileName =
     protectedAsset?.fileName || product?.digitalFileName || `${edition.productId}-edition`;
 
-  // 1. Preferred: private Supabase Storage short-lived signed URL
   if (protectedAsset?.signedDownloadUrl) {
-    triggeredPrimaryAsset = true;
-    try {
-      const response = await fetch(protectedAsset.signedDownloadUrl);
-      if (response.ok) {
-        const assetBlob = await response.blob();
-        const objectUrl = URL.createObjectURL(assetBlob);
-        const fileLink = document.createElement('a');
-        fileLink.href = objectUrl;
-        fileLink.download = resolvedFileName;
-        document.body.appendChild(fileLink);
-        fileLink.click();
-        document.body.removeChild(fileLink);
-        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
-      } else {
-        const directLink = document.createElement('a');
-        directLink.href = protectedAsset.signedDownloadUrl;
-        directLink.download = resolvedFileName;
-        directLink.rel = 'noopener noreferrer';
-        document.body.appendChild(directLink);
-        directLink.click();
-        document.body.removeChild(directLink);
-      }
-    } catch {
-      const directLink = document.createElement('a');
-      directLink.href = protectedAsset.signedDownloadUrl;
-      directLink.download = resolvedFileName;
-      directLink.rel = 'noopener noreferrer';
-      document.body.appendChild(directLink);
-      directLink.click();
-      document.body.removeChild(directLink);
-    }
-  } else if (product?.digitalFileDataUrl && product.digitalFileName) {
-    // 2. Legacy Base64 deliverable fallback
-    triggeredPrimaryAsset = true;
-    const fileLink = document.createElement('a');
-    fileLink.href = product.digitalFileDataUrl;
-    fileLink.download = product.digitalFileName;
-    document.body.appendChild(fileLink);
-    fileLink.click();
-    document.body.removeChild(fileLink);
+    const ok = await triggerSignedOrBinaryDownload(
+      protectedAsset.signedDownloadUrl,
+      resolvedFileName,
+    );
+    return { downloaded: ok, fileName: resolvedFileName };
   }
+
+  if (product?.digitalFileDataUrl && product.digitalFileName) {
+    const ok = await triggerSignedOrBinaryDownload(
+      product.digitalFileDataUrl,
+      product.digitalFileName,
+    );
+    return { downloaded: ok, fileName: product.digitalFileName };
+  }
+
+  return { downloaded: false, fileName: resolvedFileName };
+}
+
+export function downloadEditionLicenseFile(
+  edition: OwnedEdition,
+  product?: Product,
+  customerName?: string,
+  attachedFileName?: string | null,
+): void {
+  const resolvedFileName =
+    attachedFileName || product?.digitalFileName || undefined;
 
   const lines = [
     '====================================================',
@@ -364,9 +392,7 @@ export async function downloadEditionBundle(
     'INCLUDED DELIVERABLES',
     '----------------------------------------------------',
     product ? product.includes : edition.shortFormat,
-    ...(resolvedFileName && (protectedAsset?.signedDownloadUrl || product?.digitalFileName)
-      ? [`Attached File : ${resolvedFileName}`]
-      : []),
+    ...(resolvedFileName ? [`Attached File : ${resolvedFileName}`] : []),
     ...(product?.deliverableExternalUrl
       ? [`Access Link   : ${product.deliverableExternalUrl}`]
       : []),
@@ -383,21 +409,27 @@ export async function downloadEditionBundle(
     '© AuraX Digital Editions',
   ];
 
-  const triggerLicenseTxt = () => {
-    const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `AuraX-${edition.productId}-${edition.version}.txt`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
-
-  if (triggeredPrimaryAsset) {
-    window.setTimeout(triggerLicenseTxt, 350);
-  } else {
-    triggerLicenseTxt();
-  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `AuraX-${edition.productId}-${edition.version}.txt`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+export async function downloadEditionBundle(
+  edition: OwnedEdition,
+  product?: Product,
+  customerName?: string,
+  protectedAsset?: {
+    signedDownloadUrl?: string | null;
+    fileName?: string | null;
+  },
+): Promise<{ downloadedPrimary: boolean }> {
+  const res = await downloadPrimaryDeliverableFile(edition, product, protectedAsset);
+  return { downloadedPrimary: res.downloaded };
+}
+

@@ -1,0 +1,23 @@
+{
+  "name": "AuraX — Beyond Digital. Beyond Ordinary.",
+  "short_name": "AuraX",
+  "description": "Curated ebooks, templates, software tools, courses, and field notes.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#09090B",
+  "theme_color": "#09090B",
+  "icons": [
+    {
+      "src": "/favicon-192x192.png?v=2",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/favicon-512x512.png?v=2",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

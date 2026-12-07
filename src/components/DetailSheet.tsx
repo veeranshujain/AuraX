@@ -1,12 +1,16 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import {
+  BookOpen,
   Check,
+  ChevronRight,
   Crown,
   Download,
   ExternalLink,
+  FileText,
   Heart,
   Lock,
   Pencil,
+  Share2,
   ShoppingBag,
   Star,
   X,
@@ -15,6 +19,8 @@ import {
   Currency,
   Product,
   ProductReview,
+  buildProductWhatsAppShareUrl,
+  formatDisplayRating,
   formatInrPrice,
   getBasePriceInr,
   getEffectivePriceInr,
@@ -23,7 +29,14 @@ import {
 } from '../data/products';
 import { OwnedEdition } from '../utils/storage';
 import { ProductTextures } from '../utils/textures';
-import { fetchProductChapters, type ProductChapterItem } from '../utils/supabaseOrders';
+import { isSupabaseConfigured } from '../utils/supabaseCms';
+import {
+  downloadProtectedChapterFile,
+  fetchProductChapters,
+  fetchStorefrontProductReviews,
+  type ProductChapterItem,
+  type StorefrontReviewsResult,
+} from '../utils/supabaseOrders';
 import { EditableWrapper, type EditTarget } from './EditableOverlay';
 
 interface DetailSheetProps {
@@ -36,11 +49,14 @@ interface DetailSheetProps {
   isWishlisted: boolean;
   ownedEdition?: OwnedEdition;
   reviews: ProductReview[];
+  reviewsRefreshKey?: number;
   defaultReviewerName?: string;
   currentUserId?: string;
   editMode?: boolean;
   isAdmin?: boolean;
   isSignedIn?: boolean;
+  chapterViewerOpen?: boolean;
+  onChapterViewerOpenChange?: (open: boolean) => void;
   onRequestLogin?: () => void;
   onEditTarget?: (target: EditTarget) => void;
   onOpenFullProductEditor?: (product: Product) => void;
@@ -51,9 +67,11 @@ interface DetailSheetProps {
   onOpenBag: () => void;
   onDownloadOwned: (edition: OwnedEdition) => Promise<{
     ok?: boolean;
+    deliverableMissing?: boolean;
     externalUrl?: string | null;
     error?: string;
   } | void> | void;
+  onDownloadLicense?: (edition: OwnedEdition) => void;
   onAddReview: (review: {
     productId: string;
     author: string;
@@ -84,11 +102,14 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
   isWishlisted,
   ownedEdition,
   reviews,
+  reviewsRefreshKey = 0,
   defaultReviewerName = '',
   currentUserId,
   editMode = false,
   isAdmin = false,
   isSignedIn = false,
+  chapterViewerOpen: controlledChapterViewerOpen,
+  onChapterViewerOpenChange,
   onRequestLogin,
   onEditTarget,
   onOpenFullProductEditor,
@@ -98,6 +119,7 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
   onToggleWishlist,
   onOpenBag,
   onDownloadOwned,
+  onDownloadLicense,
   onAddReview,
 }) => {
   const sheetRef = useRef<HTMLDivElement>(null);
@@ -117,9 +139,15 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
   const [reviewError, setReviewError] = useState<string>('');
   const [reviewSubmitted, setReviewSubmitted] = useState<boolean>(false);
   const [reviewSubmitting, setReviewSubmitting] = useState<boolean>(false);
+  const [remoteReviewsState, setRemoteReviewsState] = useState<StorefrontReviewsResult | null>(null);
   const [downloadingOwned, setDownloadingOwned] = useState<boolean>(false);
   const [unlockedExternalUrl, setUnlockedExternalUrl] = useState<string | null>(null);
   const [downloadErr, setDownloadErr] = useState<string>('');
+  const [internalChapterViewerOpen, setInternalChapterViewerOpen] = useState<boolean>(false);
+  const [activeChapterId, setActiveChapterId] = useState<string | null>(null);
+  const [downloadingChapterId, setDownloadingChapterId] = useState<string | null>(null);
+  const [chapterDownloadErr, setChapterDownloadErr] = useState<string>('');
+  const [chapterExternalLinks, setChapterExternalLinks] = useState<Record<string, string>>({});
   const [chapterState, setChapterState] = useState<{
     loading: boolean;
     hasChapterConfig: boolean;
@@ -132,9 +160,19 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
     hasChapterConfig: false,
     unlocked: false,
     totalCount: 0,
-    visibleBeforePurchase: 3,
+    visibleBeforePurchase: 2,
     chapters: [],
   });
+
+  const isChapterViewerOpen =
+    controlledChapterViewerOpen !== undefined
+      ? controlledChapterViewerOpen
+      : internalChapterViewerOpen;
+
+  const setChapterViewerOpen = (nextOpen: boolean) => {
+    setInternalChapterViewerOpen(nextOpen);
+    onChapterViewerOpenChange?.(nextOpen);
+  };
 
   useEffect(() => {
     setSelectedMediaIdx(0);
@@ -145,9 +183,16 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
     setReviewError('');
     setReviewSubmitted(false);
     setReviewSubmitting(false);
+    setRemoteReviewsState(null);
     setDownloadingOwned(false);
     setUnlockedExternalUrl(null);
     setDownloadErr('');
+    setInternalChapterViewerOpen(false);
+    onChapterViewerOpenChange?.(false);
+    setActiveChapterId(null);
+    setDownloadingChapterId(null);
+    setChapterDownloadErr('');
+    setChapterExternalLinks({});
   }, [product?.id, defaultReviewerName]);
 
   // Manage open -> 3D book-opening -> editorial reveal -> smooth closing transitions
@@ -343,7 +388,7 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
           hasChapterConfig: false,
           unlocked: false,
           totalCount: 0,
-          visibleBeforePurchase: 3,
+          visibleBeforePurchase: 2,
           chapters: [],
         });
       }
@@ -353,34 +398,93 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
     };
   }, [isVisible, active?.id, ownedEdition?.orderId, isAdmin]);
 
-  const productReviews = active
+  useEffect(() => {
+    if (!isVisible || !active || !isSupabaseConfigured()) {
+      setRemoteReviewsState(null);
+      return;
+    }
+    let cancelled = false;
+    void fetchStorefrontProductReviews(active.id).then((res) => {
+      if (cancelled) return;
+      if (res.ok) {
+        setRemoteReviewsState(res);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isVisible, active?.id, isSignedIn, isAdmin, reviewsRefreshKey, ownedEdition?.orderId]);
+
+  const useServerReviews = Boolean(
+    remoteReviewsState && remoteReviewsState.ok && active && remoteReviewsState.productId === active.id,
+  );
+  const fallbackProductReviews = active
     ? reviews.filter(
         (r) =>
           r.productId === active.id ||
           (active.id === 'editorialos' && r.productId === 'editorial-os'),
       )
     : [];
-  const visibleProductReviews = active
-    ? sliceReviewsForStorefront(productReviews, active.visibleReviewCount)
+  const fallbackVisibleReviews = active
+    ? sliceReviewsForStorefront(
+        fallbackProductReviews,
+        isAdmin ? undefined : active.visibleReviewCount,
+      )
     : [];
-  const totalDisplayReviewCount = active
-    ? typeof active.displayReviewCount === 'number' && Number.isFinite(active.displayReviewCount)
-      ? Math.max(visibleProductReviews.length, Math.floor(active.displayReviewCount))
-      : productReviews.length
-    : 0;
-  const reviewsLockedForStorefront =
-    visibleProductReviews.length < totalDisplayReviewCount ||
-    visibleProductReviews.length < productReviews.length;
-  const averageRating = active?.displayRating
-    ? Number(active.displayRating)
-    : productReviews.length > 0
-      ? productReviews.reduce((sum, r) => sum + r.rating, 0) / productReviews.length
+  const visibleProductReviews = useServerReviews
+    ? remoteReviewsState!.reviews
+    : fallbackVisibleReviews;
+  const totalDisplayReviewCount = useServerReviews
+    ? remoteReviewsState!.totalCount
+    : active
+      ? typeof active.displayReviewCount === 'number' && Number.isFinite(active.displayReviewCount)
+        ? Math.max(fallbackVisibleReviews.length, Math.floor(active.displayReviewCount))
+        : fallbackProductReviews.length
+      : 0;
+  const reviewsLockedForStorefront = useServerReviews
+    ? !isAdmin && !remoteReviewsState!.unlockedForCustomer && remoteReviewsState!.lockedCount > 0
+    : !isAdmin &&
+      (fallbackVisibleReviews.length < totalDisplayReviewCount ||
+        fallbackVisibleReviews.length < fallbackProductReviews.length);
+  const adminDisplayRating =
+    active?.displayRating !== undefined
+      ? active.displayRating
+      : useServerReviews && typeof remoteReviewsState?.displayRating === 'number'
+        ? remoteReviewsState.displayRating
+        : undefined;
+  const adminRatingLabel = formatDisplayRating(adminDisplayRating);
+  const averageRating = useServerReviews
+    ? remoteReviewsState!.averageRating
+    : fallbackProductReviews.length > 0
+      ? fallbackProductReviews.reduce((sum, r) => sum + r.rating, 0) /
+        fallbackProductReviews.length
       : 0;
   const hasAlreadyReviewed = Boolean(
     !isAdmin &&
       currentUserId &&
-      productReviews.some((r) => r.customerId === currentUserId && !r.isAdminCurated),
+      ((useServerReviews && remoteReviewsState!.reviews.some((r) => r.isOwnReview)) ||
+        fallbackProductReviews.some((r) => r.customerId === currentUserId && !r.isAdminCurated)),
   );
+
+  const handleDownloadChapterClick = async (chap: ProductChapterItem) => {
+    if (!active || downloadingChapterId) return;
+    setDownloadingChapterId(chap.id);
+    setChapterDownloadErr('');
+    try {
+      const res = await downloadProtectedChapterFile(active.id, chap.id);
+      if (res.externalUrl) {
+        setChapterExternalLinks((prev) => ({
+          ...prev,
+          [chap.id]: res.externalUrl as string,
+        }));
+      }
+      if (!res.ok) {
+        setChapterDownloadErr(res.error || 'No downloadable file attached for this chapter.');
+      }
+    } finally {
+      setDownloadingChapterId(null);
+    }
+  };
 
   const handleReviewSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -408,6 +512,12 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
       setReviewRating(5);
       setHoverRating(0);
       setReviewSubmitted(true);
+      if (isSupabaseConfigured()) {
+        const refreshed = await fetchStorefrontProductReviews(active.id);
+        if (refreshed.ok) {
+          setRemoteReviewsState(refreshed);
+        }
+      }
       window.setTimeout(() => setReviewSubmitted(false), 3500);
     } finally {
       setReviewSubmitting(false);
@@ -555,6 +665,23 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                   {active.shortFormat ? ` · ${active.shortFormat}` : ''}
                   {active.version ? ` · ${active.version}` : ''}
                 </span>
+                {adminRatingLabel && (
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 border lbl text-[9.5px] tabular-nums ${
+                      isPremium
+                        ? 'bg-[#171614] text-[#E7C983] border-[#D8B66B]/60'
+                        : 'bg-[var(--paper)] text-[var(--ink)] border-[var(--rule-soft)]'
+                    }`}
+                    aria-label={`Rated ${adminRatingLabel} out of 5`}
+                  >
+                    <Star
+                      className={`w-2.5 h-2.5 fill-current ${
+                        isPremium ? 'text-[#D8B66B]' : 'text-[var(--cobalt)]'
+                      }`}
+                    />
+                    <span>{adminRatingLabel}</span>
+                  </span>
+                )}
               </div>
             </div>
 
@@ -850,11 +977,49 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
 
                   {chapterState.hasChapterConfig ? (
                     <>
-                      <ol className="m-0 pl-5 space-y-1.5 text-[13.5px] leading-snug text-[var(--ink)]">
-                        {chapterState.chapters.map((entry) => (
-                          <li key={entry.id}>{entry.title}</li>
-                        ))}
-                      </ol>
+                      {chapterState.chapters.length > 0 ? (
+                        <ol className="m-0 pl-5 space-y-1.5 text-[13.5px] leading-snug text-[var(--ink)]">
+                          {chapterState.chapters.map((entry) => (
+                            <li key={entry.id}>
+                              {chapterState.unlocked ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveChapterId(entry.id);
+                                    setChapterViewerOpen(true);
+                                  }}
+                                  className="text-left bg-transparent border-0 p-0 text-[13.5px] text-[var(--ink)] hover:text-[var(--cobalt)] cursor-pointer inline-flex items-center gap-1.5"
+                                >
+                                  <span>{entry.title}</span>
+                                  {(entry.hasFile || entry.externalUrl || entry.description) && (
+                                    <ChevronRight className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0" />
+                                  )}
+                                </button>
+                              ) : (
+                                <span>{entry.title}</span>
+                              )}
+                            </li>
+                          ))}
+                        </ol>
+                      ) : (
+                        <p className="text-[12.5px] text-[var(--muted)] m-0">
+                          Chapter names are hidden before purchase.
+                        </p>
+                      )}
+
+                      {chapterState.unlocked && chapterState.chapters.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveChapterId(chapterState.chapters[0]?.id || null);
+                            setChapterViewerOpen(true);
+                          }}
+                          className="h-9 px-4 bg-[var(--cobalt)] text-white lbl border-0 inline-flex items-center gap-2 cursor-pointer hover:bg-[var(--ink)] transition-colors"
+                        >
+                          <BookOpen className="w-3.5 h-3.5" />
+                          <span>Read Chapters &amp; Download Files</span>
+                        </button>
+                      )}
 
                       {!chapterState.unlocked &&
                         chapterState.totalCount > chapterState.chapters.length && (
@@ -862,17 +1027,30 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                             <Lock className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0 mt-0.5" />
                             <span>
                               Showing {chapterState.chapters.length} of {chapterState.totalCount}{' '}
-                              chapters. Purchase this edition to unlock all chapters.
+                              chapters. Purchase this edition to unlock all chapters, descriptions, and files.
                             </span>
                           </div>
                         )}
                     </>
                   ) : active.tableOfContents && active.tableOfContents.length > 0 ? (
-                    <ol className="m-0 pl-5 space-y-1.5 text-[13.5px] leading-snug text-[var(--ink)]">
-                      {active.tableOfContents.map((entry, idx) => (
-                        <li key={`${entry}-${idx}`}>{entry}</li>
-                      ))}
-                    </ol>
+                    <>
+                      <ol className="m-0 pl-5 space-y-1.5 text-[13.5px] leading-snug text-[var(--ink)]">
+                        {(!ownedEdition && !isAdmin
+                          ? active.tableOfContents.slice(0, 2)
+                          : active.tableOfContents
+                        ).map((entry, idx) => (
+                          <li key={`${entry}-${idx}`}>{entry}</li>
+                        ))}
+                      </ol>
+                      {!ownedEdition && !isAdmin && active.tableOfContents.length > 2 && (
+                        <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] flex items-start gap-2 text-[12px] text-[var(--muted)]">
+                          <Lock className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0 mt-0.5" />
+                          <span>
+                            Showing 2 of {active.tableOfContents.length} chapters. Purchase this edition to unlock all chapters.
+                          </span>
+                        </div>
+                      )}
+                    </>
                   ) : (
                     <p className="text-[12.5px] text-[var(--muted)] m-0">
                       Click pencil to add chapters or curriculum...
@@ -1039,17 +1217,40 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                   <span>{isWishlisted ? 'Saved' : 'Wishlist'}</span>
                 </button>
 
+                <a
+                  href={buildProductWhatsAppShareUrl(active)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label={`Share ${active.title} on WhatsApp`}
+                  className="h-10 px-4 bg-transparent text-[var(--ink)] lbl inline-flex items-center gap-2 border border-[var(--rule)] hover:bg-[var(--ink)] hover:text-[var(--paper)] transition-colors no-underline"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>Share on WhatsApp</span>
+                </a>
+
                 {ownedEdition && (
-                  <button
-                    type="button"
-                    disabled={downloadingOwned}
-                    onClick={() => void handleDownloadOwnedClick()}
-                    className="h-10 px-4 bg-transparent text-[var(--ink)] lbl inline-flex items-center gap-2 border border-[var(--rule)] hover:bg-[var(--ink)] hover:text-[var(--paper)] transition-colors cursor-pointer disabled:opacity-60"
-                  >
-                    <Check className="w-3.5 h-3.5 text-[var(--cobalt)]" />
-                    <Download className="w-3.5 h-3.5" />
-                    <span>{downloadingOwned ? 'Preparing...' : 'Download Owned'}</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={downloadingOwned}
+                      onClick={() => void handleDownloadOwnedClick()}
+                      className="h-10 px-4 bg-transparent text-[var(--ink)] lbl inline-flex items-center gap-2 border border-[var(--rule)] hover:bg-[var(--ink)] hover:text-[var(--paper)] transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      <Check className="w-3.5 h-3.5 text-[var(--cobalt)]" />
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{downloadingOwned ? 'Preparing...' : 'Download File'}</span>
+                    </button>
+                    {onDownloadLicense && (
+                      <button
+                        type="button"
+                        onClick={() => onDownloadLicense(ownedEdition)}
+                        className="h-10 px-3.5 bg-transparent text-[var(--muted)] lbl inline-flex items-center gap-1.5 border border-[var(--rule-soft)] hover:text-[var(--ink)] hover:border-[var(--ink)] transition-colors cursor-pointer"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>License (.txt)</span>
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             </div>
@@ -1174,20 +1375,22 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                     Reviews ({totalDisplayReviewCount})
                   </h3>
                 </div>
-                {totalDisplayReviewCount > 0 && averageRating > 0 && (
+                {(adminRatingLabel || (totalDisplayReviewCount > 0 && averageRating > 0)) && (
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-1 border border-[var(--rule-soft)] bg-[var(--paper)]">
                     <div className="flex items-center gap-0.5 text-[var(--cobalt)]">
                       {Array.from({ length: 5 }, (_, idx) => (
                         <Star
                           key={idx}
                           className={`w-3 h-3 ${
-                            idx < Math.round(averageRating) ? 'fill-current' : 'opacity-30'
+                            idx < Math.round(Number(adminRatingLabel || averageRating))
+                              ? 'fill-current'
+                              : 'opacity-30'
                           }`}
                         />
                       ))}
                     </div>
                     <span className="lbl text-[10px] tabular-nums text-[var(--ink)]">
-                      {averageRating.toFixed(1)} / 5
+                      {adminRatingLabel || averageRating.toFixed(1)} / 5
                     </span>
                   </div>
                 )}
@@ -1198,11 +1401,13 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                 reviewsLockedForStorefront ? (
                   <div className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)] flex items-start gap-2.5 text-[13px] text-[var(--muted)]">
                     <Lock className="w-4 h-4 text-[var(--cobalt)] shrink-0 mt-0.5" />
-                    <span>Purchase this book to unlock reviews.</span>
+                    <span>
+                      Reviews ({totalDisplayReviewCount}) are locked for this account until an Admin unlocks reader reviews for you.
+                    </span>
                   </div>
                 ) : (
                   <p className="text-[13px] text-[var(--muted)] m-0 p-4 bg-[var(--paper)] border border-[var(--rule-soft)]">
-                    No reader reviews yet for this edition. Be the first to rate and share your thoughts below.
+                    No reader reviews visible for this edition yet.
                   </p>
                 )
               ) : (
@@ -1244,7 +1449,7 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                       <Lock className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0 mt-0.5" />
                       <span>
                         Showing {visibleProductReviews.length} of {totalDisplayReviewCount} reviews ·
-                        Purchase this book to unlock reviews.
+                        Additional reviews remain locked until unlocked by Admin for your account.
                       </span>
                     </div>
                   )}
@@ -1463,6 +1668,123 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Unlocked Chapter Reader & Protected File Download Modal */}
+      {active && isChapterViewerOpen && chapterState.unlocked && chapterState.chapters.length > 0 && (
+        <div
+          className="fixed inset-0 z-[94] bg-black/65 backdrop-blur-[3px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${active.title} Chapters`}
+          onClick={() => setChapterViewerOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl max-h-[85vh] bg-[var(--sheet)] border border-[var(--rule)] shadow-2xl flex flex-col overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-[var(--rule)] flex items-center justify-between gap-3 bg-[var(--paper)]">
+              <div className="min-w-0">
+                <div className="lbl text-[9.5px] text-[var(--cobalt)]">
+                  Unlocked Chapters ({chapterState.chapters.length})
+                </div>
+                <h3 className="font-serif-editorial text-2xl m-0 mt-0.5 truncate">
+                  {active.title}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setChapterViewerOpen(false)}
+                className="box lbl shrink-0"
+              >
+                <X className="w-3 h-3 mr-1" />
+                Close
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-3">
+              {chapterDownloadErr && (
+                <div
+                  role="alert"
+                  className="p-3 bg-[var(--paper)] border border-[var(--vermilion)] text-[12.5px] text-[var(--vermilion)]"
+                >
+                  {chapterDownloadErr}
+                </div>
+              )}
+
+              {chapterState.chapters.map((chap, idx) => {
+                const isSelected = activeChapterId === chap.id;
+                const hasChapterFile = Boolean(chap.hasFile || chap.externalUrl || chap.fileName);
+                const extLink = chapterExternalLinks[chap.id] || chap.externalUrl;
+                return (
+                  <div
+                    key={chap.id}
+                    className={`p-4 border transition-colors space-y-2.5 ${
+                      isSelected
+                        ? 'bg-[var(--paper)] border-[var(--cobalt)]'
+                        : 'bg-[var(--paper)] border-[var(--rule-soft)]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setActiveChapterId(isSelected ? null : chap.id)}
+                        className="text-left bg-transparent border-0 p-0 cursor-pointer flex-1 min-w-0"
+                      >
+                        <div className="lbl text-[9px] text-[var(--cobalt)]">
+                          Chapter {String(idx + 1).padStart(2, '0')}
+                        </div>
+                        <div className="font-serif-editorial text-xl text-[var(--ink)] leading-snug">
+                          {chap.title}
+                        </div>
+                      </button>
+
+                      {hasChapterFile && (
+                        <button
+                          type="button"
+                          disabled={downloadingChapterId === chap.id}
+                          onClick={() => void handleDownloadChapterClick(chap)}
+                          className="h-8 px-3 bg-[var(--cobalt)] text-white lbl text-[9.5px] border-0 inline-flex items-center gap-1.5 cursor-pointer hover:bg-[var(--ink)] disabled:opacity-60 shrink-0"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>
+                            {downloadingChapterId === chap.id
+                              ? 'Preparing...'
+                              : chap.fileName
+                                ? `Download ${chap.fileName}`
+                                : 'Download Chapter File'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    {chap.description ? (
+                      <p className="text-[13.5px] leading-relaxed text-[var(--ink)] m-0 whitespace-pre-line">
+                        {chap.description}
+                      </p>
+                    ) : (
+                      <p className="text-[12px] text-[var(--muted)] m-0">
+                        Chapter unlocked in your edition library.
+                      </p>
+                    )}
+
+                    {extLink && (
+                      <a
+                        href={extLink}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 lbl text-[9.5px] text-[var(--cobalt)] underline"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        <span>Open External Chapter Resource</span>
+                      </a>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           </div>
         </div>
       )}

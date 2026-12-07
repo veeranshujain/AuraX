@@ -44,10 +44,12 @@ HAVING COUNT(*) > 1;
 - If zero rows are returned, proceed directly.
 - If duplicate rows exist, the migration aborts safely without deleting any row and lists the affected `(product_id, customer_id)` pairs so you can inspect and resolve them manually before re-running.
 
-### C. Post-Migration Read-Only Privilege & `SECURITY DEFINER` Audit
-After running migrations, verify `SECURITY DEFINER` search paths, `sync_my_customer_profile()` execute grants, and `customer_profiles` column grants:
+### C. Post-Migration Read-Only Privilege, `public.is_admin()`, & `SECURITY DEFINER` Audit
+After running migrations (and before applying `20261207000001_security_and_support_rate_limit.sql`), inspect `public.is_admin()`, `SECURITY DEFINER` search paths, `sync_my_customer_profile()` execute grants, and `customer_profiles` column grants:
 
 ```sql
+SELECT pg_get_functiondef('public.is_admin()'::regprocedure) AS is_admin_definition;
+
 SELECT
   n.nspname AS schema_name,
   p.proname AS function_name,
@@ -62,7 +64,9 @@ ORDER BY p.proname;
 
 SELECT
   has_function_privilege('anon', 'public.sync_my_customer_profile()', 'EXECUTE') AS anon_can_exec,
-  has_function_privilege('authenticated', 'public.sync_my_customer_profile()', 'EXECUTE') AS auth_can_exec;
+  has_function_privilege('authenticated', 'public.sync_my_customer_profile()', 'EXECUTE') AS auth_can_exec,
+  has_function_privilege('authenticated', 'public.aurax_admin_decide_order_payment(text,text,text,text,text,jsonb)', 'EXECUTE') AS auth_can_exec_decide_payment,
+  has_function_privilege('service_role', 'public.aurax_admin_decide_order_payment(text,text,text,text,text,jsonb)', 'EXECUTE') AS service_can_exec_decide_payment;
 
 SELECT grantee, privilege_type, column_name
 FROM information_schema.column_privileges
@@ -78,16 +82,23 @@ Execute the following SQL files in **Supabase Dashboard -> SQL Editor** (or `sup
 2. `supabase/migrations/20261204000001_customer_profiles_and_reviews.sql`
 3. `supabase/migrations/20261204000002_private_storage_and_security_hardening.sql`
 4. `supabase/migrations/20261205000001_truthful_login_and_restrictive_storage.sql`
+5. `supabase/migrations/20261206000001_chapters_cashback_messages.sql`
+6. `supabase/migrations/20261206000002_reviews_unlocks_assistance_chapters.sql`
+7. `supabase/migrations/20261207000001_security_and_support_rate_limit.sql`
 
 These migrations configure:
 - Private `aurax-deliverables` bucket (`public = false`, 50 MB limit), admin-only permissive policies, and a bucket-specific `AS RESTRICTIVE FOR ALL` policy (`aurax_deliverables_restrict_to_admin`) on `storage.objects` so non-admins cannot bypass bucket restrictions via legacy permissive policies, while preserving `service_role` signed-URL downloads and keeping other buckets unaffected.
 - Column-level and trigger-enforced immutability on `customer_profiles` (`full_name` only for customers; protected fields synced server-side).
 - Zero-parameter `public.sync_my_customer_profile()` (dropping legacy `(BOOLEAN)` overload) that derives login events strictly from `auth.users.last_sign_in_at > customer_profiles.last_login_at` so repeated calls never inflate `login_count`.
 - Immutable `customer_id`, `product_id`, `is_admin_curated`, and `created_at` enforcement on customer `product_reviews` updates, plus unique customer-per-product review index `uidx_product_reviews_one_per_customer`.
-- Transactional, row-locked `aurax_admin_decide_order_payment` RPC protecting order confirmation/rejection against concurrent race conditions.
+- Hardened transactional `aurax_admin_decide_order_payment` RPC (removing the `SECURITY DEFINER` `current_user` bypass, locking `search_path = public, auth, pg_temp`, enforcing `service_role` or verified `authenticated` `auth.uid()` + `public.is_admin() IS TRUE`, preserving `service_role`-only grants).
+- Chapter management & per-chapter protected downloads (`product_chapters`, defaulting to `visible_before_purchase = 2`), cashback coupons & redemption ledger (`cashback_coupons`, `order_cashback_redemptions`), private admin-to-customer inbox (`customer_messages` + `mark_my_message_read`), per-product review visibility settings (`product_review_settings`) and per-customer manual review unlocks (`customer_review_unlocks`), persisted customer assistance requests (`support_requests`), and hashed support-request rate limiting (`support_request_rate_limits` + `aurax_consume_support_rate_limit`).
 
 ## 3. Configure Supabase Edge Function Secrets & Deploy Functions
-Ensure the standard Supabase project secrets are active in your project (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`) and optionally set `ALLOWED_ORIGINS` (comma-separated) if deploying to additional custom frontend domains.
+Ensure the standard Supabase project secrets are active in your project (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`) and optionally set:
+- `ALLOWED_ORIGINS` (comma-separated) if deploying to additional custom frontend domains.
+- `RATE_LIMIT_SALT` (random server secret) for domain-separated SHA-256 hashing of normalized support-request identifiers.
+- IP rate limiting in `product-deliverable` stays **disabled** by default and never trusts client-controlled `X-Forwarded-For` headers; only enable IP bucketing if you place a verified proxy in front of the function and configure `TRUSTED_PROXY_HEADER_ENABLED="true"`, `TRUSTED_PROXY_SECRET`, and `TRUSTED_PROXY_IP_HEADER`.
 
 Deploy all 3 Edge Functions:
 ```bash
@@ -98,5 +109,7 @@ supabase functions deploy product-deliverable --project-ref odxxcrskheqhafmsofey
 
 ## 4. Configure ToroPay Payment Links & Build Frontend
 1. Verify frontend environment variables (`VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`) match `.env.example` — never place service-role secrets in client env vars.
-2. Build frontend: `npm run build` and deploy to your hosting target.
-3. Sign in to **Admin Console -> Products** and add each edition's verified `https://` ToroPay Fixed Payment Link + private PDF/archive upload before enabling purchases.
+2. Build frontend: `npm run build` and deploy to your hosting target (Vercel `main` branch).
+3. Sign in to **Admin Console -> Products** and add each edition's verified `https://` ToroPay Fixed Payment Link + private PDF/ZIP deliverable upload before enabling purchases.
+4. Verify live end-to-end flows after deploying migrations + functions: signed-in login without HTTP 500s, real `.zip` binary downloads (keeping `License (.txt)` separate), WhatsApp sharing (`?product=<id>`), and per-product rating display above covers.
+

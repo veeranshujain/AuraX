@@ -14,9 +14,19 @@ type AdminAction =
   | 'list_messages'
   | 'send_message'
   | 'update_message'
-  | 'delete_message';
+  | 'delete_message'
+  | 'list_product_reviews'
+  | 'save_product_review'
+  | 'delete_product_review'
+  | 'reorder_product_reviews'
+  | 'save_review_settings'
+  | 'set_customer_review_unlock'
+  | 'list_support_requests'
+  | 'reply_support_request'
+  | 'update_support_status';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PRODUCT_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
 const COUPON_CODE_RE = /^[A-Z0-9_-]{2,32}$/;
 
 Deno.serve(async (req: Request) => {
@@ -56,6 +66,24 @@ Deno.serve(async (req: Request) => {
     recipientUserId?: string;
     subject?: string;
     body?: string;
+    // Admin Review Management & Per-Customer Unlock fields
+    productId?: string;
+    reviewId?: string;
+    author?: string;
+    rating?: number;
+    comment?: string;
+    createdAt?: string;
+    sortOrder?: number;
+    orderedIds?: string[];
+    visibleReviewCount?: number | null;
+    displayReviewCount?: number | null;
+    displayRating?: number | null;
+    customerId?: string;
+    unlocked?: boolean;
+    // Admin Support Inbox fields
+    requestId?: string;
+    adminReply?: string;
+    supportStatus?: 'open' | 'in_progress' | 'resolved';
   };
   try {
     body = await req.json();
@@ -110,7 +138,7 @@ Deno.serve(async (req: Request) => {
         orders: orders || [],
         items: items || [],
         auditLogs: logs || [],
-        redemptions: redemptions || [],
+        redemptions: (redemptions || []).map((r) => ({ ...r, upi_id: 'TEST-ONLY' })),
         coupons: coupons || [],
       },
       200,
@@ -204,6 +232,361 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ ok: true, customers }, 200, {}, req);
   }
 
+  if (action === 'list_product_reviews') {
+    const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
+    if (productId && !PRODUCT_ID_RE.test(productId)) {
+      return jsonResponse({ error: 'Invalid productId.' }, 400, {}, req);
+    }
+
+    let reviewsQuery = serviceClient
+      .from('product_reviews')
+      .select('id, product_id, customer_id, author, rating, comment, is_admin_curated, sort_order, created_at, updated_at')
+      .order('sort_order', { ascending: true })
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: true })
+      .limit(2000);
+
+    let settingsQuery = serviceClient.from('product_review_settings').select('*').limit(1000);
+    let unlocksQuery = serviceClient
+      .from('customer_review_unlocks')
+      .select('*')
+      .order('updated_at', { ascending: false })
+      .limit(2000);
+
+    if (productId) {
+      reviewsQuery = reviewsQuery.eq('product_id', productId);
+      settingsQuery = settingsQuery.eq('product_id', productId);
+      unlocksQuery = unlocksQuery.eq('product_id', productId);
+    }
+
+    const [
+      { data: reviews, error: revErr },
+      { data: settings, error: setErr },
+      { data: unlocks, error: unlErr },
+    ] = await Promise.all([reviewsQuery, settingsQuery, unlocksQuery]);
+
+    if (revErr || setErr || unlErr) {
+      return jsonResponse(
+        { error: `Failed to fetch reviews workspace: ${revErr?.message || setErr?.message || unlErr?.message}` },
+        500,
+        {},
+        req,
+      );
+    }
+
+    return jsonResponse(
+      {
+        ok: true,
+        reviews: reviews || [],
+        settings: settings || [],
+        unlocks: unlocks || [],
+      },
+      200,
+      {},
+      req,
+    );
+  }
+
+  if (action === 'save_product_review') {
+    const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
+    const author = typeof body.author === 'string' ? body.author.trim() : '';
+    const comment = typeof body.comment === 'string' ? body.comment.trim() : '';
+    const rating = Math.round(Number(body.rating));
+
+    if (!PRODUCT_ID_RE.test(productId)) {
+      return jsonResponse({ error: 'Valid productId is required.' }, 400, {}, req);
+    }
+    if (!author || author.length > 120) {
+      return jsonResponse({ error: 'Reviewer display name must be 1–120 characters.' }, 400, {}, req);
+    }
+    if (!comment || comment.length > 3000) {
+      return jsonResponse({ error: 'Review comment must be 1–3000 characters.' }, 400, {}, req);
+    }
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      return jsonResponse({ error: 'Rating must be between 1 and 5.' }, 400, {}, req);
+    }
+
+    let createdAtIso: string | undefined;
+    if (typeof body.createdAt === 'string' && body.createdAt.trim()) {
+      const parsedDate = new Date(body.createdAt.trim());
+      if (Number.isNaN(parsedDate.getTime())) {
+        return jsonResponse({ error: 'Invalid review date.' }, 400, {}, req);
+      }
+      createdAtIso = parsedDate.toISOString();
+    }
+
+    const reviewId = typeof body.reviewId === 'string' && body.reviewId.trim() ? body.reviewId.trim() : '';
+    if (reviewId) {
+      const { data: existing } = await serviceClient
+        .from('product_reviews')
+        .select('id, sort_order')
+        .eq('id', reviewId)
+        .maybeSingle();
+
+      if (existing) {
+        const nextSort =
+          typeof body.sortOrder === 'number' && Number.isFinite(body.sortOrder)
+            ? Math.max(0, Math.floor(body.sortOrder))
+            : existing.sort_order ?? 0;
+
+        const { data: updated, error: updErr } = await serviceClient
+          .from('product_reviews')
+          .update({
+            product_id: productId,
+            author,
+            rating,
+            comment,
+            sort_order: nextSort,
+            ...(createdAtIso ? { created_at: createdAtIso } : {}),
+          })
+          .eq('id', reviewId)
+          .select('*')
+          .single();
+
+        if (updErr) {
+          return jsonResponse({ error: `Failed to update review: ${updErr.message}` }, 500, {}, req);
+        }
+        return jsonResponse({ ok: true, review: updated }, 200, {}, req);
+      }
+    }
+
+    const { data: maxOrderRows } = await serviceClient
+      .from('product_reviews')
+      .select('sort_order')
+      .eq('product_id', productId)
+      .order('sort_order', { ascending: false })
+      .limit(1);
+
+    const nextSortOrder =
+      typeof body.sortOrder === 'number' && Number.isFinite(body.sortOrder)
+        ? Math.max(0, Math.floor(body.sortOrder))
+        : ((maxOrderRows?.[0]?.sort_order ?? -1) + 1);
+
+    const newId = reviewId || `rev-${crypto.randomUUID()}`;
+    const { data: inserted, error: insErr } = await serviceClient
+      .from('product_reviews')
+      .insert({
+        id: newId,
+        product_id: productId,
+        customer_id: null,
+        author,
+        rating,
+        comment,
+        is_admin_curated: true,
+        sort_order: nextSortOrder,
+        created_at: createdAtIso || new Date().toISOString(),
+      })
+      .select('*')
+      .single();
+
+    if (insErr) {
+      return jsonResponse({ error: `Failed to save review: ${insErr.message}` }, 500, {}, req);
+    }
+
+    return jsonResponse({ ok: true, review: inserted }, 200, {}, req);
+  }
+
+  if (action === 'delete_product_review') {
+    const reviewId = typeof body.reviewId === 'string' ? body.reviewId.trim() : '';
+    if (!reviewId) {
+      return jsonResponse({ error: 'reviewId is required.' }, 400, {}, req);
+    }
+
+    const { error: delErr } = await serviceClient.from('product_reviews').delete().eq('id', reviewId);
+    if (delErr) {
+      return jsonResponse({ error: `Failed to delete review: ${delErr.message}` }, 500, {}, req);
+    }
+    return jsonResponse({ ok: true, deletedId: reviewId }, 200, {}, req);
+  }
+
+  if (action === 'reorder_product_reviews') {
+    const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
+    const orderedIds = Array.isArray(body.orderedIds)
+      ? body.orderedIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [];
+
+    if (!PRODUCT_ID_RE.test(productId) || orderedIds.length === 0) {
+      return jsonResponse({ error: 'Valid productId and orderedIds are required.' }, 400, {}, req);
+    }
+
+    for (let i = 0; i < orderedIds.length; i += 1) {
+      const { error } = await serviceClient
+        .from('product_reviews')
+        .update({ sort_order: i })
+        .eq('id', orderedIds[i])
+        .eq('product_id', productId);
+      if (error) {
+        return jsonResponse({ error: `Failed to reorder reviews: ${error.message}` }, 500, {}, req);
+      }
+    }
+
+    return jsonResponse({ ok: true, productId, orderedIds }, 200, {}, req);
+  }
+
+  if (action === 'save_review_settings') {
+    const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
+    if (!PRODUCT_ID_RE.test(productId)) {
+      return jsonResponse({ error: 'Valid productId is required.' }, 400, {}, req);
+    }
+
+    let visibleReviewCount: number | null = null;
+    if (body.visibleReviewCount !== null && body.visibleReviewCount !== undefined) {
+      const parsed = Number(body.visibleReviewCount);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 10000) {
+        return jsonResponse({ error: 'Visible review count must be blank or between 0 and 10,000.' }, 400, {}, req);
+      }
+      visibleReviewCount = parsed;
+    }
+
+    let displayReviewCount: number | null = null;
+    if (body.displayReviewCount !== null && body.displayReviewCount !== undefined) {
+      const parsed = Number(body.displayReviewCount);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        return jsonResponse({ error: 'Display review count must be 0 or higher.' }, 400, {}, req);
+      }
+      displayReviewCount = parsed;
+    }
+
+    let displayRating: number | null = null;
+    if (body.displayRating !== null && body.displayRating !== undefined) {
+      const parsed = Number(body.displayRating);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 5) {
+        return jsonResponse({ error: 'Display rating must be between 0 and 5.' }, 400, {}, req);
+      }
+      displayRating = Math.round(parsed * 100) / 100;
+    }
+
+    const { data: setting, error: setErr } = await serviceClient
+      .from('product_review_settings')
+      .upsert(
+        {
+          product_id: productId,
+          visible_review_count: visibleReviewCount,
+          display_review_count: displayReviewCount,
+          display_rating: displayRating,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'product_id' },
+      )
+      .select('*')
+      .single();
+
+    if (setErr) {
+      return jsonResponse({ error: `Failed to save review visibility settings: ${setErr.message}` }, 500, {}, req);
+    }
+
+    return jsonResponse({ ok: true, setting }, 200, {}, req);
+  }
+
+  if (action === 'set_customer_review_unlock') {
+    const customerId = typeof body.customerId === 'string' ? body.customerId.trim() : '';
+    const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
+    const unlocked = body.unlocked === true;
+
+    if (!UUID_RE.test(customerId) || !PRODUCT_ID_RE.test(productId)) {
+      return jsonResponse({ error: 'Valid customerId and productId are required.' }, 400, {}, req);
+    }
+
+    const { data: userLookup, error: userErr } = await serviceClient.auth.admin.getUserById(customerId);
+    if (userErr || !userLookup?.user) {
+      return jsonResponse({ error: 'Customer account not found.' }, 404, {}, req);
+    }
+
+    const now = new Date().toISOString();
+    const { data: row, error: unlErr } = await serviceClient
+      .from('customer_review_unlocks')
+      .upsert(
+        {
+          customer_id: customerId,
+          product_id: productId,
+          unlocked,
+          unlocked_by: adminActor,
+          unlocked_at: now,
+          updated_at: now,
+        },
+        { onConflict: 'customer_id,product_id' },
+      )
+      .select('*')
+      .single();
+
+    if (unlErr) {
+      return jsonResponse({ error: `Failed to update customer review unlock: ${unlErr.message}` }, 500, {}, req);
+    }
+
+    return jsonResponse({ ok: true, unlock: row }, 200, {}, req);
+  }
+
+  if (action === 'list_support_requests') {
+    const { data, error } = await serviceClient
+      .from('support_requests')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(1000);
+
+    if (error) {
+      return jsonResponse({ error: `Failed to fetch support requests: ${error.message}` }, 500, {}, req);
+    }
+
+    return jsonResponse({ ok: true, requests: data || [] }, 200, {}, req);
+  }
+
+  if (action === 'reply_support_request') {
+    const requestId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
+    const adminReply = typeof body.adminReply === 'string' ? body.adminReply.trim() : '';
+    const nextStatus =
+      body.supportStatus && ['open', 'in_progress', 'resolved'].includes(body.supportStatus)
+        ? body.supportStatus
+        : 'resolved';
+
+    if (!UUID_RE.test(requestId)) {
+      return jsonResponse({ error: 'Valid requestId is required.' }, 400, {}, req);
+    }
+    if (!adminReply || adminReply.length > 5000) {
+      return jsonResponse({ error: 'Admin reply must be 1–5000 characters.' }, 400, {}, req);
+    }
+
+    const now = new Date().toISOString();
+    const { data: updated, error } = await serviceClient
+      .from('support_requests')
+      .update({
+        admin_reply: adminReply,
+        replied_by: adminActor,
+        replied_at: now,
+        customer_read_at: null,
+        status: nextStatus,
+      })
+      .eq('id', requestId)
+      .select('*')
+      .single();
+
+    if (error) {
+      return jsonResponse({ error: `Failed to send support reply: ${error.message}` }, 500, {}, req);
+    }
+
+    return jsonResponse({ ok: true, request: updated }, 200, {}, req);
+  }
+
+  if (action === 'update_support_status') {
+    const requestId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
+    const nextStatus = body.supportStatus;
+    if (!UUID_RE.test(requestId) || !nextStatus || !['open', 'in_progress', 'resolved'].includes(nextStatus)) {
+      return jsonResponse({ error: 'Valid requestId and supportStatus are required.' }, 400, {}, req);
+    }
+
+    const { data: updated, error } = await serviceClient
+      .from('support_requests')
+      .update({ status: nextStatus })
+      .eq('id', requestId)
+      .select('*')
+      .single();
+
+    if (error) {
+      return jsonResponse({ error: `Failed to update support status: ${error.message}` }, 500, {}, req);
+    }
+
+    return jsonResponse({ ok: true, request: updated }, 200, {}, req);
+  }
+
   if (action === 'list_coupons') {
     const [{ data: coupons, error: couponErr }, { data: redemptions, error: redErr }] = await Promise.all([
       serviceClient
@@ -225,7 +608,16 @@ Deno.serve(async (req: Request) => {
         req,
       );
     }
-    return jsonResponse({ ok: true, coupons: coupons || [], redemptions: redemptions || [] }, 200, {}, req);
+    return jsonResponse(
+      {
+        ok: true,
+        coupons: coupons || [],
+        redemptions: (redemptions || []).map((r) => ({ ...r, upi_id: 'TEST-ONLY' })),
+      },
+      200,
+      {},
+      req,
+    );
   }
 
   if (action === 'upsert_coupon') {
@@ -382,7 +774,7 @@ Deno.serve(async (req: Request) => {
 
     if ((nextStatus === 'processing' || nextStatus === 'completed') && order.payment_status !== 'paid') {
       return jsonResponse(
-        { error: 'Confirm order payment as Paid before processing or completing cashback payout.' },
+        { error: 'Confirm order payment as Paid before processing or completing this test cashback record.' },
         409,
         {},
         req,
@@ -432,7 +824,12 @@ Deno.serve(async (req: Request) => {
       },
     });
 
-    return jsonResponse({ ok: true, redemption: updated }, 200, {}, req);
+    return jsonResponse(
+      { ok: true, redemption: { ...updated, upi_id: 'TEST-ONLY' } },
+      200,
+      {},
+      req,
+    );
   }
 
   if (action === 'list_messages') {

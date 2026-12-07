@@ -9,11 +9,13 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileText,
   Gift,
   Heart,
   Lock,
   LogOut,
   Mail,
+  MessageSquare,
   Minus,
   Plus,
   RefreshCw,
@@ -32,7 +34,6 @@ import {
   formatInrPrice,
   getBasePriceInr,
   getEffectivePriceInr,
-  isValidUpiId,
   validateToroPayPaymentLink,
 } from '../data/products';
 import { CustomerUser, OrderRecord, OrderStatus, OwnedEdition } from '../utils/storage';
@@ -46,7 +47,11 @@ import {
   signUpCustomerWithPassword,
   updateCustomerPassword,
 } from '../utils/supabaseCms';
-import { formatInrAmount, validateCheckoutCoupon } from '../utils/supabaseOrders';
+import {
+  type SupportRequestRecord,
+  formatInrAmount,
+  validateCheckoutCoupon,
+} from '../utils/supabaseOrders';
 
 function getOrderStatusBadgeClasses(status: OrderStatus): string {
   switch (status) {
@@ -659,7 +664,7 @@ interface BagDrawerProps {
     name: string,
     email: string,
     idempotencyKey?: string,
-    options?: { couponCode?: string; upiId?: string },
+    options?: { couponCode?: string },
   ) => Promise<{
     ok: boolean;
     order?: OrderRecord;
@@ -709,7 +714,6 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
   const [statusNotice, setStatusNotice] = useState('');
   const [receipt, setReceipt] = useState<OrderRecord | null>(null);
   const [couponCodeInput, setCouponCodeInput] = useState('');
-  const [upiIdInput, setUpiIdInput] = useState('');
   const [couponBusy, setCouponBusy] = useState(false);
   const [couponError, setCouponError] = useState('');
   const [appliedCoupon, setAppliedCoupon] = useState<{
@@ -851,13 +855,7 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
       return;
     }
 
-    const cleanUpi = upiIdInput.trim();
-    if (appliedCoupon && !isValidUpiId(cleanUpi)) {
-      setErrorMsg('Please enter a valid UPI ID (for example: yourname@okicici) for cashback.');
-      return;
-    }
-
-    const idempSig = `${bagSignature}|${appliedCoupon?.code || ''}|${appliedCoupon ? cleanUpi : ''}`;
+    const idempSig = `${bagSignature}|${appliedCoupon?.code || ''}`;
     if (!idempotencyKeyRef.current || idempotencyKeyRef.current.sig !== idempSig) {
       const randKey =
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -884,9 +882,7 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
         trimmedName,
         trimmedEmail,
         idempotencyKeyRef.current.key,
-        appliedCoupon
-          ? { couponCode: appliedCoupon.code, upiId: cleanUpi }
-          : undefined,
+        appliedCoupon ? { couponCode: appliedCoupon.code } : undefined,
       );
     } finally {
       checkoutLockRef.current = false;
@@ -900,7 +896,6 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
 
     idempotencyKeyRef.current = null;
     setCouponCodeInput('');
-    setUpiIdInput('');
     setAppliedCoupon(null);
     setCouponError('');
     setReceipt(res.order);
@@ -991,7 +986,7 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                 {isPaidReceipt
                   ? `Issued to ${activeReceipt.customerName} (${activeReceipt.customerEmail}). Your license keys and downloadable files are unlocked in your Library.`
                   : activeReceipt.status === 'Rejected' || activeReceipt.status === 'Failed'
-                    ? 'This order was not confirmed. Digital editions remain locked and have not been fulfilled.'
+                    ? 'This order was declined, rejected, or not completed. Digital editions remain locked and have not been fulfilled.'
                     : `Order saved for ${activeReceipt.customerName} (${activeReceipt.customerEmail}) as Pending (unpaid). Payment confirmation is manual — your Library unlocks only after an AuraX admin verifies your payment.`}
               </p>
 
@@ -1029,23 +1024,20 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                   <div className="mt-2 p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-1 text-[12px]">
                     <div className="flex items-center justify-between gap-2">
                       <span className="lbl text-[9.5px] text-[var(--cobalt)]">
-                        Cashback Coupon · {activeReceipt.cashback.couponCode}
+                        Test Cashback Coupon · {activeReceipt.cashback.couponCode}
                       </span>
                       <span className="lbl text-[9px] px-1.5 py-0.5 border border-[var(--rule-soft)] text-[var(--ink)]">
                         {activeReceipt.cashback.cashbackStatus}
                       </span>
                     </div>
                     <div className="flex items-center justify-between text-[var(--ink)]">
-                      <span>Expected UPI Cashback ({activeReceipt.cashback.cashbackPercent}%)</span>
+                      <span>Test-Only Cashback ({activeReceipt.cashback.cashbackPercent}%)</span>
                       <strong className="tabular-nums">
                         {formatInrExact(activeReceipt.cashback.cashbackAmountInr)}
                       </strong>
                     </div>
                     <div className="text-[11px] text-[var(--muted)]">
-                      Payout UPI ID: <code className="font-mono text-[var(--ink)]">{activeReceipt.cashback.upiId}</code>
-                    </div>
-                    <div className="text-[11px] text-[var(--muted)]">
-                      Cashback is sent manually to your UPI ID after your full order payment is verified.
+                      Test mode record only — no UPI details collected and no real payout initiated.
                     </div>
                   </div>
                 )}
@@ -1096,8 +1088,8 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                 </p>
                 <p className="m-0 text-[var(--muted)] leading-relaxed">
                   {openedPaymentLink
-                    ? `Payment link opened. After you pay ${activeReceipt.totalFormatted}, your payment is awaiting manual verification by an AuraX admin. Opening the link or returning here does not unlock your edition.`
-                    : 'Payment verification is manual: opening ToroPay or returning to AuraX will not unlock your Library until an admin verifies the transaction against provider records.'}
+                    ? `Payment link opened. After you pay ${activeReceipt.totalFormatted}, your payment awaits manual verification by an AuraX admin. If ToroPay declines the transaction (e.g. "YOUR PAYMENT IS DECLINED FOR SECURITY REASONS" from the gateway/bank risk filter), your order stays Pending/unpaid and never unlocks.`
+                    : 'Payment verification is manual: opening ToroPay or returning to AuraX will not unlock your Library. Any gateway decline leaves the order unpaid and locked.'}
                 </p>
               </div>
             )}
@@ -1393,12 +1385,12 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                 />
               </div>
 
-              {/* Optional Cashback Coupon & UPI ID */}
+              {/* Optional Test-Only Cashback Coupon */}
               <div className="p-3 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="lbl text-[9.5px] text-[var(--cobalt)] inline-flex items-center gap-1">
                     <Tag className="w-3 h-3" />
-                    <span>Cashback Coupon (Optional)</span>
+                    <span>Cashback Coupon · Test Mode (Optional)</span>
                   </span>
                   {appliedCoupon && (
                     <button
@@ -1406,7 +1398,6 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                       onClick={() => {
                         setAppliedCoupon(null);
                         setCouponCodeInput('');
-                        setUpiIdInput('');
                         setCouponError('');
                       }}
                       className="lbl text-[9px] text-[var(--vermilion)] underline bg-transparent border-0 p-0 cursor-pointer"
@@ -1449,28 +1440,19 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                 )}
 
                 {appliedCoupon && (
-                  <div className="space-y-2 pt-1 border-t border-[var(--rule-soft)]">
+                  <div className="space-y-1.5 pt-1 border-t border-[var(--rule-soft)]">
                     <div className="flex items-center justify-between text-[12px] text-[#173A2B]">
                       <span>
-                        <strong>{appliedCoupon.code}</strong> · {appliedCoupon.cashbackPercent}% UPI Cashback
+                        <strong>{appliedCoupon.code}</strong> · {appliedCoupon.cashbackPercent}% Test Cashback
                       </span>
                       <strong className="tabular-nums">
                         +{formatInrExact(appliedCoupon.expectedCashbackInr)}
                       </strong>
                     </div>
-                    <input
-                      type="text"
-                      value={upiIdInput}
-                      onChange={(e) => setUpiIdInput(e.target.value)}
-                      placeholder="Your UPI ID for cashback (e.g. name@okicici)"
-                      aria-label="UPI ID for cashback payout"
-                      className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--cobalt)] text-[12.5px] focus:outline-none"
-                    />
                     <p className="text-[11px] text-[var(--muted)] m-0 leading-snug">
-                      Pay full checkout amount (<strong>{formatInrPrice(subtotalInr)}</strong>) via
-                      ToroPay. Cashback of{' '}
-                      <strong>{formatInrExact(appliedCoupon.expectedCashbackInr)}</strong> is sent
-                      manually to your UPI ID after payment confirmation.
+                      Test mode only: Pay the full checkout amount (
+                      <strong>{formatInrPrice(subtotalInr)}</strong>) via ToroPay. Redemption history is
+                      logged for coupon testing without collecting UPI details or initiating real payouts.
                     </p>
                   </div>
                 )}
@@ -1523,6 +1505,7 @@ interface LibraryDrawerProps {
   library: OwnedEdition[];
   orders: OrderRecord[];
   messages?: CustomerMessage[];
+  supportRequests?: SupportRequestRecord[];
   ordersLoading?: boolean;
   ordersError?: string | null;
   products: Product[];
@@ -1534,12 +1517,15 @@ interface LibraryDrawerProps {
   onSignOut: () => Promise<void> | void;
   onRefreshOrders: () => Promise<void>;
   onMarkMessageRead?: (messageId: string) => Promise<void> | void;
+  onMarkSupportReplyRead?: (requestId: string) => Promise<void> | void;
   onRevealGift?: (edition: OwnedEdition) => void;
   onDownloadOwned: (edition: OwnedEdition) => Promise<{
     ok?: boolean;
+    deliverableMissing?: boolean;
     externalUrl?: string | null;
     error?: string;
   } | void> | void;
+  onDownloadLicense?: (edition: OwnedEdition) => void;
 }
 
 export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
@@ -1552,6 +1538,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   library,
   orders,
   messages = [],
+  supportRequests = [],
   ordersLoading = false,
   ordersError = null,
   products,
@@ -1563,8 +1550,10 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   onSignOut,
   onRefreshOrders,
   onMarkMessageRead,
+  onMarkSupportReplyRead,
   onRevealGift,
   onDownloadOwned,
+  onDownloadLicense,
 }) => {
   const [tab, setTab] = useState<'LIBRARY' | 'ORDERS' | 'INBOX'>(initialTab);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -1572,8 +1561,12 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   const [unlockedExternalLinks, setUnlockedExternalLinks] = useState<Record<string, string>>({});
   const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({});
   const [expandedMessageId, setExpandedMessageId] = useState<string | null>(null);
+  const [expandedSupportId, setExpandedSupportId] = useState<string | null>(null);
 
-  const unreadMessagesCount = messages.filter((m) => !m.isRead).length;
+  const unreadMessagesCount =
+    messages.filter((m) => !m.isRead && !m.readAt).length +
+    supportRequests.filter((sr) => Boolean(sr.adminReply && !sr.customerReadAt)).length;
+  const totalInboxCount = messages.length + supportRequests.length;
 
   useEffect(() => {
     if (open) {
@@ -1587,20 +1580,21 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
     window.setTimeout(() => setCopiedKey(null), 1500);
   };
 
-  const handleDownloadClick = async (item: OwnedEdition) => {
-    setDownloadingId(item.productId);
-    setDownloadErrors((prev) => ({ ...prev, [item.productId]: '' }));
+  const handleDownloadClick = async (item: OwnedEdition, stateKey?: string) => {
+    const key = stateKey || item.productId;
+    setDownloadingId(key);
+    setDownloadErrors((prev) => ({ ...prev, [key]: '' }));
     try {
       const res = await onDownloadOwned(item);
       if (res && typeof res === 'object') {
         if (res.externalUrl) {
           setUnlockedExternalLinks((prev) => ({
             ...prev,
-            [item.productId]: res.externalUrl as string,
+            [key]: res.externalUrl as string,
           }));
         }
         if (res.error) {
-          setDownloadErrors((prev) => ({ ...prev, [item.productId]: res.error as string }));
+          setDownloadErrors((prev) => ({ ...prev, [key]: res.error as string }));
         }
       }
     } finally {
@@ -1725,7 +1719,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
               {unreadMessagesCount}
             </span>
           ) : (
-            <span>({messages.length})</span>
+            <span>({totalInboxCount})</span>
           )}
         </button>
       </div>
@@ -1797,20 +1791,32 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                     </button>
                   </div>
 
-                  <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       disabled={downloadingId === item.productId}
-                      onClick={() => void handleDownloadClick(item)}
-                      className="flex-1 h-9 bg-[var(--ink)] text-[var(--paper)] lbl border-0 inline-flex items-center justify-center gap-2 hover:bg-[var(--cobalt)] cursor-pointer transition-colors disabled:opacity-60"
+                      onClick={() => void handleDownloadClick(item, item.productId)}
+                      className="flex-1 min-w-[160px] h-9 px-3 bg-[var(--ink)] text-[var(--paper)] lbl border-0 inline-flex items-center justify-center gap-2 hover:bg-[var(--cobalt)] cursor-pointer transition-colors disabled:opacity-60"
                     >
                       <Download className="w-3.5 h-3.5" />
                       <span>
                         {downloadingId === item.productId
-                          ? 'Preparing Download...'
-                          : 'Download Edition Bundle'}
+                          ? 'Preparing File...'
+                          : 'Download Edition File'}
                       </span>
                     </button>
+
+                    {onDownloadLicense && (
+                      <button
+                        type="button"
+                        onClick={() => onDownloadLicense(item)}
+                        className="h-9 px-3 bg-[var(--sheet)] text-[var(--ink)] border border-[var(--rule-soft)] lbl text-[9.5px] inline-flex items-center justify-center gap-1.5 hover:border-[var(--ink)] cursor-pointer transition-colors shrink-0"
+                        title="Download license certificate (.txt)"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>License (.txt)</span>
+                      </button>
+                    )}
 
                     {onRevealGift && (
                       <button
@@ -1850,65 +1856,163 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
             </div>
           )
         ) : tab === 'INBOX' ? (
-          messages.length === 0 ? (
+          messages.length === 0 && supportRequests.length === 0 ? (
             <div className="py-14 text-center space-y-2">
               <Mail className="w-6 h-6 mx-auto text-[var(--muted)]" strokeWidth={1.4} />
               <p className="font-serif-editorial text-2xl m-0">Your inbox is empty.</p>
               <p className="text-[13px] text-[var(--muted)] m-0">
-                Direct updates, order notes, and cashback payout notifications from AuraX will appear here.
+                Support ticket replies, order notes, and direct messages from AuraX will appear here.
               </p>
             </div>
           ) : (
-            <div className="space-y-3">
-              {messages.map((msg) => {
-                const isExpanded = expandedMessageId === msg.id;
-                return (
-                  <div
-                    key={msg.id}
-                    className={`p-4 border transition-colors ${
-                      msg.isRead
-                        ? 'bg-[var(--paper)] border-[var(--rule-soft)]'
-                        : 'bg-[var(--sheet)] border-[var(--cobalt)]'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setExpandedMessageId(isExpanded ? null : msg.id);
-                        if (!msg.isRead) {
-                          void onMarkMessageRead?.(msg.id);
-                        }
-                      }}
-                      className="w-full text-left bg-transparent border-0 p-0 cursor-pointer space-y-1.5"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-serif-editorial text-xl text-[var(--ink)]">
-                          {msg.subject}
-                        </span>
-                        {!msg.isRead ? (
-                          <span className="lbl text-[8.5px] px-1.5 py-0.5 bg-[var(--cobalt)] text-white">
-                            Unread
-                          </span>
-                        ) : (
-                          <span className="lbl text-[8.5px] text-[var(--muted)]">Read</span>
+            <div className="space-y-5">
+              {supportRequests.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="lbl text-[10px] text-[var(--cobalt)] inline-flex items-center gap-1.5">
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>My Support Requests &amp; Replies ({supportRequests.length})</span>
+                  </div>
+                  {supportRequests.map((sr) => {
+                    const isUnreadReply = Boolean(sr.adminReply && !sr.customerReadAt);
+                    const isExpanded = expandedSupportId === sr.id;
+                    return (
+                      <div
+                        key={sr.id}
+                        className={`p-4 border transition-colors space-y-2 ${
+                          isUnreadReply
+                            ? 'bg-[var(--sheet)] border-[var(--cobalt)]'
+                            : 'bg-[var(--paper)] border-[var(--rule-soft)]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExpandedSupportId(isExpanded ? null : sr.id);
+                            if (isUnreadReply) {
+                              void onMarkSupportReplyRead?.(sr.id);
+                            }
+                          }}
+                          className="w-full text-left bg-transparent border-0 p-0 cursor-pointer space-y-1.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="lbl text-[10px] text-[var(--cobalt)]">
+                              {sr.ticketCode} · {sr.topic}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              {isUnreadReply && (
+                                <span className="lbl text-[8.5px] px-1.5 py-0.5 bg-[var(--vermilion)] text-white">
+                                  New Reply
+                                </span>
+                              )}
+                              <span className="lbl text-[8.5px] px-1.5 py-0.5 border border-[var(--rule-soft)] uppercase">
+                                {sr.status.replace('_', ' ')}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="text-[12.5px] text-[var(--ink)] line-clamp-2">
+                            {sr.message}
+                          </div>
+                          <div className="text-[11px] text-[var(--muted)]">
+                            Submitted {new Date(sr.createdAt).toLocaleString()}
+                          </div>
+                        </button>
+
+                        {(isExpanded || isUnreadReply) && (
+                          <div className="pt-2.5 border-t border-[var(--rule-soft)] space-y-2 text-[12.5px]">
+                            <div>
+                              <div className="lbl text-[9px] text-[var(--muted)] mb-0.5">
+                                Your Request
+                              </div>
+                              <p className="m-0 text-[var(--ink)] whitespace-pre-line">{sr.message}</p>
+                            </div>
+                            {sr.adminReply ? (
+                              <div className="p-3 bg-[var(--sheet)] border border-[var(--cobalt)]/45 space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="lbl text-[9px] text-[var(--cobalt)]">
+                                    AuraX Support Reply
+                                  </span>
+                                  {sr.repliedAt && (
+                                    <span className="text-[10.5px] text-[var(--muted)]">
+                                      {new Date(sr.repliedAt).toLocaleString()}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="m-0 text-[var(--ink)] whitespace-pre-line leading-relaxed">
+                                  {sr.adminReply}
+                                </p>
+                              </div>
+                            ) : (
+                              <div className="text-[11.5px] text-[var(--muted)]">
+                                Awaiting reply from AuraX Support.
+                              </div>
+                            )}
+                          </div>
                         )}
                       </div>
-                      <div className="text-[11px] text-[var(--muted)]">
-                        {new Date(msg.createdAt).toLocaleString()}
+                    );
+                  })}
+                </div>
+              )}
+
+              {messages.length > 0 && (
+                <div className="space-y-3">
+                  {supportRequests.length > 0 && (
+                    <div className="lbl text-[10px] text-[var(--cobalt)]">
+                      Direct AuraX Messages ({messages.length})
+                    </div>
+                  )}
+                  {messages.map((msg) => {
+                    const isRead = Boolean(msg.isRead || msg.readAt);
+                    const isExpanded = expandedMessageId === msg.id;
+                    return (
+                      <div
+                        key={msg.id}
+                        className={`p-4 border transition-colors ${
+                          isRead
+                            ? 'bg-[var(--paper)] border-[var(--rule-soft)]'
+                            : 'bg-[var(--sheet)] border-[var(--cobalt)]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExpandedMessageId(isExpanded ? null : msg.id);
+                            if (!isRead) {
+                              void onMarkMessageRead?.(msg.id);
+                            }
+                          }}
+                          className="w-full text-left bg-transparent border-0 p-0 cursor-pointer space-y-1.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-serif-editorial text-xl text-[var(--ink)]">
+                              {msg.subject}
+                            </span>
+                            {!isRead ? (
+                              <span className="lbl text-[8.5px] px-1.5 py-0.5 bg-[var(--cobalt)] text-white">
+                                Unread
+                              </span>
+                            ) : (
+                              <span className="lbl text-[8.5px] text-[var(--muted)]">Read</span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-[var(--muted)]">
+                            {new Date(msg.createdAt).toLocaleString()}
+                          </div>
+                        </button>
+                        {isExpanded ? (
+                          <div className="mt-3 pt-3 border-t border-[var(--rule-soft)] text-[13.5px] leading-relaxed text-[var(--ink)] whitespace-pre-line">
+                            {msg.body}
+                          </div>
+                        ) : (
+                          <p className="text-[12.5px] text-[var(--muted)] m-0 mt-1.5 line-clamp-2">
+                            {msg.body}
+                          </p>
+                        )}
                       </div>
-                    </button>
-                    {isExpanded ? (
-                      <div className="mt-3 pt-3 border-t border-[var(--rule-soft)] text-[13.5px] leading-relaxed text-[var(--ink)] whitespace-pre-line">
-                        {msg.body}
-                      </div>
-                    ) : (
-                      <p className="text-[12.5px] text-[var(--muted)] m-0 mt-1.5 line-clamp-2">
-                        {msg.body}
-                      </p>
-                    )}
-                  </div>
-                );
-              })}
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )
         ) : orders.length === 0 ? (
@@ -1991,15 +2095,15 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                     <div className="p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-1 text-[11.5px]">
                       <div className="flex items-center justify-between gap-2">
                         <span className="lbl text-[9px] text-[var(--cobalt)]">
-                          Cashback · {order.cashback.couponCode}
+                          Test Cashback · {order.cashback.couponCode}
                         </span>
                         <span className="lbl text-[8.5px] px-1.5 py-0.5 border border-[var(--rule-soft)]">
                           {order.cashback.cashbackStatus}
                         </span>
                       </div>
                       <div className="flex items-center justify-between">
-                        <span>
-                          UPI: <code className="font-mono">{order.cashback.upiId}</code>
+                        <span className="text-[var(--muted)]">
+                          Test-Only ({order.cashback.cashbackPercent}% · No real payout)
                         </span>
                         <strong className="tabular-nums">
                           {formatInrExact(order.cashback.cashbackAmountInr)}
@@ -2007,7 +2111,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                       </div>
                       {order.cashback.payoutReference && (
                         <div className="text-[11px] text-[var(--muted)]">
-                          Payout Ref: <code className="font-mono">{order.cashback.payoutReference}</code>
+                          Test Ref: <code className="font-mono">{order.cashback.payoutReference}</code>
                         </div>
                       )}
                     </div>
@@ -2054,15 +2158,93 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                   })()}
 
                   {isPaid && (
-                    <div className="pt-1">
+                    <div className="pt-2 border-t border-[var(--rule-soft)] space-y-2">
+                      {order.items.map((it) => {
+                        const matchedLib =
+                          library.find(
+                            (l) => l.productId === it.productId && l.orderId === order.id,
+                          ) || library.find((l) => l.productId === it.productId);
+                        const matchedProd = products.find((p) => p.id === it.productId);
+                        const editionForDownload: OwnedEdition = matchedLib || {
+                          productId: it.productId,
+                          title: it.title,
+                          categoryLabel: matchedProd?.categoryLabel || 'Edition',
+                          shortFormat: matchedProd?.shortFormat || 'Digital',
+                          version: matchedProd?.version || 'v1.0',
+                          purchasedAt: order.paidAt || order.createdAt,
+                          licenseKey: `ORDER-${order.id}`,
+                          orderId: order.id,
+                        };
+                        const itemStateKey = `${order.id}:${it.productId}`;
+                        return (
+                          <div key={it.productId} className="space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={downloadingId === itemStateKey}
+                                onClick={() =>
+                                  void handleDownloadClick(editionForDownload, itemStateKey)
+                                }
+                                className="flex-1 min-w-[150px] h-8 px-3 bg-[#173A2B] text-[#E9F7EF] lbl text-[9.5px] border-0 inline-flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--cobalt)] transition-colors disabled:opacity-60"
+                              >
+                                <Download className="w-3 h-3" />
+                                <span>
+                                  {downloadingId === itemStateKey
+                                    ? 'Preparing...'
+                                    : order.items.length > 1
+                                      ? `Download ${it.title}`
+                                      : 'Download File'}
+                                </span>
+                              </button>
+                              {onDownloadLicense && (
+                                <button
+                                  type="button"
+                                  onClick={() => onDownloadLicense(editionForDownload)}
+                                  className="h-8 px-2.5 bg-[var(--sheet)] text-[var(--ink)] border border-[var(--rule-soft)] lbl text-[9px] inline-flex items-center gap-1 cursor-pointer hover:border-[var(--ink)]"
+                                >
+                                  <FileText className="w-3 h-3" />
+                                  <span>License (.txt)</span>
+                                </button>
+                              )}
+                            </div>
+
+                            {unlockedExternalLinks[itemStateKey] && (
+                              <a
+                                href={unlockedExternalLinks[itemStateKey]}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="w-full h-8 bg-[var(--cobalt)] text-white lbl text-[9.5px] inline-flex items-center justify-center gap-1.5 hover:bg-[var(--ink)] transition-colors no-underline"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>Open External Link ({it.title})</span>
+                              </a>
+                            )}
+
+                            {downloadErrors[itemStateKey] && (
+                              <div
+                                role="alert"
+                                className="p-2 bg-[var(--sheet)] border border-[var(--vermilion)] text-[11px] text-[var(--vermilion)]"
+                              >
+                                {downloadErrors[itemStateKey]}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+
                       <button
                         type="button"
                         onClick={() => setTab('LIBRARY')}
-                        className="w-full h-8 bg-[#173A2B] text-[#E9F7EF] lbl text-[9.5px] border-0 inline-flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--cobalt)] transition-colors"
+                        className="w-full h-8 bg-transparent text-[var(--ink)] lbl text-[9.5px] border border-[var(--rule-soft)] inline-flex items-center justify-center gap-1.5 cursor-pointer hover:border-[var(--cobalt)] hover:text-[var(--cobalt)] transition-colors"
                       >
-                        <Download className="w-3 h-3" />
-                        <span>Unlocked · Open Library to Download</span>
+                        <span>Open Library Vault</span>
                       </button>
+                    </div>
+                  )}
+
+                  {(order.status === 'Rejected' || order.status === 'Failed') && (
+                    <div className="pt-1.5 border-t border-[var(--rule-soft)] text-[11.5px] text-[var(--vermilion)]">
+                      Order {order.status.toLowerCase()} — unpaid or declined. Digital downloads remain locked.
                     </div>
                   )}
                 </div>

@@ -4,7 +4,6 @@ import { getServiceClient, requireAuthenticatedUser } from '../_shared/supabaseA
 import {
   computeAuthoritativeOrderPricing,
   computeExpectedCashbackInr,
-  isValidUpiId,
   loadLiveCmsProducts,
   resolveSafePaymentUrl,
   type RequestedCartItem,
@@ -155,7 +154,6 @@ Deno.serve(async (req: Request) => {
     customerEmail?: string;
     idempotencyKey?: string;
     couponCode?: string;
-    upiId?: string;
   };
   try {
     body = await req.json();
@@ -225,28 +223,6 @@ Deno.serve(async (req: Request) => {
   }
 
   const rawCouponCode = typeof body.couponCode === 'string' ? body.couponCode.trim().toUpperCase() : '';
-  const rawUpiId = typeof body.upiId === 'string' ? body.upiId.trim() : '';
-
-  if (rawCouponCode && !isValidUpiId(rawUpiId)) {
-    return jsonResponse(
-      {
-        error:
-          'Please enter a valid UPI ID (example: name@okaxis) to receive your post-purchase cashback.',
-      },
-      400,
-      {},
-      req,
-    );
-  }
-
-  if (rawUpiId && !isValidUpiId(rawUpiId)) {
-    return jsonResponse(
-      { error: 'The UPI ID format is invalid. Use format like name@bank.' },
-      400,
-      {},
-      req,
-    );
-  }
 
   const idempotencyKey =
     typeof body.idempotencyKey === 'string' && /^[a-zA-Z0-9_-]{8,128}$/.test(body.idempotencyKey.trim())
@@ -434,7 +410,7 @@ Deno.serve(async (req: Request) => {
           coupon_id: validatedCoupon.coupon.id,
           coupon_code: validatedCoupon.coupon.code,
           customer_id: auth.user.id,
-          upi_id: rawUpiId,
+          upi_id: 'TEST-ONLY',
           paid_amount_inr: pricing.finalAmountInr,
           cashback_percent: validatedCoupon.cashbackPercent,
           cashback_amount_inr: validatedCoupon.expectedCashbackInr,

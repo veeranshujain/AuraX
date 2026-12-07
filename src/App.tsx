@@ -27,6 +27,7 @@ import {
   OrderRecord,
   OwnedEdition,
   StoreState,
+  downloadEditionLicenseFile,
   loadStoreState,
   saveStoreState,
 } from './utils/storage';
@@ -44,10 +45,10 @@ import {
   consumePendingAdminOAuthFlag,
   consumePendingCustomerDrawerFlag,
   fetchMyCustomerMessages,
-  fetchProductReviews,
   fetchRemoteCmsPayload,
   getAuthenticatedCustomerProfile,
   inspectUrlOAuthAndAdminTrigger,
+  isSupabaseConfigured,
   markCustomerMessageRead,
   onSupabaseAuthStateChange,
   publishRemoteCmsPayload,
@@ -57,9 +58,13 @@ import {
   verifySupabaseAdminAccess,
 } from './utils/supabaseCms';
 import {
+  type SupportRequestRecord,
   createCheckoutOrder,
   downloadProtectedEdition,
   fetchCustomerOrdersAndLibrary,
+  fetchMySupportRequests,
+  markCustomerSupportReplyRead,
+  submitCustomerSupportRequest,
   uploadPrivateProductDeliverableFile,
   upsertProtectedProductDeliverable,
 } from './utils/supabaseOrders';
@@ -115,6 +120,9 @@ export default function App() {
   const [ordersError, setOrdersError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [customerMessages, setCustomerMessages] = useState<CustomerMessage[]>([]);
+  const [customerSupportRequests, setCustomerSupportRequests] = useState<SupportRequestRecord[]>([]);
+  const [reviewsRefreshKey, setReviewsRefreshKey] = useState(0);
+  const [chapterViewerOpen, setChapterViewerOpen] = useState(false);
   const [giftRevealTarget, setGiftRevealTarget] = useState<{
     edition: OwnedEdition;
     cashback?: OrderCashbackSummary;
@@ -128,6 +136,11 @@ export default function App() {
     if (typeof window === 'undefined') return null;
     return isKnownAppPath(window.location.pathname) ? null : window.location.pathname;
   });
+  const pendingDeepLinkProductIdRef = useRef<string | null>(
+    typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search).get('product')?.trim() || null
+      : null,
+  );
 
   const showToast = useCallback((message: string, tone: 'info' | 'error' = 'info') => {
     if (toastTimerRef.current) {
@@ -169,6 +182,7 @@ export default function App() {
         library: [],
       }));
       setCustomerMessages([]);
+      setCustomerSupportRequests([]);
       setGiftRevealTarget(null);
       setOrdersError(null);
       return;
@@ -182,13 +196,17 @@ export default function App() {
     void syncCustomerProfile();
 
     setOrdersLoading(true);
-    const [res, msgRes] = await Promise.all([
+    const [res, msgRes, suppRes] = await Promise.all([
       fetchCustomerOrdersAndLibrary(),
       fetchMyCustomerMessages(),
+      fetchMySupportRequests(),
     ]);
     setOrdersLoading(false);
     if (msgRes.ok) {
       setCustomerMessages(msgRes.messages);
+    }
+    if (suppRes.ok) {
+      setCustomerSupportRequests(suppRes.requests);
     }
     if (!res.ok) {
       setOrdersError(res.error || 'Failed to load orders from Supabase.');
@@ -291,21 +309,8 @@ export default function App() {
 
   const loadRemoteCms = useCallback(async () => {
     setCmsStatus((prev) => ({ ...prev, loading: true, error: null }));
-    const [res, dbReviewsRes] = await Promise.all([
-      fetchRemoteCmsPayload(),
-      fetchProductReviews(),
-    ]);
+    const res = await fetchRemoteCmsPayload();
     if (!res.ok) {
-      if (dbReviewsRes.ok && dbReviewsRes.reviews.length > 0) {
-        setStore((prev) => {
-          const map = new Map<string, ProductReview>();
-          dbReviewsRes.reviews.forEach((r) => map.set(r.id, r));
-          prev.reviews.forEach((r) => {
-            if (!map.has(r.id)) map.set(r.id, r);
-          });
-          return { ...prev, reviews: Array.from(map.values()) };
-        });
-      }
       setCmsStatus((prev) => ({
         ...prev,
         loading: false,
@@ -316,24 +321,14 @@ export default function App() {
 
     if (res.payload) {
       const payload = res.payload;
-      setStore((prev) => {
-        const cmsReviews = payload.reviews ?? prev.reviews;
-        const map = new Map<string, ProductReview>();
-        if (dbReviewsRes.ok) {
-          dbReviewsRes.reviews.forEach((r) => map.set(r.id, r));
-        }
-        cmsReviews.forEach((r) => {
-          if (!map.has(r.id)) map.set(r.id, r);
-        });
-        return {
-          ...prev,
-          products: payload.products,
-          siteContent: payload.siteContent,
-          faqs: payload.faqs,
-          insights: payload.insights,
-          reviews: Array.from(map.values()),
-        };
-      });
+      setStore((prev) => ({
+        ...prev,
+        products: payload.products,
+        siteContent: payload.siteContent,
+        faqs: payload.faqs,
+        insights: payload.insights,
+        reviews: isSupabaseConfigured() ? [] : prev.reviews,
+      }));
       setCmsStatus({
         loading: false,
         syncing: false,
@@ -342,16 +337,6 @@ export default function App() {
         remoteRowEmpty: false,
       });
     } else {
-      if (dbReviewsRes.ok && dbReviewsRes.reviews.length > 0) {
-        setStore((prev) => {
-          const map = new Map<string, ProductReview>();
-          dbReviewsRes.reviews.forEach((r) => map.set(r.id, r));
-          prev.reviews.forEach((r) => {
-            if (!map.has(r.id)) map.set(r.id, r);
-          });
-          return { ...prev, reviews: Array.from(map.values()) };
-        });
-      }
       setCmsStatus({
         loading: false,
         syncing: false,
@@ -366,6 +351,50 @@ export default function App() {
   useEffect(() => {
     void loadRemoteCms();
   }, [loadRemoteCms]);
+
+  const stripProductQueryParam = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const parsed = new URL(window.location.href);
+      if (parsed.searchParams.has('product')) {
+        parsed.searchParams.delete('product');
+        const nextUrl = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+        window.history.replaceState(window.history.state, '', nextUrl);
+      }
+    } catch {
+      // Ignore malformed URL errors gracefully
+    }
+  }, []);
+
+  // Open ?product=<id> deep-linked product sheet once products/CMS resolve
+  useEffect(() => {
+    const deepId = pendingDeepLinkProductIdRef.current;
+    if (!deepId || drawer !== 'NONE' || passwordRecoveryActive) return;
+
+    const matched =
+      store.products.find((p) => p.id === deepId) ||
+      store.products.find((p) => p.id.toLowerCase() === deepId.toLowerCase());
+
+    if (matched) {
+      pendingDeepLinkProductIdRef.current = null;
+      setAdminPreviewProduct(null);
+      setInspectOriginRect(null);
+      setActiveProductId(matched.id);
+      setInspectingId(matched.id);
+      return;
+    }
+
+    if (!cmsStatus.loading) {
+      pendingDeepLinkProductIdRef.current = null;
+      stripProductQueryParam();
+    }
+  }, [
+    cmsStatus.loading,
+    drawer,
+    passwordRecoveryActive,
+    store.products,
+    stripProductQueryParam,
+  ]);
 
   // Persist store changes to localStorage
   useEffect(() => {
@@ -394,14 +423,99 @@ export default function App() {
     };
   }, []);
 
+  // Close Chapter Viewer automatically if DetailSheet closes or switches product
+  useEffect(() => {
+    if (!inspectingId) {
+      setChapterViewerOpen(false);
+    }
+  }, [inspectingId]);
+
+  // Step-by-step Mobile & Browser Back Navigation Coordinator for active modals/drawers
+  const historyOverlayDepthRef = useRef(0);
+  const ignoreNextPopStateRef = useRef(0);
+  const overlayRefs = useRef({
+    drawer,
+    inspectingId,
+    giftRevealTarget,
+    editTarget,
+    isAdmin: adminAuth.isAdmin,
+    chapterViewerOpen,
+  });
+  overlayRefs.current = {
+    drawer,
+    inspectingId,
+    giftRevealTarget,
+    editTarget,
+    isAdmin: adminAuth.isAdmin,
+    chapterViewerOpen,
+  };
+
+  const activeOverlayDepth =
+    (drawer !== 'NONE' ? 1 : 0) +
+    (inspectingId ? 1 : 0) +
+    (giftRevealTarget ? 1 : 0) +
+    (adminAuth.isAdmin && editTarget ? 1 : 0) +
+    (chapterViewerOpen ? 1 : 0);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (activeOverlayDepth > historyOverlayDepthRef.current) {
+      while (historyOverlayDepthRef.current < activeOverlayDepth) {
+        historyOverlayDepthRef.current += 1;
+        window.history.pushState(
+          { __auraxOverlayDepth: historyOverlayDepthRef.current },
+          '',
+          window.location.href,
+        );
+      }
+    } else if (activeOverlayDepth < historyOverlayDepthRef.current) {
+      const diff = historyOverlayDepthRef.current - activeOverlayDepth;
+      historyOverlayDepthRef.current = activeOverlayDepth;
+      ignoreNextPopStateRef.current += 1;
+      window.history.go(-diff);
+    }
+  }, [activeOverlayDepth]);
+
   useEffect(() => {
     const onPopState = () => {
       const p = window.location.pathname;
       setNotFoundPath(isKnownAppPath(p) ? null : p);
+
+      if (ignoreNextPopStateRef.current > 0) {
+        ignoreNextPopStateRef.current -= 1;
+        if (!overlayRefs.current.inspectingId && historyOverlayDepthRef.current === 0) {
+          stripProductQueryParam();
+        }
+        return;
+      }
+
+      const curr = overlayRefs.current;
+      if (curr.chapterViewerOpen) {
+        historyOverlayDepthRef.current = Math.max(0, historyOverlayDepthRef.current - 1);
+        setChapterViewerOpen(false);
+      } else if (curr.isAdmin && curr.editTarget) {
+        historyOverlayDepthRef.current = Math.max(0, historyOverlayDepthRef.current - 1);
+        setEditTarget(null);
+      } else if (curr.giftRevealTarget) {
+        historyOverlayDepthRef.current = Math.max(0, historyOverlayDepthRef.current - 1);
+        setGiftRevealTarget(null);
+      } else if (curr.inspectingId) {
+        historyOverlayDepthRef.current = Math.max(0, historyOverlayDepthRef.current - 1);
+        setInspectingId(null);
+        setAdminPreviewProduct(null);
+        stripProductQueryParam();
+        if (returnToAdminAfterPreviewRef.current) {
+          returnToAdminAfterPreviewRef.current = false;
+          setDrawer('ADMIN');
+        }
+      } else if (curr.drawer !== 'NONE') {
+        historyOverlayDepthRef.current = Math.max(0, historyOverlayDepthRef.current - 1);
+        setDrawer('NONE');
+      }
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+  }, [stripProductQueryParam]);
 
   // Global Escape + private Admin shortcut (Ctrl/Cmd + Shift + A)
   useEffect(() => {
@@ -426,17 +540,26 @@ export default function App() {
       }
 
       if (e.key !== 'Escape') return;
-      if (editTarget) {
+      if (chapterViewerOpen) {
+        setChapterViewerOpen(false);
+      } else if (editTarget) {
         setEditTarget(null);
+      } else if (giftRevealTarget) {
+        setGiftRevealTarget(null);
       } else if (drawer !== 'NONE') {
         setDrawer('NONE');
       } else if (inspectingId) {
         setInspectingId(null);
+        setAdminPreviewProduct(null);
+        if (returnToAdminAfterPreviewRef.current) {
+          returnToAdminAfterPreviewRef.current = false;
+          setDrawer('ADMIN');
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [drawer, inspectingId, editTarget]);
+  }, [chapterViewerOpen, drawer, inspectingId, editTarget, giftRevealTarget]);
 
   // Active nav highlight via IntersectionObserver for both desktop & <1024px mobile subnav
   useEffect(() => {
@@ -638,7 +761,7 @@ export default function App() {
       name: string,
       email: string,
       idempotencyKey?: string,
-      options?: { couponCode?: string; upiId?: string },
+      options?: { couponCode?: string },
     ): Promise<{
       ok: boolean;
       order?: OrderRecord;
@@ -663,7 +786,6 @@ export default function App() {
         customerEmail: email,
         idempotencyKey,
         couponCode: options?.couponCode,
-        upiId: options?.upiId,
       });
 
       if (res.ok && res.order) {
@@ -680,14 +802,27 @@ export default function App() {
   );
 
   const handleMarkMessageRead = useCallback(async (messageId: string) => {
+    const nowIso = new Date().toISOString();
     setCustomerMessages((prev) =>
       prev.map((m) =>
-        m.id === messageId && !m.readAt
-          ? { ...m, readAt: new Date().toISOString() }
+        m.id === messageId && (!m.isRead || !m.readAt)
+          ? { ...m, isRead: true, readAt: m.readAt || nowIso }
           : m,
       ),
     );
     await markCustomerMessageRead(messageId);
+  }, []);
+
+  const handleMarkSupportReplyRead = useCallback(async (requestId: string) => {
+    const nowIso = new Date().toISOString();
+    setCustomerSupportRequests((prev) =>
+      prev.map((sr) =>
+        sr.id === requestId && !sr.customerReadAt
+          ? { ...sr, customerReadAt: nowIso }
+          : sr,
+      ),
+    );
+    await markCustomerSupportReplyRead(requestId);
   }, []);
 
   const handleOpenGiftRevealForEdition = useCallback((edition: OwnedEdition) => {
@@ -751,20 +886,37 @@ export default function App() {
             (l) => l.productId === it.productId && l.orderId === order.id,
           ) || storeRef.current.library.find((l) => l.productId === it.productId);
         const product = storeRef.current.products.find((p) => p.id === it.productId);
-        if (owned) {
-          const res = await downloadProtectedEdition(owned, product, order.customerName);
-          if (!res.ok) {
-            const msg = res.error || 'Unable to verify paid entitlement for download.';
-            setDownloadError(msg);
-            return { ok: false, externalUrls, error: msg };
-          }
-          if (res.externalUrl) {
-            externalUrls.push({ title: it.title, url: res.externalUrl });
-          }
+        const targetOwned: OwnedEdition = owned || {
+          productId: it.productId,
+          title: it.title || product?.title || it.productId,
+          categoryLabel: product?.categoryLabel || 'Edition',
+          shortFormat: product?.shortFormat || 'Digital Edition',
+          version: product?.version || 'v1.0',
+          licenseKey: 'AURAX-VERIFIED',
+          orderId: order.id,
+          purchasedAt: order.paidAt || order.createdAt,
+        };
+        const res = await downloadProtectedEdition(targetOwned, product, order.customerName);
+        if (!res.ok) {
+          const msg = res.error || 'Unable to verify paid entitlement for download.';
+          setDownloadError(msg);
+          return { ok: false, externalUrls, error: msg };
+        }
+        if (res.externalUrl) {
+          externalUrls.push({ title: it.title, url: res.externalUrl });
         }
       }
       showToast('Edition bundle downloaded.');
       return { ok: true, externalUrls };
+    },
+    [showToast],
+  );
+
+  const handleDownloadLicense = useCallback(
+    (edition: OwnedEdition) => {
+      const product = storeRef.current.products.find((p) => p.id === edition.productId);
+      downloadEditionLicenseFile(edition, product, storeRef.current.user?.name);
+      showToast(`Downloaded license (.txt) for "${edition.title}".`);
     },
     [showToast],
   );
@@ -792,6 +944,7 @@ export default function App() {
     setEditMode(false);
     setEditTarget(null);
     setCustomerMessages([]);
+    setCustomerSupportRequests([]);
     setGiftRevealTarget(null);
     setStore((prev) => ({
       ...prev,
@@ -804,12 +957,40 @@ export default function App() {
   }, [refreshAdminAuth, showToast]);
 
   const handleSubmitSupportTicket = useCallback(
-    (ticket: { name: string; email: string; topic: string; message: string }) => {
+    async (ticket: {
+      name: string;
+      email: string;
+      topic: string;
+      message: string;
+    }): Promise<{ ok: boolean; ticketCode?: string; error?: string }> => {
+      if (isSupabaseConfigured()) {
+        const res = await submitCustomerSupportRequest({
+          requesterName: ticket.name,
+          requesterEmail: ticket.email,
+          topic: ticket.topic,
+          message: ticket.message,
+        });
+        if (!res.ok || !res.request) {
+          const msg = res.error || 'Unable to submit support request.';
+          showToast(msg, 'error');
+          return { ok: false, error: msg };
+        }
+        if (storeRef.current.user) {
+          const suppRes = await fetchMySupportRequests();
+          if (suppRes.ok) {
+            setCustomerSupportRequests(suppRes.requests);
+          }
+        }
+        showToast(`Support request ${res.request.ticketCode} submitted.`);
+        return { ok: true, ticketCode: res.request.ticketCode };
+      }
+
+      const fallbackCode = `TKT-${Math.floor(1000 + Math.random() * 9000)}`;
       setStore((prev) => ({
         ...prev,
         supportTickets: [
           {
-            id: `TKT-${Math.floor(1000 + Math.random() * 9000)}`,
+            id: fallbackCode,
             createdAt: new Date().toISOString(),
             name: ticket.name,
             email: ticket.email,
@@ -821,6 +1002,7 @@ export default function App() {
         ],
       }));
       showToast('Support request submitted. We will reply within 12 hours.');
+      return { ok: true, ticketCode: fallbackCode };
     },
     [showToast],
   );
@@ -914,28 +1096,8 @@ export default function App() {
         };
       }
 
-      const nextPublicMetadata: Product = uploadedStorage
-        ? {
-            ...publicMetadata,
-            digitalFileName: uploadedStorage.fileName,
-          }
-        : options?.clearDigitalFile
-          ? {
-              ...publicMetadata,
-              digitalFileName: undefined,
-            }
-          : publicMetadata;
-
-      const idx = curr.products.findIndex((p) => p.id === product.id);
-      const nextProducts = sortProductsByCategorySequence(
-        idx >= 0
-          ? curr.products.map((p) => (p.id === product.id ? nextPublicMetadata : p))
-          : [nextPublicMetadata, ...curr.products],
-      );
-      const cmsRes = await commitCmsState({ ...curr, products: nextProducts });
-      if (!cmsRes.ok) return cmsRes;
-
       const shouldSyncDeliverable =
+        Boolean(uploadedStorage) ||
         options !== undefined ||
         digitalFileDataUrl !== undefined ||
         deliverableExternalUrl !== undefined;
@@ -965,10 +1127,31 @@ export default function App() {
             ok: false,
             error:
               delivRes.error ||
-              'Product saved, but failed to store protected digital deliverable.',
+              'Failed to store protected digital deliverable metadata.',
           };
         }
       }
+
+      const nextPublicMetadata: Product = uploadedStorage
+        ? {
+            ...publicMetadata,
+            digitalFileName: uploadedStorage.fileName,
+          }
+        : options?.clearDigitalFile
+          ? {
+              ...publicMetadata,
+              digitalFileName: undefined,
+            }
+          : publicMetadata;
+
+      const idx = curr.products.findIndex((p) => p.id === product.id);
+      const nextProducts = sortProductsByCategorySequence(
+        idx >= 0
+          ? curr.products.map((p) => (p.id === product.id ? nextPublicMetadata : p))
+          : [nextPublicMetadata, ...curr.products],
+      );
+      const cmsRes = await commitCmsState({ ...curr, products: nextProducts });
+      if (!cmsRes.ok) return cmsRes;
 
       showToast(`"${product.title}" saved live to Supabase.`);
       return cmsRes;
@@ -1107,6 +1290,7 @@ export default function App() {
           ...prev,
           reviews: [res.review!, ...prev.reviews.filter((r) => r.id !== res.review!.id)],
         }));
+        setReviewsRefreshKey((k) => k + 1);
         showToast('Review published.');
         return { ok: true };
       }
@@ -1471,11 +1655,14 @@ export default function App() {
         isWishlisted={inspectingProduct ? store.wishlist.includes(inspectingProduct.id) : false}
         ownedEdition={inspectingOwned}
         reviews={store.reviews}
+        reviewsRefreshKey={reviewsRefreshKey}
         defaultReviewerName={store.user?.name}
         currentUserId={store.user?.id}
         editMode={editMode && adminAuth.isAdmin}
         isAdmin={!adminAuth.checking && adminAuth.isAdmin}
         isSignedIn={Boolean(store.user)}
+        chapterViewerOpen={chapterViewerOpen}
+        onChapterViewerOpenChange={setChapterViewerOpen}
         onRequestLogin={() => {
           setInspectingId(null);
           setAdminPreviewProduct(null);
@@ -1508,6 +1695,7 @@ export default function App() {
           setDrawer('BAG');
         }}
         onDownloadOwned={handleDownloadOwned}
+        onDownloadLicense={handleDownloadLicense}
         onAddReview={handleAddReview}
       />
 
@@ -1581,7 +1769,12 @@ export default function App() {
                     }}
                     className="h-9 px-3 border border-[var(--rule-soft)] bg-[var(--sheet)] text-[var(--ink)] lbl text-[10px] text-left cursor-pointer hover:border-[var(--ink)]"
                   >
-                    Inbox ({customerMessages.filter((m) => !m.readAt).length} unread)
+                    Inbox (
+                    {customerMessages.filter((m) => !m.isRead && !m.readAt).length +
+                      customerSupportRequests.filter(
+                        (sr) => Boolean(sr.adminReply && !sr.customerReadAt),
+                      ).length}{' '}
+                    unread)
                   </button>
                   <button
                     type="button"
@@ -1667,6 +1860,7 @@ export default function App() {
         library={store.library}
         orders={store.orders}
         messages={customerMessages}
+        supportRequests={customerSupportRequests}
         ordersLoading={ordersLoading}
         ordersError={ordersError}
         products={store.products}
@@ -1686,7 +1880,9 @@ export default function App() {
         onSignOut={handleSignOut}
         onRefreshOrders={syncCustomerSessionAndOrders}
         onDownloadOwned={handleDownloadOwned}
+        onDownloadLicense={handleDownloadLicense}
         onMarkMessageRead={handleMarkMessageRead}
+        onMarkSupportReplyRead={handleMarkSupportReplyRead}
         onRevealGift={handleOpenGiftRevealForEdition}
       />
 
@@ -1717,6 +1913,7 @@ export default function App() {
         onPreviewProduct={handlePreviewProductFromAdmin}
         onDeleteProduct={handleDeleteProduct}
         onAdminOrdersUpdated={syncCustomerSessionAndOrders}
+        onReviewsChanged={() => setReviewsRefreshKey((k) => k + 1)}
         onUpdateSiteContent={handleUpdateSiteContent}
         onUpdateInsights={handleUpdateInsights}
         onSaveFaq={handleSaveFaq}
@@ -1754,6 +1951,7 @@ export default function App() {
         cashback={giftRevealTarget?.cashback}
         onClose={() => setGiftRevealTarget(null)}
         onOpenProduct={handleDownloadOwned}
+        onDownloadLicense={handleDownloadLicense}
         onOpenLibrary={() => {
           setLibraryInitialTab('LIBRARY');
           setDrawer('LIBRARY');

@@ -13,6 +13,7 @@ import {
   Plus,
   Search,
   Send,
+  Share2,
   ShieldCheck,
   ShoppingBag,
   Sparkles,
@@ -27,6 +28,8 @@ import {
   Product,
   SiteContent,
   TESTIMONIALS,
+  buildProductWhatsAppShareUrl,
+  formatDisplayRating,
   formatDynamicCopyright,
   formatInrPrice,
   getBasePriceInr,
@@ -98,7 +101,7 @@ interface StorefrontSectionsProps {
     email: string;
     topic: string;
     message: string;
-  }) => void;
+  }) => Promise<{ ok: boolean; ticketCode?: string; error?: string }> | void;
   onNavigateSection?: (sectionId: string) => void;
 }
 
@@ -142,6 +145,8 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
   const [ticketMsg, setTicketMsg] = useState('');
   const [ticketError, setTicketError] = useState('');
   const [ticketSent, setTicketSent] = useState(false);
+  const [ticketSubmitting, setTicketSubmitting] = useState(false);
+  const [submittedTicketCode, setSubmittedTicketCode] = useState('');
 
   const wishlistSet = useMemo(() => new Set(wishlist), [wishlist]);
 
@@ -377,8 +382,9 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
     }, 1100);
   };
 
-  const handleSupportSubmit = (e: React.FormEvent) => {
+  const handleSupportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (ticketSubmitting) return;
     const cleanName = ticketName.trim();
     const cleanEmail = ticketEmail.trim();
     const cleanMsg = ticketMsg.trim();
@@ -398,17 +404,29 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
     }
 
     setTicketError('');
-    onSubmitSupportTicket({
-      name: cleanName,
-      email: cleanEmail,
-      topic: ticketTopic,
-      message: cleanMsg,
-    });
-    setTicketName('');
-    setTicketEmail('');
-    setTicketMsg('');
-    setTicketSent(true);
-    window.setTimeout(() => setTicketSent(false), 5000);
+    setTicketSent(false);
+    setSubmittedTicketCode('');
+    setTicketSubmitting(true);
+    try {
+      const res = await onSubmitSupportTicket({
+        name: cleanName,
+        email: cleanEmail,
+        topic: ticketTopic,
+        message: cleanMsg,
+      });
+      if (res && !res.ok) {
+        setTicketError(res.error || 'Could not submit support request. Please try again.');
+        return;
+      }
+      setTicketName('');
+      setTicketEmail('');
+      setTicketMsg('');
+      setSubmittedTicketCode(res?.ticketCode || '');
+      setTicketSent(true);
+      window.setTimeout(() => setTicketSent(false), 7000);
+    } finally {
+      setTicketSubmitting(false);
+    }
   };
 
   const renderProductCard = (product: Product) => {
@@ -422,6 +440,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
     const effectiveInr = getEffectivePriceInr(product);
     const baseInr = getBasePriceInr(product);
     const hasDiscount = Boolean(product.discountPercent && product.discountPercent > 0 && baseInr > effectiveInr);
+    const ratingBadgeText = formatDisplayRating(product.displayRating);
 
     return (
       <article
@@ -437,12 +456,51 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
         <div>
           {/* Cover Frame */}
           <div
-            className={`relative p-5 pt-11 sm:p-8 flex items-center justify-center mb-5 overflow-hidden ${
+            className={`relative p-5 pt-12 sm:p-8 sm:pt-12 flex flex-col items-center justify-center mb-5 overflow-hidden ${
               isPremium
                 ? 'bg-[#100F0D] border border-[#D8B66B]/30'
                 : 'bg-[var(--sheet)] border border-[var(--rule-soft)]'
             }`}
           >
+            {(ratingBadgeText || editMode) && (
+              <div className="mb-2.5 flex justify-center relative z-[1]">
+                <EditableWrapper
+                  active={editMode}
+                  label={`${product.title} Display Rating`}
+                  badgePosition="inline"
+                  onEdit={() =>
+                    onEditTarget?.({
+                      kind: 'PRODUCT_RATING',
+                      productId: product.id,
+                      label: `${product.title} Rating`,
+                    })
+                  }
+                >
+                  {ratingBadgeText ? (
+                    <div
+                      className={`inline-flex items-center gap-1 px-2.5 py-0.5 border text-[11px] font-medium tabular-nums tracking-wide ${
+                        isPremium
+                          ? 'bg-[#171614]/95 border-[#D8B66B]/60 text-[#E7C983]'
+                          : 'bg-[var(--paper)]/95 border-[var(--rule-soft)] text-[var(--ink)]'
+                      }`}
+                      aria-label={`Rated ${ratingBadgeText} out of 5`}
+                    >
+                      <Star
+                        className={`w-3 h-3 fill-current ${
+                          isPremium ? 'text-[#D8B66B]' : 'text-[var(--cobalt)]'
+                        }`}
+                      />
+                      <span>{ratingBadgeText}</span>
+                    </div>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 border border-dashed border-[var(--cobalt)]/45 text-[9.5px] lbl text-[var(--cobalt)]">
+                      + Set Rating
+                    </span>
+                  )}
+                </EditableWrapper>
+              </div>
+            )}
+
             <div className="w-[46%] max-w-[160px] sm:w-[58%] sm:max-w-[200px]">
               <EditableWrapper
                 active={editMode}
@@ -679,6 +737,22 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
               Inspect
             </button>
           )}
+
+          <a
+            href={buildProductWhatsAppShareUrl(product)}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={`Share ${product.title} on WhatsApp`}
+            aria-label={`Share ${product.title} on WhatsApp`}
+            className={`h-9 px-2.5 border lbl inline-flex items-center justify-center gap-1 no-underline transition-colors ${
+              isPremium
+                ? 'border-[#D8B66B]/45 text-[#E7C983] hover:bg-[#D8B66B] hover:text-[#151412]'
+                : 'border-[var(--rule)] text-[var(--ink)] hover:bg-[var(--ink)] hover:text-[var(--paper)]'
+            }`}
+          >
+            <Share2 className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline text-[9.5px]">Share</span>
+          </a>
         </div>
       </article>
     );
@@ -1840,10 +1914,11 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <button
                   type="submit"
-                  className="h-10 px-5 bg-[var(--cobalt)] text-white lbl border border-[var(--cobalt)] hover:bg-[var(--ink)] hover:border-[var(--ink)] inline-flex items-center gap-2 cursor-pointer transition-colors"
+                  disabled={ticketSubmitting}
+                  className="h-10 px-5 bg-[var(--cobalt)] text-white lbl border border-[var(--cobalt)] hover:bg-[var(--ink)] hover:border-[var(--ink)] inline-flex items-center gap-2 cursor-pointer transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  <span>Submit Request</span>
+                  <span>{ticketSubmitting ? 'Submitting...' : 'Submit Request'}</span>
                 </button>
                 {ticketSent && (
                   <span
@@ -1851,7 +1926,10 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                     className="lbl text-[var(--cobalt)] inline-flex items-center gap-1.5"
                   >
                     <Check className="w-3.5 h-3.5" />
-                    <span>Support request submitted. We will reply within 12 hours.</span>
+                    <span>
+                      Submitted
+                      {submittedTicketCode ? ` (Ticket ${submittedTicketCode})` : ''}. View replies in your Inbox or check email.
+                    </span>
                   </span>
                 )}
               </div>

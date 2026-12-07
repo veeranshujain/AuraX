@@ -181,6 +181,60 @@ export function sliceReviewsForStorefront(
   return reviews.slice(0, limit);
 }
 
+export function normalizeDisplayRating(raw: unknown): number | undefined {
+  if (raw === null || raw === undefined || raw === '') return undefined;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  const clamped = Math.min(5, Math.max(1, num));
+  return Math.round(clamped * 10) / 10;
+}
+
+export function formatDisplayRating(raw: unknown): string | null {
+  const normalized = normalizeDisplayRating(raw);
+  if (normalized === undefined) return null;
+  return normalized.toFixed(1);
+}
+
+export function buildProductShareUrl(productId: string, originOrHref?: string): string {
+  const cleanId = productId.trim();
+  let baseOrigin = 'https://auraxofficial.vercel.app';
+  if (originOrHref) {
+    try {
+      const parsed = new URL(originOrHref);
+      baseOrigin = `${parsed.origin}${parsed.pathname === '/admin' ? '/' : parsed.pathname}`;
+    } catch {
+      baseOrigin = originOrHref.split('?')[0].split('#')[0] || baseOrigin;
+    }
+  } else if (typeof window !== 'undefined' && window.location?.origin) {
+    const pathname = window.location.pathname === '/admin' ? '/' : window.location.pathname || '/';
+    baseOrigin = `${window.location.origin}${pathname}`;
+  }
+
+  try {
+    const shareUrl = new URL(baseOrigin);
+    shareUrl.search = '';
+    shareUrl.hash = '';
+    shareUrl.searchParams.set('product', cleanId);
+    return shareUrl.toString();
+  } catch {
+    return `https://auraxofficial.vercel.app/?product=${encodeURIComponent(cleanId)}`;
+  }
+}
+
+export function buildProductWhatsAppShareUrl(
+  product: Pick<Product, 'id' | 'title' | 'shortDescription' | 'synopsis'>,
+  originOrHref?: string,
+): string {
+  const url = buildProductShareUrl(product.id, originOrHref);
+  const rawSummary = (product.shortDescription || product.synopsis || '').replace(/\s+/g, ' ').trim();
+  const shortSummary =
+    rawSummary.length > 160 ? `${rawSummary.slice(0, 157).trimEnd()}...` : rawSummary;
+  const message = shortSummary
+    ? `${product.title}\n${shortSummary}\n\nExplore on AuraX: ${url}`
+    : `${product.title}\n\nExplore on AuraX: ${url}`;
+  return `https://wa.me/?text=${encodeURIComponent(message)}`;
+}
+
 export function getEffectivePriceUsd(product: Pick<Product, 'priceUsd' | 'discountPercent'>): number {
   const disc = normalizeDiscountPercent(product.discountPercent);
   return Math.max(1, Math.round(product.priceUsd * (1 - disc / 100)));

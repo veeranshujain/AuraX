@@ -764,7 +764,7 @@ export async function fetchRemoteCmsPayload(): Promise<CmsFetchResult> {
                 : DEFAULT_HOMEPAGE_INSIGHTS.purchasedTodayHighlights,
           }
         : DEFAULT_HOMEPAGE_INSIGHTS,
-      reviews: Array.isArray(raw.reviews) ? raw.reviews : DEFAULT_REVIEWS,
+      reviews: [],
       updatedAt:
         (data.updated_at as string) || raw.updatedAt || new Date().toISOString(),
     };
@@ -807,9 +807,10 @@ export async function publishRemoteCmsPayload(
   }
 
   try {
-    // Strip protected digital deliverable binary data, private access URL, and private chapters before publishing to public aurax_cms_state
+    // Strip protected digital deliverable binary data, private access URL, private chapters, and private/locked reviews before publishing to public aurax_cms_state
     const sanitizedPayload: CmsSyncPayload = {
       ...payload,
+      reviews: [],
       products: payload.products.map((p) => {
         const {
           digitalFileDataUrl: _protectedBinary,

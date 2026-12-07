@@ -39,6 +39,11 @@ export type EditTarget =
       label: string;
     }
   | {
+      kind: 'PRODUCT_RATING';
+      productId: string;
+      label: string;
+    }
+  | {
       kind: 'PRODUCT_IMAGE';
       productId: string;
       label: string;

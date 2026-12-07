@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileText,
   Gift,
   Sparkles,
   X,
@@ -23,9 +24,11 @@ interface GiftDeliveryModalProps {
   onClose: () => void;
   onOpenProduct: (edition: OwnedEdition) => Promise<{
     ok?: boolean;
+    deliverableMissing?: boolean;
     externalUrl?: string | null;
     error?: string;
   } | void> | void;
+  onDownloadLicense?: (edition: OwnedEdition) => void;
   onOpenLibrary?: () => void;
 }
 
@@ -39,6 +42,7 @@ export const GiftDeliveryModal: React.FC<GiftDeliveryModalProps> = ({
   cashback,
   onClose,
   onOpenProduct,
+  onDownloadLicense,
   onOpenLibrary,
 }) => {
   const [stage, setStage] = useState<RevealStage>('BOX_CLOSED');
@@ -257,8 +261,8 @@ export const GiftDeliveryModal: React.FC<GiftDeliveryModalProps> = ({
             {cashback && (
               <div className="px-3 py-2 bg-[#1D1B17] border border-[#D8B66B]/30 flex flex-wrap items-center justify-between gap-2 text-[12px]">
                 <span className="text-[#D0C8B8]">
-                  Cashback coupon <strong className="text-[#E7C983]">{cashback.couponCode}</strong> (
-                  {formatInrExact(cashback.cashbackAmountInr)} to {cashback.upiId})
+                  Test cashback coupon <strong className="text-[#E7C983]">{cashback.couponCode}</strong> (
+                  {formatInrExact(cashback.cashbackAmountInr)} · Test-Only)
                 </span>
                 <span className="lbl text-[9px] px-2 py-0.5 bg-[#D8B66B]/15 text-[#E7C983] border border-[#D8B66B]/40">
                   {cashback.cashbackStatus}
@@ -296,8 +300,19 @@ export const GiftDeliveryModal: React.FC<GiftDeliveryModalProps> = ({
                 className="flex-1 h-11 px-5 bg-[#D8B66B] border border-[#D8B66B] text-[#151412] lbl cursor-pointer hover:bg-[#F4EFE4] hover:border-[#F4EFE4] transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-60"
               >
                 <Download className="w-4 h-4" />
-                <span>{openingBusy ? 'Unlocking Download...' : 'Open Your Product'}</span>
+                <span>{openingBusy ? 'Preparing Download...' : 'Download Product File'}</span>
               </button>
+
+              {onDownloadLicense && (
+                <button
+                  type="button"
+                  onClick={() => onDownloadLicense(edition)}
+                  className="h-11 px-4 bg-transparent border border-[#D8B66B]/40 text-[#E7C983] lbl cursor-pointer hover:border-[#D8B66B] hover:text-[#F4EFE4] transition-colors inline-flex items-center justify-center gap-1.5"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>License (.txt)</span>
+                </button>
+              )}
 
               {onOpenLibrary && (
                 <button

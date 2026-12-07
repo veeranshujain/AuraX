@@ -1,5 +1,12 @@
 import { handleCorsOptions, jsonResponse } from '../_shared/cors.ts';
 import {
+  buildSupportRateLimitBuckets,
+  DELIVERABLES_BUCKET,
+  isSafeStoragePath,
+  normalizeSupportEmail,
+  resolveDeliverableDownload,
+} from '../_shared/deliverablePolicy.ts';
+import {
   getServiceClient,
   getUserScopedClient,
   requireAuthenticatedUser,
@@ -7,46 +14,22 @@ import {
   tryGetAuthenticatedUser,
 } from '../_shared/supabaseAdmin.ts';
 
-const DELIVERABLES_BUCKET = 'aurax-deliverables';
 const MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB
 const MAX_LEGACY_DATA_URL_CHARS = 2_000_000;
-const SAFE_STORAGE_PATH_RE = /^products\/[a-zA-Z0-9_-]{1,80}\/[a-zA-Z0-9._-]{1,180}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 interface ChapterItem {
   id: string;
   title: string;
-}
-
-function normalizeChapterItems(raw: unknown): ChapterItem[] {
-  if (!Array.isArray(raw)) return [];
-  const items: ChapterItem[] = [];
-  for (let i = 0; i < raw.length && items.length < 300; i += 1) {
-    const entry = raw[i];
-    if (typeof entry === 'string') {
-      const title = entry.trim().slice(0, 200);
-      if (title) {
-        items.push({ id: `ch-${i + 1}`, title });
-      }
-    } else if (entry && typeof entry === 'object') {
-      const rec = entry as { id?: unknown; title?: unknown };
-      const title = typeof rec.title === 'string' ? rec.title.trim().slice(0, 200) : '';
-      if (title) {
-        const id =
-          typeof rec.id === 'string' && rec.id.trim()
-            ? rec.id.trim().slice(0, 80)
-            : `ch-${i + 1}`;
-        items.push({ id, title });
-      }
-    }
-  }
-  return items;
-}
-
-function isSafeStoragePath(path: unknown): path is string {
-  if (typeof path !== 'string') return false;
-  const trimmed = path.trim();
-  if (!trimmed || trimmed.includes('..') || trimmed.includes('//')) return false;
-  return SAFE_STORAGE_PATH_RE.test(trimmed);
+  description?: string;
+  sortOrder?: number;
+  fileName?: string | null;
+  mimeType?: string | null;
+  fileSizeBytes?: number | null;
+  storageBucket?: string | null;
+  storagePath?: string | null;
+  externalUrl?: string | null;
 }
 
 function sanitizeExternalDeliverableUrl(raw: unknown): string | null {
@@ -84,6 +67,132 @@ function sanitizeExternalDeliverableUrl(raw: unknown): string | null {
   }
 }
 
+function normalizeChapterItems(raw: unknown, productId?: string): ChapterItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: ChapterItem[] = [];
+  for (let i = 0; i < raw.length && items.length < 300; i += 1) {
+    const entry = raw[i];
+    if (typeof entry === 'string') {
+      const title = entry.trim().slice(0, 200);
+      if (title) {
+        items.push({ id: `ch-${i + 1}`, title, description: '', sortOrder: i });
+      }
+      continue;
+    }
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    const title = typeof rec.title === 'string' ? rec.title.trim().slice(0, 200) : '';
+    if (!title) continue;
+
+    const rawId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim().slice(0, 80) : `ch-${i + 1}`;
+    const safeId = rawId.replace(/[^a-zA-Z0-9_-]/g, '-') || `ch-${i + 1}`;
+    const description = typeof rec.description === 'string' ? rec.description.trim().slice(0, 4000) : '';
+    const clearFile = rec.clearFile === true;
+
+    const storagePathRaw =
+      !clearFile &&
+      typeof rec.storagePath === 'string' &&
+      isSafeStoragePath(rec.storagePath) &&
+      (!productId || rec.storagePath.startsWith(`products/${productId}/`))
+        ? rec.storagePath.trim()
+        : null;
+
+    const storageBucketRaw =
+      !clearFile && storagePathRaw && rec.storageBucket === DELIVERABLES_BUCKET
+        ? DELIVERABLES_BUCKET
+        : storagePathRaw
+          ? DELIVERABLES_BUCKET
+          : null;
+
+    const fileName =
+      !clearFile && typeof rec.fileName === 'string' && rec.fileName.trim()
+        ? rec.fileName.trim().slice(0, 180)
+        : null;
+    const mimeType =
+      !clearFile && typeof rec.mimeType === 'string' && rec.mimeType.trim()
+        ? rec.mimeType.trim().slice(0, 120)
+        : null;
+    const rawSize = !clearFile && rec.fileSizeBytes != null ? Number(rec.fileSizeBytes) : null;
+    const fileSizeBytes =
+      rawSize !== null && Number.isFinite(rawSize) && rawSize > 0 && rawSize <= MAX_FILE_SIZE_BYTES
+        ? Math.floor(rawSize)
+        : null;
+    const externalUrl = !clearFile ? sanitizeExternalDeliverableUrl(rec.externalUrl) : null;
+
+    items.push({
+      id: safeId,
+      title,
+      description,
+      sortOrder: items.length,
+      fileName: storagePathRaw || externalUrl ? fileName : null,
+      mimeType: storagePathRaw ? mimeType : null,
+      fileSizeBytes: storagePathRaw ? fileSizeBytes : null,
+      storageBucket: storageBucketRaw,
+      storagePath: storagePathRaw,
+      externalUrl,
+    });
+  }
+  return items;
+}
+
+function isMissingRelationError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  if (err.code === '42P01' || err.code === 'PGRST205') return true;
+  const msg = String(err.message || '').toLowerCase();
+  return msg.includes('does not exist') || msg.includes('could not find the table');
+}
+
+async function verifyPaidProductEntitlement(
+  serviceClient: ReturnType<typeof getServiceClient>,
+  userId: string,
+  productId: string,
+): Promise<boolean> {
+  const { data: libRows } = await serviceClient
+    .from('customer_library')
+    .select('order_id')
+    .eq('customer_id', userId)
+    .eq('product_id', productId)
+    .limit(25);
+
+  const libOrderIds = (libRows || [])
+    .map((r) => r.order_id)
+    .filter((id): id is string => typeof id === 'string' && id.length > 0);
+
+  if (libOrderIds.length > 0) {
+    const { data: paidOrders } = await serviceClient
+      .from('orders')
+      .select('id')
+      .in('id', libOrderIds)
+      .eq('customer_id', userId)
+      .eq('payment_status', 'paid')
+      .limit(1);
+    if (paidOrders && paidOrders.length > 0) return true;
+  }
+
+  // Fallback check via verified paid orders + order_items in case customer_library sync lagged
+  const { data: userPaidOrders } = await serviceClient
+    .from('orders')
+    .select('id')
+    .eq('customer_id', userId)
+    .eq('payment_status', 'paid')
+    .limit(50);
+
+  const paidOrderIds = (userPaidOrders || [])
+    .map((r) => r.id)
+    .filter((id): id is string => typeof id === 'string' && id.length > 0);
+
+  if (paidOrderIds.length === 0) return false;
+
+  const { data: matchedItems } = await serviceClient
+    .from('order_items')
+    .select('id')
+    .in('order_id', paidOrderIds)
+    .eq('product_id', productId)
+    .limit(1);
+
+  return Boolean(matchedItems && matchedItems.length > 0);
+}
+
 Deno.serve(async (req: Request) => {
   const corsRes = handleCorsOptions(req);
   if (corsRes) return corsRes;
@@ -92,10 +201,23 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Method not allowed.' }, 405, {}, req);
   }
 
+  try {
+
   let body: {
-    action?: 'upsert' | 'download' | 'get_meta' | 'get_chapters' | 'upsert_chapters';
+    action?:
+      | 'upsert'
+      | 'download'
+      | 'get_meta'
+      | 'get_chapters'
+      | 'upsert_chapters'
+      | 'download_chapter'
+      | 'get_reviews'
+      | 'submit_support_request'
+      | 'list_my_support_requests'
+      | 'mark_support_reply_read';
     productId?: string;
     orderId?: string;
+    chapterId?: string;
     fileName?: string | null;
     mimeType?: string | null;
     fileSizeBytes?: number | null;
@@ -104,8 +226,14 @@ Deno.serve(async (req: Request) => {
     fileDataUrl?: string | null;
     externalUrl?: string | null;
     clearFile?: boolean;
-    chapters?: Array<{ id?: string; title?: string } | string>;
+    chapters?: Array<Record<string, unknown> | string>;
     visibleBeforePurchase?: number;
+    // Support request fields
+    requesterName?: string;
+    requesterEmail?: string;
+    topic?: string;
+    message?: string;
+    requestId?: string;
   };
   try {
     body = await req.json();
@@ -128,41 +256,35 @@ Deno.serve(async (req: Request) => {
       .maybeSingle();
 
     if (chErr) {
+      if (isMissingRelationError(chErr)) {
+        return jsonResponse(
+          {
+            ok: true,
+            hasChapterConfig: false,
+            unlocked: false,
+            totalCount: 0,
+            visibleBeforePurchase: 2,
+            chapters: [],
+          },
+          200,
+          {},
+          req,
+        );
+      }
       return jsonResponse({ error: `Failed to load product chapters: ${chErr.message}` }, 500, {}, req);
     }
 
+    let isAdmin = false;
     let unlocked = false;
     const authUser = await tryGetAuthenticatedUser(req);
     if (authUser) {
       const userClient = getUserScopedClient(authUser.authHeader);
       const { data: isAdminFlag } = await userClient.rpc('is_admin');
       if (isAdminFlag === true) {
+        isAdmin = true;
         unlocked = true;
       } else {
-        const { data: libRows } = await serviceClient
-          .from('customer_library')
-          .select('order_id')
-          .eq('customer_id', authUser.user.id)
-          .eq('product_id', productId)
-          .limit(25);
-
-        const orderIds = (libRows || [])
-          .map((r) => r.order_id)
-          .filter((id): id is string => typeof id === 'string' && id.length > 0);
-
-        if (orderIds.length > 0) {
-          const { data: paidOrders } = await serviceClient
-            .from('orders')
-            .select('id')
-            .in('id', orderIds)
-            .eq('customer_id', authUser.user.id)
-            .eq('payment_status', 'paid')
-            .limit(1);
-
-          if (paidOrders && paidOrders.length > 0) {
-            unlocked = true;
-          }
-        }
+        unlocked = await verifyPaidProductEntitlement(serviceClient, authUser.user.id, productId);
       }
     }
 
@@ -173,7 +295,7 @@ Deno.serve(async (req: Request) => {
           hasChapterConfig: false,
           unlocked,
           totalCount: 0,
-          visibleBeforePurchase: 3,
+          visibleBeforePurchase: 2,
           chapters: [],
         },
         200,
@@ -182,12 +304,39 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const allChapters = normalizeChapterItems(chapterRow.chapters);
+    const allChapters = normalizeChapterItems(chapterRow.chapters, productId);
     const visibleBeforePurchase = Math.max(
       0,
-      Math.min(allChapters.length, Number(chapterRow.visible_before_purchase ?? 3)),
+      Math.min(allChapters.length, Number(chapterRow.visible_before_purchase ?? 2)),
     );
-    const visibleChapters = unlocked ? allChapters : allChapters.slice(0, visibleBeforePurchase);
+
+    const formatted = (unlocked ? allChapters : allChapters.slice(0, visibleBeforePurchase)).map((c, idx) => {
+      if (!unlocked) {
+        // Strict pre-purchase view: ONLY expose chapter id and visible name
+        return {
+          id: c.id,
+          title: c.title,
+          sortOrder: idx,
+        };
+      }
+      return {
+        id: c.id,
+        title: c.title,
+        description: c.description || '',
+        sortOrder: idx,
+        fileName: c.fileName || null,
+        mimeType: c.mimeType || null,
+        fileSizeBytes: c.fileSizeBytes ?? null,
+        externalUrl: c.externalUrl || null,
+        hasFile: Boolean(c.storagePath || c.externalUrl),
+        ...(isAdmin
+          ? {
+              storageBucket: c.storageBucket || null,
+              storagePath: c.storagePath || null,
+            }
+          : {}),
+      };
+    });
 
     return jsonResponse(
       {
@@ -196,7 +345,7 @@ Deno.serve(async (req: Request) => {
         unlocked,
         totalCount: allChapters.length,
         visibleBeforePurchase,
-        chapters: visibleChapters,
+        chapters: formatted,
       },
       200,
       {},
@@ -215,11 +364,37 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: 'Valid productId is required.' }, 400, {}, req);
     }
 
-    const normalizedChapters = normalizeChapterItems(body.chapters);
-    const rawVisible = Number(body.visibleBeforePurchase ?? 3);
+    // Read existing chapters to remove orphaned storage objects cleanly
+    const { data: existingRow } = await serviceClient
+      .from('product_chapters')
+      .select('chapters')
+      .eq('product_id', productId)
+      .maybeSingle();
+
+    const existingChapters = normalizeChapterItems(existingRow?.chapters, productId);
+    const normalizedChapters = normalizeChapterItems(body.chapters, productId);
+
+    const keptPaths = new Set(
+      normalizedChapters
+        .map((c) => c.storagePath)
+        .filter((p): p is string => Boolean(p && isSafeStoragePath(p))),
+    );
+    const orphanPaths = existingChapters
+      .map((c) => c.storagePath)
+      .filter((p): p is string => Boolean(p && isSafeStoragePath(p) && !keptPaths.has(p)));
+
+    if (orphanPaths.length > 0) {
+      try {
+        await serviceClient.storage.from(DELIVERABLES_BUCKET).remove(orphanPaths);
+      } catch {
+        // Best-effort cleanup of replaced or removed chapter files
+      }
+    }
+
+    const rawVisible = Number(body.visibleBeforePurchase ?? 2);
     const visibleBeforePurchase = Number.isFinite(rawVisible)
       ? Math.max(0, Math.min(500, Math.floor(rawVisible)))
-      : 3;
+      : 2;
 
     const { error: upsertErr } = await serviceClient.from('product_chapters').upsert(
       {
@@ -241,12 +416,386 @@ Deno.serve(async (req: Request) => {
         productId,
         totalCount: normalizedChapters.length,
         visibleBeforePurchase,
-        chapters: normalizedChapters,
+        chapters: normalizedChapters.map((c, idx) => ({
+          ...c,
+          sortOrder: idx,
+          hasFile: Boolean(c.storagePath || c.externalUrl),
+        })),
       },
       200,
       {},
       req,
     );
+  }
+
+  if (body.action === 'download_chapter') {
+    const auth = await requireAuthenticatedUser(req);
+    if ('error' in auth) {
+      return jsonResponse({ error: auth.error }, auth.status, {}, req);
+    }
+
+    const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
+    const chapterId = typeof body.chapterId === 'string' ? body.chapterId.trim() : '';
+    if (!productId || !/^[a-zA-Z0-9_-]{1,80}$/.test(productId) || !chapterId) {
+      return jsonResponse({ error: 'Valid productId and chapterId are required.' }, 400, {}, req);
+    }
+
+    const userClient = getUserScopedClient(auth.authHeader);
+    const { data: isAdminFlag } = await userClient.rpc('is_admin');
+    const isAdmin = isAdminFlag === true;
+    const isPaid = isAdmin || (await verifyPaidProductEntitlement(serviceClient, auth.user.id, productId));
+
+    if (!isPaid) {
+      return jsonResponse(
+        { error: 'Confirmed paid purchase required before downloading chapter files.' },
+        403,
+        {},
+        req,
+      );
+    }
+
+    const { data: chapterRow, error: chErr } = await serviceClient
+      .from('product_chapters')
+      .select('chapters')
+      .eq('product_id', productId)
+      .maybeSingle();
+
+    if (chErr) {
+      return jsonResponse({ error: `Failed to load chapters: ${chErr.message}` }, 500, {}, req);
+    }
+
+    const chapters = normalizeChapterItems(chapterRow?.chapters, productId);
+    const target = chapters.find((c) => c.id === chapterId);
+    if (!target) {
+      return jsonResponse({ error: 'Chapter not found.' }, 404, {}, req);
+    }
+
+    let signedDownloadUrl: string | null = null;
+    const rawChapterPath =
+      typeof target.storagePath === 'string' ? target.storagePath.trim().replace(/^\/+/, '') : '';
+    if (rawChapterPath) {
+      const effectiveChapterBucket =
+        typeof target.storageBucket === 'string' && target.storageBucket.trim()
+          ? target.storageBucket.trim()
+          : DELIVERABLES_BUCKET;
+      if (effectiveChapterBucket !== DELIVERABLES_BUCKET || !isSafeStoragePath(rawChapterPath)) {
+        return jsonResponse(
+          { error: 'Configured private storage path for this chapter is invalid.' },
+          500,
+          {},
+          req,
+        );
+      }
+      const { data: signed, error: signErr } = await serviceClient.storage
+        .from(effectiveChapterBucket)
+        .createSignedUrl(rawChapterPath, 120, {
+          download: target.fileName || true,
+        });
+      if (signErr || !signed?.signedUrl) {
+        return jsonResponse(
+          { error: `Unable to generate protected chapter download link: ${signErr?.message || 'Storage error'}` },
+          500,
+          {},
+          req,
+        );
+      }
+      signedDownloadUrl = signed.signedUrl;
+    }
+
+    const hasDeliverable = Boolean(signedDownloadUrl || (!rawChapterPath && target.externalUrl));
+    return jsonResponse(
+      {
+        ok: true,
+        chapter: {
+          id: target.id,
+          title: target.title,
+        },
+        deliverableMissing: !hasDeliverable,
+        deliverable: hasDeliverable
+          ? {
+              fileName: target.fileName || `${target.title}.pdf`,
+              mimeType: target.mimeType || null,
+              fileSizeBytes: target.fileSizeBytes ?? null,
+              signedDownloadUrl,
+              externalUrl: target.externalUrl || null,
+            }
+          : null,
+      },
+      200,
+      {},
+      req,
+    );
+  }
+
+  if (body.action === 'get_reviews') {
+    const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
+    if (!productId || !/^[a-zA-Z0-9_-]{1,80}$/.test(productId)) {
+      return jsonResponse({ error: 'Valid productId is required.' }, 400, {}, req);
+    }
+
+    const authUser = await tryGetAuthenticatedUser(req);
+    let isAdmin = false;
+    let unlockedForCustomer = false;
+
+    if (authUser) {
+      const userClient = getUserScopedClient(authUser.authHeader);
+      const { data: isAdminFlag } = await userClient.rpc('is_admin');
+      if (isAdminFlag === true) {
+        isAdmin = true;
+        unlockedForCustomer = true;
+      } else {
+        // Strictly check explicit Admin per-customer unlock ONLY (never auto-unlock on purchase)
+        const { data: unlockRow } = await serviceClient
+          .from('customer_review_unlocks')
+          .select('unlocked')
+          .eq('customer_id', authUser.user.id)
+          .eq('product_id', productId)
+          .maybeSingle();
+        unlockedForCustomer = unlockRow?.unlocked === true;
+      }
+    }
+
+    const [{ data: settingRow }, { data: allReviews, error: revErr }] = await Promise.all([
+      serviceClient
+        .from('product_review_settings')
+        .select('visible_review_count, display_review_count, display_rating')
+        .eq('product_id', productId)
+        .maybeSingle(),
+      serviceClient
+        .from('product_reviews')
+        .select('id, product_id, customer_id, author, rating, comment, is_admin_curated, sort_order, created_at')
+        .eq('product_id', productId)
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: true }),
+    ]);
+
+    if (revErr) {
+      if (isMissingRelationError(revErr)) {
+        return jsonResponse(
+          {
+            ok: true,
+            productId,
+            totalCount: 0,
+            visibleCount: 0,
+            lockedCount: 0,
+            averageRating: 0,
+            displayRating: null,
+            unlockedForCustomer: isAdmin || unlockedForCustomer,
+            visibleReviewLimit: null,
+            reviews: [],
+          },
+          200,
+          {},
+          req,
+        );
+      }
+      return jsonResponse({ error: `Failed to fetch product reviews: ${revErr.message}` }, 500, {}, req);
+    }
+
+    const rows = allReviews || [];
+    const totalCount = rows.length;
+    const sumRating = rows.reduce((acc, row) => acc + Number(row.rating || 0), 0);
+    const averageRating = totalCount > 0 ? Math.round((sumRating / totalCount) * 100) / 100 : 0;
+
+    const visibleLimit =
+      settingRow && typeof settingRow.visible_review_count === 'number'
+        ? Math.max(0, Math.min(10000, settingRow.visible_review_count))
+        : null;
+
+    const sliceCount =
+      unlockedForCustomer || visibleLimit === null
+        ? totalCount
+        : Math.max(0, Math.min(totalCount, visibleLimit));
+
+    const permitted = rows.slice(0, sliceCount).map((row) => ({
+      id: row.id,
+      productId: row.product_id,
+      author: row.author,
+      rating: row.rating,
+      comment: row.comment,
+      isAdminCurated: Boolean(row.is_admin_curated),
+      sortOrder: Number(row.sort_order || 0),
+      createdAt: row.created_at,
+      isOwnReview: Boolean(authUser && row.customer_id === authUser.user.id),
+    }));
+
+    return jsonResponse(
+      {
+        ok: true,
+        productId,
+        totalCount,
+        visibleCount: permitted.length,
+        lockedCount: Math.max(0, totalCount - permitted.length),
+        averageRating,
+        displayRating:
+          settingRow && typeof settingRow.display_rating === 'number'
+            ? settingRow.display_rating
+            : null,
+        unlockedForCustomer: isAdmin || unlockedForCustomer,
+        visibleReviewLimit: visibleLimit,
+        reviews: permitted,
+      },
+      200,
+      {},
+      req,
+    );
+  }
+
+  if (body.action === 'submit_support_request') {
+    const requesterName = typeof body.requesterName === 'string' ? body.requesterName.trim() : '';
+    const requesterEmail = normalizeSupportEmail(body.requesterEmail);
+    const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
+    const message = typeof body.message === 'string' ? body.message.trim() : '';
+
+    if (!requesterName || requesterName.length > 160) {
+      return jsonResponse({ error: 'Please enter your name (1–160 characters).' }, 400, {}, req);
+    }
+    if (!EMAIL_RE.test(requesterEmail) || requesterEmail.length > 254) {
+      return jsonResponse({ error: 'Please provide a valid email address.' }, 400, {}, req);
+    }
+    if (!topic || topic.length > 160) {
+      return jsonResponse({ error: 'Please provide a support topic (1–160 characters).' }, 400, {}, req);
+    }
+    if (!message || message.length > 5000) {
+      return jsonResponse({ error: 'Please describe how we can help (1–5000 characters).' }, 400, {}, req);
+    }
+
+    const authUser = await tryGetAuthenticatedUser(req);
+    const rateBuckets = await buildSupportRateLimitBuckets({
+      normalizedEmail: requesterEmail,
+      userId: authUser?.user.id ?? null,
+      headers: req.headers,
+      getEnv: (name) => Deno.env.get(name),
+    });
+
+    const { data: rateRes, error: rateErr } = await serviceClient.rpc(
+      'aurax_consume_support_rate_limit',
+      {
+        p_buckets: rateBuckets,
+        p_window_seconds: 600,
+        p_max_requests: 3,
+      },
+    );
+
+    if (rateErr) {
+      console.error('[product-deliverable] support_rate_limit_rpc', rateErr.code || rateErr.message);
+      return jsonResponse(
+        {
+          error:
+            'Support request protection is temporarily unavailable. Please ensure the latest security migration is applied and try again.',
+        },
+        503,
+        {},
+        req,
+      );
+    }
+
+    const rateObj = (rateRes || {}) as {
+      ok?: boolean;
+      allowed?: boolean;
+      status?: number;
+      retry_after_seconds?: number;
+      error?: string;
+    };
+
+    if (!rateObj.ok) {
+      return jsonResponse(
+        { error: rateObj.error || 'Unable to validate support request quota.' },
+        typeof rateObj.status === 'number' ? rateObj.status : 500,
+        {},
+        req,
+      );
+    }
+
+    if (rateObj.allowed !== true) {
+      const retryAfterSeconds = Math.max(1, Number(rateObj.retry_after_seconds || 600));
+      const waitMinutes = Math.max(1, Math.ceil(retryAfterSeconds / 60));
+      return jsonResponse(
+        {
+          ok: false,
+          code: 'RATE_LIMITED',
+          retryAfterSeconds,
+          error: `Too many support requests submitted recently. Please wait about ${waitMinutes} minute${waitMinutes === 1 ? '' : 's'} before trying again.`,
+        },
+        429,
+        { 'Retry-After': String(retryAfterSeconds) },
+        req,
+      );
+    }
+
+    const ticketCode = `AX-SUP-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+
+    const { data: created, error: createErr } = await serviceClient
+      .from('support_requests')
+      .insert({
+        ticket_code: ticketCode,
+        customer_id: authUser ? authUser.user.id : null,
+        requester_name: requesterName,
+        requester_email: requesterEmail,
+        topic,
+        message,
+        status: 'open',
+      })
+      .select('id, ticket_code, customer_id, requester_name, requester_email, topic, message, status, admin_reply, replied_at, customer_read_at, created_at')
+      .single();
+
+    if (createErr) {
+      return jsonResponse({ error: `Failed to submit assistance request: ${createErr.message}` }, 500, {}, req);
+    }
+
+    return jsonResponse({ ok: true, request: created }, 200, {}, req);
+  }
+
+  if (body.action === 'list_my_support_requests') {
+    const auth = await requireAuthenticatedUser(req);
+    if ('error' in auth) {
+      return jsonResponse({ error: auth.error }, auth.status, {}, req);
+    }
+
+    const { data, error } = await serviceClient
+      .from('support_requests')
+      .select('id, ticket_code, customer_id, requester_name, requester_email, topic, message, status, admin_reply, replied_at, customer_read_at, created_at')
+      .eq('customer_id', auth.user.id)
+      .order('created_at', { ascending: false })
+      .limit(100);
+
+    if (error) {
+      if (isMissingRelationError(error)) {
+        return jsonResponse({ ok: true, requests: [] }, 200, {}, req);
+      }
+      return jsonResponse({ error: `Failed to load support requests: ${error.message}` }, 500, {}, req);
+    }
+
+    return jsonResponse({ ok: true, requests: data || [] }, 200, {}, req);
+  }
+
+  if (body.action === 'mark_support_reply_read') {
+    const auth = await requireAuthenticatedUser(req);
+    if ('error' in auth) {
+      return jsonResponse({ error: auth.error }, auth.status, {}, req);
+    }
+
+    const requestId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
+    if (!UUID_RE.test(requestId)) {
+      return jsonResponse({ error: 'Valid requestId is required.' }, 400, {}, req);
+    }
+
+    const now = new Date().toISOString();
+    const { data: updated, error } = await serviceClient
+      .from('support_requests')
+      .update({ customer_read_at: now })
+      .eq('id', requestId)
+      .eq('customer_id', auth.user.id)
+      .not('admin_reply', 'is', null)
+      .select('id, customer_read_at')
+      .maybeSingle();
+
+    if (error) {
+      return jsonResponse({ error: `Failed to update read status: ${error.message}` }, 500, {}, req);
+    }
+
+    return jsonResponse({ ok: Boolean(updated), request: updated || null }, 200, {}, req);
   }
 
   if (body.action === 'get_meta') {
@@ -344,7 +893,6 @@ Deno.serve(async (req: Request) => {
       .eq('product_id', productId)
       .maybeSingle();
 
-    // Clean up replaced or cleared private Storage object if different
     if (existing?.storage_bucket && existing?.storage_path) {
       const shouldRemoveOld =
         Boolean(body.clearFile) ||
@@ -424,7 +972,7 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ ok: true, productId }, 200, {}, req);
   }
 
-  // Customer download: strictly require authenticated user + verified paid entitlement
+  // Customer product download: strictly require authenticated user + verified paid entitlement
   const auth = await requireAuthenticatedUser(req);
   if ('error' in auth) {
     return jsonResponse({ error: auth.error }, auth.status, {}, req);
@@ -436,7 +984,7 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'productId and orderId are required.' }, 400, {}, req);
   }
 
-  const [{ data: order }, { data: lib }] = await Promise.all([
+  const [{ data: order }, { data: lib }, { data: orderItemMatch }] = await Promise.all([
     serviceClient
       .from('orders')
       .select('id, customer_id, payment_status')
@@ -450,9 +998,15 @@ Deno.serve(async (req: Request) => {
       .eq('product_id', productId)
       .eq('customer_id', auth.user.id)
       .maybeSingle(),
+    serviceClient
+      .from('order_items')
+      .select('id, product_id, product_title')
+      .eq('order_id', orderId)
+      .eq('product_id', productId)
+      .maybeSingle(),
   ]);
 
-  if (!order || order.payment_status !== 'paid' || !lib) {
+  if (!order || order.payment_status !== 'paid' || (!lib && !orderItemMatch)) {
     return jsonResponse(
       {
         error:
@@ -464,46 +1018,86 @@ Deno.serve(async (req: Request) => {
     );
   }
 
-  const { data: deliverable } = await serviceClient
+  const { data: deliverable, error: delivErr } = await serviceClient
     .from('product_deliverables')
     .select('file_name, mime_type, file_size_bytes, storage_bucket, storage_path, file_data_url, external_url')
     .eq('product_id', productId)
     .maybeSingle();
 
-  let signedDownloadUrl: string | null = null;
-  if (
-    deliverable?.storage_bucket === DELIVERABLES_BUCKET &&
-    isSafeStoragePath(deliverable.storage_path)
-  ) {
-    const { data: signed, error: signErr } = await serviceClient.storage
-      .from(deliverable.storage_bucket)
-      .createSignedUrl(deliverable.storage_path, 120, {
-        download: deliverable.file_name || true,
-      });
+  if (delivErr) {
+    console.error('[product-deliverable] fetch_deliverable', delivErr.code || delivErr.message);
+    return jsonResponse(
+      { error: `Unable to load deliverable metadata: ${delivErr.message}` },
+      500,
+      {},
+      req,
+    );
+  }
 
-    if (signErr || !signed?.signedUrl) {
-      return jsonResponse(
-        { error: `Unable to generate protected download link: ${signErr?.message || 'Storage error'}` },
-        500,
-        {},
-        req,
-      );
-    }
-    signedDownloadUrl = signed.signedUrl;
+  const resolution = await resolveDeliverableDownload(
+    deliverable,
+    productId,
+    async (bucket, path, downloadFileName) => {
+      const { data: signed, error: signErr } = await serviceClient.storage
+        .from(bucket)
+        .createSignedUrl(path, 120, {
+          download: downloadFileName || true,
+        });
+
+      if (signErr || !signed?.signedUrl) {
+        const message = signErr?.message || 'Storage file not found';
+        const statusCode = (signErr as { statusCode?: unknown } | null)?.statusCode;
+        console.error('[product-deliverable] createSignedUrl', {
+          productId,
+          path,
+          message,
+        });
+        return {
+          ok: false,
+          message,
+          notFound:
+            Number(statusCode) === 404 ||
+            message.toLowerCase().includes('not found') ||
+            message.toLowerCase().includes('object not found'),
+        };
+      }
+      return { ok: true, signedUrl: signed.signedUrl };
+    },
+  );
+
+  if (resolution.kind === 'storage_error') {
+    return jsonResponse(
+      {
+        ok: false,
+        deliverableMissing: true,
+        error: resolution.error,
+      },
+      resolution.status,
+      {},
+      req,
+    );
   }
 
   return jsonResponse(
     {
       ok: true,
-      edition: lib,
+      edition: lib || {
+        order_id: order.id,
+        product_id: productId,
+        customer_id: auth.user.id,
+        title: orderItemMatch?.product_title || productId,
+      },
+      deliverableMissing: resolution.deliverableMissing,
+      hasActualFile: resolution.hasActualFile,
+      hasExternalUrl: resolution.hasExternalUrl,
       deliverable: deliverable
         ? {
-            fileName: deliverable.file_name,
-            mimeType: deliverable.mime_type,
-            fileSizeBytes: deliverable.file_size_bytes ?? null,
-            signedDownloadUrl,
-            fileDataUrl: signedDownloadUrl ? null : deliverable.file_data_url,
-            externalUrl: deliverable.external_url,
+            fileName: resolution.fileName,
+            mimeType: resolution.mimeType,
+            fileSizeBytes: resolution.fileSizeBytes,
+            signedDownloadUrl: resolution.signedDownloadUrl,
+            fileDataUrl: resolution.fileDataUrl,
+            externalUrl: resolution.externalUrl,
           }
         : null,
     },
@@ -511,4 +1105,9 @@ Deno.serve(async (req: Request) => {
     {},
     req,
   );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unexpected deliverable function error.';
+    console.error('[product-deliverable] unhandled', message);
+    return jsonResponse({ error: message }, 500, {}, req);
+  }
 });

@@ -8,10 +8,12 @@ import {
   type SiteContent,
   computeDiscountPercentFromPrices,
   computeTargetPriceFromDiscount,
+  formatDisplayRating,
   formatInrPrice,
   getBasePriceInr,
   getEffectivePriceInr,
   normalizeDiscountPercent,
+  normalizeDisplayRating,
   validateSafeImageUrl,
 } from '../data/products';
 import type { HomepageInsightsConfig } from '../data/insights';
@@ -85,6 +87,9 @@ export const ContextualEditModal: React.FC<ContextualEditModalProps> = ({
       setTargetPriceInrStr(String(eff));
       setDiscountStr(String(disc));
       setTextVal(prod?.originalPriceLabel || '');
+    } else if (target.kind === 'PRODUCT_RATING') {
+      const prod = products.find((p) => p.id === target.productId);
+      setTextVal(formatDisplayRating(prod?.displayRating) || '');
     } else if (target.kind === 'PRODUCT_IMAGE') {
       const prod = products.find((p) => p.id === target.productId);
       setImageData(prod?.coverImageUrl || target.currentUrl || '');
@@ -224,6 +229,21 @@ export const ContextualEditModal: React.FC<ContextualEditModalProps> = ({
           discountPercent: finalDiscount,
           originalPriceLabel: textVal.trim() || undefined,
         });
+      } else if (target.kind === 'PRODUCT_RATING') {
+        const trimmed = textVal.trim();
+        if (!trimmed) {
+          res = await onApplyProduct(target.productId, { displayRating: undefined });
+        } else {
+          const parsed = Number(trimmed);
+          if (!Number.isFinite(parsed) || parsed < 1 || parsed > 5) {
+            setErrorMsg('Display rating must be between 1.0 and 5.0 (or leave blank to clear).');
+            setSaving(false);
+            return;
+          }
+          res = await onApplyProduct(target.productId, {
+            displayRating: normalizeDisplayRating(parsed),
+          });
+        }
       } else if (target.kind === 'PRODUCT_IMAGE') {
         const imgCheck = validateSafeImageUrl(imageData);
         if (!imgCheck.valid) {
@@ -509,6 +529,44 @@ export const ContextualEditModal: React.FC<ContextualEditModalProps> = ({
               </div>
             );
           })()}
+
+        {target.kind === 'PRODUCT_RATING' && (
+          <div className="space-y-3">
+            <div>
+              <label className="lbl text-[10px] text-[var(--muted)] block mb-1.5">
+                Storefront Display Rating (1.0 – 5.0, or leave blank to hide)
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={textVal}
+                  placeholder="e.g. 4.8"
+                  onChange={(e) =>
+                    setTextVal(
+                      e.target.value
+                        .replace(/[^0-9.]/g, '')
+                        .replace(/(\..*)\./g, '$1'),
+                    )
+                  }
+                  className="flex-1 h-10 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[14px] focus:border-[var(--cobalt)] focus:outline-none tabular-nums"
+                />
+                {textVal.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setTextVal('')}
+                    className="h-10 px-3 border border-[var(--rule-soft)] bg-transparent text-[var(--muted)] lbl text-[10px] cursor-pointer hover:text-[var(--vermilion)] hover:border-[var(--vermilion)]"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+              <p className="text-[11.5px] text-[var(--muted)] m-0 mt-1.5">
+                Shown directly above this book cover on the storefront. Does not alter or create customer reviews.
+              </p>
+            </div>
+          </div>
+        )}
 
         {target.kind === 'PRODUCT_IMAGE' && (
           <div className="space-y-3">
