@@ -631,14 +631,60 @@ Deno.serve(async (req: Request) => {
     ];
 
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents,
-        config: {
-          systemInstruction: `${sysInstruction}\n\nKeep replies concise (under ~200 words unless detailed steps are requested).`,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
+      const chatConfig = {
+        systemInstruction: `${sysInstruction}\n\nKeep replies concise (under ~200 words unless detailed steps are requested).`,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      };
+      const transientStatuses = new Set([429, 500, 502, 503, 504]);
+      const getHttpStatus = (error: unknown): number | null => {
+        const candidate = error as {
+          status?: number | string;
+          code?: number | string;
+          response?: { status?: number | string };
+          message?: string;
+        };
+        const direct = Number(candidate?.status ?? candidate?.response?.status);
+        if (transientStatuses.has(direct)) return direct;
+        const message = String(candidate?.message || error || '');
+        const match = message.match(/\b(429|500|502|503|504)\b/);
+        return match ? Number(match[1]) : null;
+      };
+
+      // Retry Hydrogen twice for transient capacity/rate-limit/server errors,
+      // then use the documented Gemini 3.8 Flash GenerateContent model as fallback.
+      const modelPlan = [
+        { model: 'gemini-4-hydrogen', retries: 2 },
+        { model: 'gemini-3.8-flash', retries: 1 },
+      ];
+      let response;
+      let lastError: unknown;
+
+      for (const candidate of modelPlan) {
+        for (let attempt = 0; attempt <= candidate.retries; attempt += 1) {
+          try {
+            response = await ai.models.generateContent({
+              model: candidate.model,
+              contents,
+              config: chatConfig,
+            });
+            break;
+          } catch (modelError) {
+            lastError = modelError;
+            if (!transientStatuses.has(getHttpStatus(modelError) || -1)) {
+              throw modelError;
+            }
+            if (attempt < candidate.retries) {
+              await new Promise((resolve) => setTimeout(resolve, 500 * (2 ** attempt)));
+            }
+          }
+        }
+        if (response) break;
+      }
+
+      if (!response) {
+        throw lastError instanceof Error ? lastError : new Error('All configured Gemini chat models are temporarily unavailable.');
+      }
+
       const emptyErr = getBlockedOrEmptyReason(response);
       if (emptyErr) {
         return jsonResponse({ ok: false, code: 'AI_EMPTY_RESPONSE', error: emptyErr }, 422, {}, req);
