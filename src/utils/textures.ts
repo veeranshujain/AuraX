@@ -427,6 +427,24 @@ function drawPaperTexture(
   ctx.strokeRect(0.75, 0.75, w - 1.5, h - 1.5);
 }
 
+function isDarkColorHex(hex?: string): boolean {
+  if (!hex) return false;
+  const clean = hex.trim().replace(/^#/, '');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) return false;
+  const r = parseInt(full.slice(0, 2), 16) / 255;
+  const g = parseInt(full.slice(2, 4), 16) / 255;
+  const b = parseInt(full.slice(4, 6), 16) / 255;
+  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return luminance < 0.42;
+}
+
 function renderSpineCanvas(product: Product): string {
   const w = 142;
   const h = 840;
@@ -436,12 +454,14 @@ function renderSpineCanvas(product: Product): string {
   const ctx = c.getContext('2d');
   if (!ctx) return '';
 
+  const isExtraIncomeSpine = product.id === 'extraincome';
   const isPremium = product.category === 'PREMIUM' && !product.coverBgColor;
   const spineBg = product.coverBgColor || (isPremium ? OBSIDIAN : PAPER);
-  const fgInk = isPremium ? '#F4EFE4' : INK;
-  const accentCol = isPremium
+  const darkSurface = isPremium || isDarkColorHex(spineBg);
+  const fgInk = darkSurface ? '#F4EFE4' : INK;
+  const accentCol = darkSurface
     ? GOLD
-    : product.coverBgColor
+    : isExtraIncomeSpine
       ? INK
       : product.accent === 'cobalt'
         ? COBALT
@@ -450,30 +470,31 @@ function renderSpineCanvas(product: Product): string {
   drawPaperTexture(ctx, w, h, true, spineBg);
 
   // Embossed horizontal rib grooves along spine
-  ctx.strokeStyle = isPremium ? 'rgba(216, 182, 107, 0.38)' : 'rgba(20, 20, 20, 0.16)';
+  const grooveStroke = darkSurface ? 'rgba(216, 182, 107, 0.38)' : 'rgba(20, 20, 20, 0.16)';
+  const grooveHighlight = darkSurface ? 'rgba(255, 255, 255, 0.16)' : 'rgba(255, 255, 255, 0.36)';
   ctx.lineWidth = 1;
   for (const ry of [176, 688]) {
+    ctx.strokeStyle = grooveStroke;
     ctx.beginPath();
     ctx.moveTo(10, ry);
     ctx.lineTo(w - 10, ry);
     ctx.stroke();
-    ctx.strokeStyle = isPremium ? 'rgba(255, 255, 255, 0.16)' : 'rgba(255, 255, 255, 0.36)';
+    ctx.strokeStyle = grooveHighlight;
     ctx.beginPath();
     ctx.moveTo(10, ry + 1.5);
     ctx.lineTo(w - 10, ry + 1.5);
     ctx.stroke();
-    ctx.strokeStyle = isPremium ? 'rgba(216, 182, 107, 0.38)' : 'rgba(20, 20, 20, 0.16)';
   }
 
   // Top color accent band
   ctx.fillStyle = accentCol;
   ctx.fillRect(10, 14, w - 20, 8);
 
-  if (product.coverBgColor) {
-    // Bold geometric black highlight block matching the uploaded cover
+  if (isExtraIncomeSpine) {
+    // Signature yellow/black spine badge strictly for "Extra Income, No Drama."
     ctx.fillStyle = INK;
     ctx.fillRect(18, 42, w - 36, 98);
-    ctx.fillStyle = product.coverBgColor;
+    ctx.fillStyle = product.coverBgColor || '#FFC83D';
     ctx.textAlign = 'center';
     ctx.font = '700 22px "Inter Tight", sans-serif';
     ctx.fillText('NO', w * 0.5, 82);
@@ -483,7 +504,7 @@ function renderSpineCanvas(product: Product): string {
   }
 
   // Divider line
-  ctx.strokeStyle = isPremium ? 'rgba(216, 182, 107, 0.3)' : 'rgba(20,20,20,0.22)';
+  ctx.strokeStyle = darkSurface ? 'rgba(216, 182, 107, 0.34)' : 'rgba(20,20,20,0.22)';
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   ctx.moveTo(16, 178);
@@ -497,19 +518,19 @@ function renderSpineCanvas(product: Product): string {
   ctx.fillStyle = fgInk;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.font = product.coverBgColor
+  ctx.font = isExtraIncomeSpine
     ? '700 30px "Inter Tight", sans-serif'
     : '600 32px "Newsreader", Georgia, serif';
   ctx.fillText(product.title.toUpperCase(), 0, 0, 496);
   ctx.restore();
 
-  // Bottom AuraX mark & format badge
-  ctx.fillStyle = isPremium ? GOLD : product.coverBgColor ? INK : COBALT;
+  // Bottom AuraX / edition mark & format badge
+  ctx.fillStyle = darkSurface ? GOLD : isExtraIncomeSpine ? INK : COBALT;
   ctx.textAlign = 'center';
   ctx.font = '600 18px "Inter Tight", sans-serif';
-  ctx.fillText(product.coverBgColor ? 'OBEROI' : 'AURAX', w * 0.5, h - 78);
+  ctx.fillText(isExtraIncomeSpine ? 'OBEROI' : 'AURAX', w * 0.5, h - 78);
 
-  ctx.strokeStyle = isPremium ? GOLD : INK;
+  ctx.strokeStyle = darkSurface ? GOLD : INK;
   ctx.lineWidth = 2;
   ctx.strokeRect(20, h - 58, w - 40, 32);
   ctx.fillStyle = fgInk;
@@ -595,11 +616,11 @@ function renderCoverCanvas(product: Product, formattedPrice: string): string {
   ctx.fillStyle = fgInk;
   ctx.font = '600 16px "Inter Tight", sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText(`${product.categoryLabel.toUpperCase()} · ${product.shortFormat}`, 38, 792);
+  ctx.fillText(`${product.categoryLabel.toUpperCase()} · ${product.shortFormat}`, 38, 792, w - 180);
 
   ctx.fillStyle = mutedInk;
   ctx.font = '500 15px "Inter Tight", sans-serif';
-  ctx.fillText(product.pagesOrSpecs.toUpperCase(), 38, 822);
+  ctx.fillText(product.pagesOrSpecs.toUpperCase(), 38, 822, w - 180);
 
   // Price Badge bottom right
   const badgeW = 92;
@@ -609,7 +630,7 @@ function renderCoverCanvas(product: Product, formattedPrice: string): string {
   ctx.fillStyle = isPremium ? OBSIDIAN : '#FFFFFF';
   ctx.textAlign = 'center';
   ctx.font = '600 20px "Inter Tight", sans-serif';
-  ctx.fillText(formattedPrice, w - 38 - badgeW / 2, 811, badgeW - 12);
+  ctx.fillText(formattedPrice, w - 38 - badgeW / 2, 811, 80);
 
   return c.toDataURL('image/webp', 0.92);
 }
@@ -622,7 +643,7 @@ export function generateAllTextures(
   const sig = `${currency}:${products
     .map(
       (p) =>
-        `${p.id}|${p.title}|${p.editionLine}|${p.subtitle || ''}|${p.author || ''}|${p.category}|${p.shortFormat}|${p.version}|${p.pagesOrSpecs}|${p.priceInr ?? ''}|${p.priceUsd}|${p.discountPercent || 0}|${p.accent}|${p.coverBgColor || ''}|${Boolean(p.bestseller)}`,
+        `${p.id}|${p.title}|${p.editionLine}|${p.subtitle || ''}|${p.author || ''}|${p.category}|${p.categoryLabel}|${p.shortFormat}|${p.version}|${p.pagesOrSpecs}|${p.priceInr ?? ''}|${p.priceUsd}|${p.discountPercent || 0}|${p.accent}|${p.coverBgColor || ''}|${p.coverImageUrl || ''}|${p.spineImageUrl || ''}|${p.visible !== false}|${Boolean(p.bestseller)}`,
     )
     .join(';')}`;
 

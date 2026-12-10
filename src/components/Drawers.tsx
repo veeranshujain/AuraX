@@ -38,6 +38,7 @@ import {
 } from '../data/products';
 import { CustomerUser, OrderRecord, OrderStatus, OwnedEdition } from '../utils/storage';
 import { ProductTextures } from '../utils/textures';
+import { getBookCoverAspectRatio, useCoverAspectRatios } from '../utils/coverAspect';
 import {
   type CustomerMessage,
   isSupabaseConfigured,
@@ -52,6 +53,14 @@ import {
   formatInrAmount,
   validateCheckoutCoupon,
 } from '../utils/supabaseOrders';
+import type { ComplianceDocType } from './ComplianceUi';
+import {
+  type ConsultancyBookingRecord,
+  type ConsultancyEnquiryRecord,
+  downloadConsultancyPersonalizedEbook,
+  fetchMyConsultancyBookings,
+  persistPrivacyConsent,
+} from '../utils/siteHub';
 
 function getOrderStatusBadgeClasses(status: OrderStatus): string {
   switch (status) {
@@ -77,6 +86,8 @@ interface CustomerAuthPanelProps {
   modeNonce?: number;
   title: string;
   subtitle: string;
+  consentVersion?: string;
+  currentAnalyticsConsent?: boolean;
   onAuthSuccess: (user: CustomerUser) => Promise<void> | void;
   onPasswordRecoveryComplete?: () => void;
   onCancelRecovery?: () => void;
@@ -88,6 +99,8 @@ const CustomerAuthPanel: React.FC<CustomerAuthPanelProps> = ({
   modeNonce = 0,
   title,
   subtitle,
+  consentVersion = '2026-12-08',
+  currentAnalyticsConsent = false,
   onAuthSuccess,
   onPasswordRecoveryComplete,
   onCancelRecovery,
@@ -97,6 +110,7 @@ const CustomerAuthPanel: React.FC<CustomerAuthPanelProps> = ({
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [marketingOptIn, setMarketingOptIn] = useState(false);
   const [newPasswordInput, setNewPasswordInput] = useState('');
   const [confirmNewPasswordInput, setConfirmNewPasswordInput] = useState('');
   const [recoveryCompleted, setRecoveryCompleted] = useState(false);
@@ -220,6 +234,13 @@ const CustomerAuthPanel: React.FC<CustomerAuthPanelProps> = ({
       }
       setPasswordInput('');
       setConfirmPasswordInput('');
+      if (marketingOptIn) {
+        void persistPrivacyConsent({
+          analytics: currentAnalyticsConsent,
+          marketing: true,
+          consentVersion,
+        });
+      }
       if (res.needsEmailConfirmation) {
         setNoticeMsg(
           'Account created! Please check your email inbox to confirm your email address, then sign in.',
@@ -478,6 +499,20 @@ const CustomerAuthPanel: React.FC<CustomerAuthPanelProps> = ({
               </div>
             )}
 
+            {mode === 'SIGNUP' && (
+              <label className="flex items-start gap-2 text-[11px] text-[var(--muted)] cursor-pointer select-none pt-0.5">
+                <input
+                  type="checkbox"
+                  checked={marketingOptIn}
+                  onChange={(e) => setMarketingOptIn(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  Optional: Send me occasional edition releases and consultancy updates (you can withdraw anytime in Consent Settings).
+                </span>
+              </label>
+            )}
+
             <button
               type="submit"
               disabled={!supabaseReady || busy}
@@ -522,6 +557,7 @@ export const WishlistDrawer: React.FC<WishlistDrawerProps> = ({
   const savedItems = wishlist
     .map((id) => products.find((p) => p.id === id))
     .filter((p): p is Product => Boolean(p));
+  const coverRatios = useCoverAspectRatios(savedItems.map((p) => p.coverImageUrl));
 
   return (
     <aside
@@ -580,10 +616,13 @@ export const WishlistDrawer: React.FC<WishlistDrawerProps> = ({
                       <img
                         src={product.coverImageUrl || tex.coverUrl}
                         alt={product.title}
-                        style={{ backgroundColor: product.coverBgColor || undefined }}
-                        className={`w-12 h-22 border border-[var(--rule-soft)] ${
-                          product.coverImageUrl ? 'object-contain' : 'object-cover'
-                        }`}
+                        style={{
+                          aspectRatio: product.coverImageUrl
+                            ? String(getBookCoverAspectRatio(product.coverImageUrl, coverRatios))
+                            : '474 / 900',
+                          backgroundColor: product.coverBgColor || undefined,
+                        }}
+                        className={`w-12 h-22 aspect-[474/900] border border-[var(--rule-soft)] ${product.coverImageUrl ? 'object-contain' : 'object-cover'}`}
                       />
                     </button>
                   )}
@@ -679,8 +718,11 @@ interface BagDrawerProps {
     externalUrls?: { title: string; url: string }[];
     error?: string;
   } | void> | void;
-  onOpenLibrary: (initialTab?: 'LIBRARY' | 'ORDERS' | 'INBOX') => void;
+  onOpenLibrary: (initialTab?: 'LIBRARY' | 'ORDERS' | 'INBOX' | 'CONSULTANCY') => void;
   onOpenGiftReveal?: (order: OrderRecord) => void;
+  onOpenComplianceDoc?: (doc: ComplianceDocType) => void;
+  consentVersion?: string;
+  currentAnalyticsConsent?: boolean;
 }
 
 export const BagDrawer: React.FC<BagDrawerProps> = ({
@@ -700,9 +742,13 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
   onDownloadOrder,
   onOpenLibrary,
   onOpenGiftReveal,
+  onOpenComplianceDoc,
+  consentVersion = '2026-12-08',
+  currentAnalyticsConsent = false,
 }) => {
   const [name, setName] = useState(user?.name || '');
   const [email, setEmail] = useState(user?.email || '');
+  const [marketingOptIn, setMarketingOptIn] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [paymentRedirectError, setPaymentRedirectError] = useState('');
   const [pendingPaymentUrl, setPendingPaymentUrl] = useState<string | null>(null);
@@ -750,6 +796,7 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
   const items = products
     .filter((p) => (bag[p.id] || 0) > 0)
     .map((p) => ({ product: p, qty: bag[p.id] }));
+  const bagCoverRatios = useCoverAspectRatios(items.map((entry) => entry.product.coverImageUrl));
 
   useEffect(() => {
     if (items.length > 0) {
@@ -895,6 +942,13 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
     }
 
     idempotencyKeyRef.current = null;
+    if (marketingOptIn) {
+      void persistPrivacyConsent({
+        analytics: currentAnalyticsConsent,
+        marketing: true,
+        consentVersion,
+      });
+    }
     setCouponCodeInput('');
     setAppliedCoupon(null);
     setCouponError('');
@@ -1212,10 +1266,13 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                     <img
                       src={product.coverImageUrl || tex.coverUrl}
                       alt={product.title}
-                      style={{ backgroundColor: product.coverBgColor || undefined }}
-                      className={`w-12 h-22 border border-[var(--rule-soft)] shrink-0 ${
-                        product.coverImageUrl ? 'object-contain' : 'object-cover'
-                      }`}
+                      style={{
+                        aspectRatio: product.coverImageUrl
+                          ? String(getBookCoverAspectRatio(product.coverImageUrl, bagCoverRatios))
+                          : '474 / 900',
+                        backgroundColor: product.coverBgColor || undefined,
+                      }}
+                      className={`w-12 h-22 aspect-[474/900] border border-[var(--rule-soft)] shrink-0 ${product.coverImageUrl ? 'object-contain' : 'object-cover'}`}
                     />
                   )}
                   <div className="flex-1 min-w-0">
@@ -1468,6 +1525,30 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
                 </div>
               )}
 
+              <label className="flex items-start gap-2 text-[11px] text-[var(--muted)] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={marketingOptIn}
+                  onChange={(e) => setMarketingOptIn(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  Optional: Send me occasional edition announcements and consultancy availability updates. By placing this order you acknowledge our{' '}
+                  {onOpenComplianceDoc ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenComplianceDoc('terms')}
+                      className="bg-transparent border-0 p-0 text-[var(--cobalt)] underline cursor-pointer text-[11px]"
+                    >
+                      Terms &amp; Refund Policy
+                    </button>
+                  ) : (
+                    'Terms & Refund Policy'
+                  )}
+                  .
+                </span>
+              </label>
+
               <button
                 type="submit"
                 disabled={checkoutBusy || singleProductViolation}
@@ -1497,7 +1578,7 @@ export const BagDrawer: React.FC<BagDrawerProps> = ({
 
 interface LibraryDrawerProps {
   open: boolean;
-  initialTab?: 'LIBRARY' | 'ORDERS' | 'INBOX';
+  initialTab?: 'LIBRARY' | 'ORDERS' | 'INBOX' | 'CONSULTANCY';
   initialAuthMode?: CustomerAuthMode;
   authModeNonce?: number;
   passwordRecoveryActive?: boolean;
@@ -1510,6 +1591,8 @@ interface LibraryDrawerProps {
   ordersError?: string | null;
   products: Product[];
   supportEmail?: string;
+  consentVersion?: string;
+  currentAnalyticsConsent?: boolean;
   onClose: () => void;
   onCustomerAuthSuccess: (user: CustomerUser) => Promise<void> | void;
   onPasswordRecoveryComplete?: () => void;
@@ -1519,6 +1602,7 @@ interface LibraryDrawerProps {
   onMarkMessageRead?: (messageId: string) => Promise<void> | void;
   onMarkSupportReplyRead?: (requestId: string) => Promise<void> | void;
   onRevealGift?: (edition: OwnedEdition) => void;
+  onOpenComplianceDoc?: (doc: ComplianceDocType) => void;
   onDownloadOwned: (edition: OwnedEdition) => Promise<{
     ok?: boolean;
     deliverableMissing?: boolean;
@@ -1543,6 +1627,8 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   ordersError = null,
   products,
   supportEmail = 'devrajoberoi@gmail.com',
+  consentVersion = '2026-12-08',
+  currentAnalyticsConsent = false,
   onClose,
   onCustomerAuthSuccess,
   onPasswordRecoveryComplete,
@@ -1552,16 +1638,22 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   onMarkMessageRead,
   onMarkSupportReplyRead,
   onRevealGift,
+  onOpenComplianceDoc,
   onDownloadOwned,
   onDownloadLicense,
 }) => {
-  const [tab, setTab] = useState<'LIBRARY' | 'ORDERS' | 'INBOX'>(initialTab);
+  const [tab, setTab] = useState<'LIBRARY' | 'ORDERS' | 'INBOX' | 'CONSULTANCY'>(initialTab);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [unlockedExternalLinks, setUnlockedExternalLinks] = useState<Record<string, string>>({});
   const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({});
   const [expandedMessageId, setExpandedMessageId] = useState<string | null>(null);
   const [expandedSupportId, setExpandedSupportId] = useState<string | null>(null);
+  const [consultancyBookings, setConsultancyBookings] = useState<ConsultancyBookingRecord[]>([]);
+  const [consultancyEnquiries, setConsultancyEnquiries] = useState<ConsultancyEnquiryRecord[]>([]);
+  const [consultancyLoading, setConsultancyLoading] = useState(false);
+  const [consultancyError, setConsultancyError] = useState('');
+  const [ebookBusyId, setEbookBusyId] = useState<string | null>(null);
 
   const unreadMessagesCount =
     messages.filter((m) => !m.isRead && !m.readAt).length +
@@ -1573,6 +1665,26 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
       setTab(initialTab);
     }
   }, [open, initialTab]);
+
+  useEffect(() => {
+    if (!open || !user || tab !== 'CONSULTANCY') return;
+    let cancelled = false;
+    setConsultancyLoading(true);
+    setConsultancyError('');
+    void fetchMyConsultancyBookings().then((res) => {
+      if (cancelled) return;
+      setConsultancyLoading(false);
+      if (!res.ok) {
+        setConsultancyError(res.error || 'Unable to load 1:1 consultancy bookings.');
+        return;
+      }
+      setConsultancyBookings(res.bookings || []);
+      setConsultancyEnquiries(res.enquiries || []);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, user, tab]);
 
   const copyKey = (key: string) => {
     navigator.clipboard?.writeText(key).catch(() => {});
@@ -1671,17 +1783,19 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
             modeNonce={authModeNonce}
             title={initialAuthMode === 'SIGNUP' ? 'Create Your Account' : 'Sign In to Your Account'}
             subtitle="Access your orders, payment receipts, inbox updates, and protected downloads."
+            consentVersion={consentVersion}
+            currentAnalyticsConsent={currentAnalyticsConsent}
             onAuthSuccess={onCustomerAuthSuccess}
           />
         )}
       </div>
 
       {/* Tabs */}
-      <div className="grid grid-cols-3 border-b border-[var(--rule)]">
+      <div className="grid grid-cols-4 border-b border-[var(--rule)]">
         <button
           type="button"
           onClick={() => setTab('LIBRARY')}
-          className={`h-10 lbl text-[9.5px] border-0 cursor-pointer transition-colors ${
+          className={`h-10 lbl text-[9px] border-0 cursor-pointer transition-colors ${
             tab === 'LIBRARY'
               ? 'bg-[var(--cobalt)] text-white'
               : 'bg-transparent text-[var(--ink)] hover:bg-[var(--paper)]'
@@ -1692,7 +1806,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
         <button
           type="button"
           onClick={() => setTab('ORDERS')}
-          className={`h-10 lbl text-[9.5px] border-0 border-l border-[var(--rule-soft)] cursor-pointer transition-colors ${
+          className={`h-10 lbl text-[9px] border-0 border-l border-[var(--rule-soft)] cursor-pointer transition-colors ${
             tab === 'ORDERS'
               ? 'bg-[var(--cobalt)] text-white'
               : 'bg-transparent text-[var(--ink)] hover:bg-[var(--paper)]'
@@ -1703,7 +1817,7 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
         <button
           type="button"
           onClick={() => setTab('INBOX')}
-          className={`h-10 lbl text-[9.5px] border-0 border-l border-[var(--rule-soft)] cursor-pointer transition-colors inline-flex items-center justify-center gap-1 ${
+          className={`h-10 lbl text-[9px] border-0 border-l border-[var(--rule-soft)] cursor-pointer transition-colors inline-flex items-center justify-center gap-1 ${
             tab === 'INBOX'
               ? 'bg-[var(--cobalt)] text-white'
               : 'bg-transparent text-[var(--ink)] hover:bg-[var(--paper)]'
@@ -1721,6 +1835,17 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
           ) : (
             <span>({totalInboxCount})</span>
           )}
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('CONSULTANCY')}
+          className={`h-10 lbl text-[9px] border-0 border-l border-[var(--rule-soft)] cursor-pointer transition-colors ${
+            tab === 'CONSULTANCY'
+              ? 'bg-[var(--cobalt)] text-white'
+              : 'bg-transparent text-[var(--ink)] hover:bg-[var(--paper)]'
+          }`}
+        >
+          1:1 Session
         </button>
       </div>
 
@@ -2029,7 +2154,8 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
               )}
             </div>
           )
-        ) : orders.length === 0 ? (
+        ) : tab === 'ORDERS' ? (
+          orders.length === 0 ? (
           <div className="py-14 text-center space-y-2">
             <p className="font-serif-editorial text-2xl m-0">No orders yet.</p>
             <p className="text-[13px] text-[var(--muted)] m-0">
@@ -2264,6 +2390,156 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                 </div>
               );
             })}
+          </div>
+          )
+        ) : (
+          <div className="space-y-4">
+            <div className="p-3.5 bg-[var(--paper)] border border-[var(--rule-soft)] flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[12px] text-[var(--muted)]">
+                Your 1:1 bookings &amp; private personalized ebooks (strictly bound to your account).
+              </div>
+              {onOpenComplianceDoc && (
+                <button
+                  type="button"
+                  onClick={() => onOpenComplianceDoc('deletion')}
+                  className="box lbl text-[9px]"
+                >
+                  Privacy &amp; Data Deletion
+                </button>
+              )}
+            </div>
+
+            {consultancyError && (
+              <div
+                role="alert"
+                className="p-3 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12px] text-[var(--vermilion)]"
+              >
+                {consultancyError}
+              </div>
+            )}
+
+            {consultancyLoading ? (
+              <p className="text-[12.5px] text-[var(--muted)] m-0">
+                Loading your 1:1 consultancy bookings...
+              </p>
+            ) : consultancyBookings.length === 0 && consultancyEnquiries.length === 0 ? (
+              <div className="py-10 text-center space-y-2 border border-[var(--rule-soft)] bg-[var(--paper)]">
+                <p className="font-serif-editorial text-2xl m-0">No 1:1 sessions booked yet.</p>
+                <p className="text-[12.5px] text-[var(--muted)] m-0">
+                  Book a 1:1 Personal Consultancy session from the storefront to receive prep notes and your personalized ebook here.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {consultancyBookings.map((b) => {
+                  const canDownloadEbook =
+                    Boolean(b.ebook_file_name) &&
+                    b.payment_status === 'paid' &&
+                    (b.ebook_delivery_status === 'ready' || b.ebook_delivery_status === 'delivered');
+                  return (
+                    <div
+                      key={b.id}
+                      className="p-4 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="font-mono text-[11px] text-[var(--cobalt)]">
+                            {b.booking_code}
+                          </div>
+                          <h3 className="font-serif-editorial text-xl m-0">{b.topic}</h3>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          <span className="lbl text-[8.5px] px-1.5 py-0.5 border border-[var(--rule)]">
+                            Payment: {b.payment_status}
+                          </span>
+                          <span className="lbl text-[8.5px] px-1.5 py-0.5 border border-[var(--rule-soft)]">
+                            Session: {b.session_status}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="text-[12px] text-[var(--muted)]">
+                        {b.session_date} · {b.session_slot} · {b.duration_minutes} mins ·{' '}
+                        {formatInrAmount(b.fee_inr)}
+                      </div>
+
+                      {b.session_instructions && (
+                        <div className="p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]">
+                          <strong className="lbl text-[9px] text-[var(--cobalt)] block mb-0.5">
+                            Session Instructions
+                          </strong>
+                          {b.session_instructions}
+                        </div>
+                      )}
+
+                      <div className="pt-1.5 border-t border-[var(--rule-soft)]">
+                        {canDownloadEbook ? (
+                          <button
+                            type="button"
+                            disabled={ebookBusyId === b.id}
+                            onClick={async () => {
+                              setConsultancyError('');
+                              setEbookBusyId(b.id);
+                              const dlRes = await downloadConsultancyPersonalizedEbook(b.id);
+                              setEbookBusyId(null);
+                              if (!dlRes.ok) {
+                                setConsultancyError(
+                                  dlRes.error || 'Unable to download personalized ebook.',
+                                );
+                              }
+                            }}
+                            className="w-full h-9 bg-[#173A2B] text-[#E9F7EF] lbl border-0 inline-flex items-center justify-center gap-2 cursor-pointer hover:bg-[var(--cobalt)] transition-colors disabled:opacity-60"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>
+                              {ebookBusyId === b.id
+                                ? 'Preparing Private Ebook...'
+                                : `Download Personalized Ebook (${b.ebook_file_name})`}
+                            </span>
+                          </button>
+                        ) : (
+                          <div className="text-[11.5px] text-[var(--muted)] flex items-center gap-1.5">
+                            <Lock className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {b.payment_status !== 'paid'
+                                ? 'Personalized ebook unlocks here once session payment is confirmed as Paid.'
+                                : b.ebook_file_name
+                                  ? 'Your personalized ebook is being finalized by your consultant.'
+                                  : 'Personalized post-session ebook will be uploaded here after your session.'}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {consultancyEnquiries.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="lbl text-[10px] text-[var(--cobalt)]">
+                      Submitted Enquiries ({consultancyEnquiries.length})
+                    </div>
+                    {consultancyEnquiries.map((enq) => (
+                      <div
+                        key={enq.id}
+                        className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12px] space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <strong>{enq.topic}</strong>
+                          <span className="lbl text-[8.5px] px-1.5 py-0.5 border border-[var(--rule-soft)]">
+                            {enq.status}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[var(--muted)]">
+                          {new Date(enq.created_at).toLocaleDateString()}
+                          {enq.preferred_date ? ` · Preferred: ${enq.preferred_date}` : ''}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>

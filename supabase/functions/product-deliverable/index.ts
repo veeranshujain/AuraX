@@ -343,7 +343,7 @@ Deno.serve(async (req: Request) => {
         ok: true,
         hasChapterConfig: true,
         unlocked,
-        totalCount: allChapters.length,
+        totalCount: unlocked ? allChapters.length : formatted.length,
         visibleBeforePurchase,
         chapters: formatted,
       },

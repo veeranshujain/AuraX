@@ -14,6 +14,15 @@ import {
   DEFAULT_HOMEPAGE_INSIGHTS,
   HomepageInsightsConfig,
 } from '../data/insights';
+import {
+  DEFAULT_AI_MODULES_CONFIG,
+  DEFAULT_COMPLIANCE_CONFIG,
+  DEFAULT_CONSULTANCY_CONFIG,
+  DEFAULT_PURCHASED_TODAY_AUTO_CONFIG,
+  DEFAULT_SECTION_VISIBILITY_CONFIG,
+  normalizeOnlineVisitorsConfig,
+  normalizeSectionOrder,
+} from '../data/upgradeDefaults';
 
 export interface CustomerUser {
   id?: string;
@@ -30,6 +39,7 @@ export interface RegisteredUser extends CustomerUser {
   ordersCount: number;
   paidOrdersCount?: number;
   wishlistCount: number;
+  isAdminAccount?: boolean;
 }
 
 export interface OwnedEdition {
@@ -93,6 +103,8 @@ export interface OrderRecord {
   status: OrderStatus;
   transactionReference?: string;
   verificationNote?: string;
+  archivedAt?: string;
+  archiveReason?: string;
   cashback?: OrderCashbackSummary;
   items: OrderItem[];
 }
@@ -159,9 +171,11 @@ export function loadStoreState(): StoreState {
             const {
               digitalFileDataUrl: _stripped,
               deliverableExternalUrl: _strippedExt,
+              tableOfContents: _strippedToc,
               ...rest
             } = p as Product & { chapters?: unknown };
             delete (rest as { chapters?: unknown }).chapters;
+            delete (rest as { tableOfContents?: unknown }).tableOfContents;
             return rest as Product;
           })
         : DEFAULT_PRODUCTS;
@@ -192,6 +206,30 @@ export function loadStoreState(): StoreState {
             parsed.siteContent.workWithUsEmail === 'devrajoberoi@gmail.com'
               ? DEFAULT_SITE_CONTENT.workWithUsEmail
               : parsed.siteContent.workWithUsEmail.trim(),
+          consultancy: {
+            ...DEFAULT_CONSULTANCY_CONFIG,
+            ...(parsed.siteContent.consultancy || {}),
+          },
+          onlineVisitors: normalizeOnlineVisitorsConfig(parsed.siteContent.onlineVisitors),
+          purchasedTodayAuto: {
+            ...DEFAULT_PURCHASED_TODAY_AUTO_CONFIG,
+            ...(parsed.siteContent.purchasedTodayAuto || {}),
+          },
+          compliance: {
+            ...DEFAULT_COMPLIANCE_CONFIG,
+            ...(parsed.siteContent.compliance || {}),
+          },
+          aiSettings: {
+            ...DEFAULT_AI_MODULES_CONFIG,
+            ...(parsed.siteContent.aiSettings || {}),
+          },
+          sectionVisibility: {
+            ...DEFAULT_SECTION_VISIBILITY_CONFIG,
+            ...(parsed.siteContent.sectionVisibility || {}),
+            sectionOrder: normalizeSectionOrder(
+              parsed.siteContent.sectionVisibility?.sectionOrder,
+            ),
+          },
         }
       : DEFAULT_SITE_CONTENT;
 
@@ -265,9 +303,11 @@ export function saveStoreState(state: StoreState): void {
         const {
           digitalFileDataUrl: _stripped,
           deliverableExternalUrl: _strippedExt,
+          tableOfContents: _strippedToc,
           ...rest
         } = p as Product & { chapters?: unknown };
         delete (rest as { chapters?: unknown }).chapters;
+        delete (rest as { tableOfContents?: unknown }).tableOfContents;
         return rest as Product;
       }),
     };

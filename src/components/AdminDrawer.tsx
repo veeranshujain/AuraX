@@ -9,6 +9,7 @@ import {
   Cloud,
   CreditCard,
   Crown,
+  Database,
   ExternalLink,
   Eye,
   EyeOff,
@@ -33,6 +34,7 @@ import {
   Trash2,
   Unlock,
   Upload,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react';
@@ -112,10 +114,27 @@ import {
   fetchProductChapters,
   formatFileSizeLabel,
   formatInrAmount,
-  uploadPrivateProductChapterFile,
   validateDeliverableFile,
 } from '../utils/supabaseOrders';
 import { compressImageToWebpDataUrl } from '../utils/imageOptimize';
+import {
+  DEFAULT_AI_MODULES_CONFIG,
+  DEFAULT_COMPLIANCE_CONFIG,
+  DEFAULT_ONLINE_VISITORS_CONFIG,
+  DEFAULT_PURCHASED_TODAY_AUTO_CONFIG,
+  DEFAULT_SECTION_ORDER,
+  DEFAULT_SECTION_VISIBILITY_CONFIG,
+  type BannerCounterPlacement,
+  type CounterMovementMode,
+  type StorefrontSectionKey,
+  normalizeOnlineVisitorsConfig,
+  normalizeSectionOrder,
+} from '../data/upgradeDefaults';
+import { VisitorsBannerCopy } from './VisitorsBannerContent';
+import { adminSyncLiveCounter } from '../utils/siteHub';
+import { AdminAnalyticsPanel } from './AdminAnalyticsPanel';
+import { AdminDataManagementPanel } from './AdminDataManagementPanel';
+import { AdminConsultancyPanel } from './AdminConsultancyPanel';
 
 interface AdminDrawerProps {
   open: boolean;
@@ -173,12 +192,14 @@ interface AdminDrawerProps {
 type AdminTab =
   | 'ANALYTICS'
   | 'PRODUCTS'
+  | 'CONSULTANCY'
   | 'INSIGHTS'
   | 'REVIEWS'
   | 'ORDERS'
   | 'COUPONS'
   | 'MESSAGES'
   | 'USERS'
+  | 'DATA_MGMT'
   | 'CONTENT'
   | 'SUPPORT';
 
@@ -484,11 +505,9 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const [additionalImagesDraft, setAdditionalImagesDraft] = useState<string[]>([]);
   const [newGalleryUrl, setNewGalleryUrl] = useState('');
   const [chaptersDraft, setChaptersDraft] = useState<ProductChapterItem[]>([]);
-  const [newChapterTitle, setNewChapterTitle] = useState('');
   const [chaptersVisibleBeforePurchaseInput, setChaptersVisibleBeforePurchaseInput] = useState('2');
   const [chaptersLoadedFromServer, setChaptersLoadedFromServer] = useState(false);
   const [chaptersLoading, setChaptersLoading] = useState(false);
-  const [chapterFileUploadingId, setChapterFileUploadingId] = useState<string | null>(null);
   const [displayReviewCountInput, setDisplayReviewCountInput] = useState('');
   const [visibleReviewCountInput, setVisibleReviewCountInput] = useState('');
   const [displayRatingInput, setDisplayRatingInput] = useState('');
@@ -504,12 +523,24 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
   const [contentDraft, setContentDraft] = useState<SiteContent>(siteContent);
   const [contentSaved, setContentSaved] = useState(false);
 
-  // Insights draft state
+  // Insights & Live Counter draft state
   const [insightsDraft, setInsightsDraft] = useState<HomepageInsightsConfig>(insights);
   const [insightsSaved, setInsightsSaved] = useState(false);
+  const [onlineVisitorsDraft, setOnlineVisitorsDraft] = useState(() =>
+    normalizeOnlineVisitorsConfig(siteContent.onlineVisitors),
+  );
+  const [purchasedTodayAutoDraft, setPurchasedTodayAutoDraft] = useState(() => ({
+    ...DEFAULT_PURCHASED_TODAY_AUTO_CONFIG,
+    ...(siteContent.purchasedTodayAuto || {}),
+  }));
 
   useEffect(() => {
     setContentDraft(siteContent);
+    setOnlineVisitorsDraft(normalizeOnlineVisitorsConfig(siteContent.onlineVisitors));
+    setPurchasedTodayAutoDraft({
+      ...DEFAULT_PURCHASED_TODAY_AUTO_CONFIG,
+      ...(siteContent.purchasedTodayAuto || {}),
+    });
   }, [siteContent]);
 
   useEffect(() => {
@@ -813,7 +844,6 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     setAdditionalImagesDraft([...(draft.additionalImages || [])]);
     setNewGalleryUrl('');
     setChaptersDraft([]);
-    setNewChapterTitle('');
     setChaptersVisibleBeforePurchaseInput('2');
     setChaptersLoadedFromServer(false);
     setExistingBinaryOnServer(false);
@@ -848,6 +878,9 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
           setChaptersDraft(chapRes.chapters);
           setChaptersVisibleBeforePurchaseInput(String(chapRes.visibleBeforePurchase ?? 2));
           setChaptersLoadedFromServer(chapRes.hasChapterConfig);
+          if (chapRes.hasChapterConfig || chapRes.chapters.length > 0) {
+            setTocText(chapRes.chapters.map((c) => c.title).join('\n'));
+          }
         }
       });
     } else {
@@ -871,10 +904,36 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     setProductEditorError('');
     try {
       const webpDataUrl = await compressImageToWebpDataUrl(file, 1400, 0.85);
-      if (webpDataUrl) {
-        setEditingProduct((prev) => (prev ? { ...prev, coverImageUrl: webpDataUrl } : prev));
+      const imgCheck = validateSafeImageUrl(webpDataUrl);
+      if (webpDataUrl && imgCheck.valid) {
+        setEditingProduct((prev) =>
+          prev ? { ...prev, coverImageUrl: imgCheck.normalized } : prev,
+        );
       } else {
-        setProductEditorError('Unable to process uploaded cover image.');
+        setProductEditorError(
+          imgCheck.error || 'Unable to process uploaded front cover image.',
+        );
+      }
+    } finally {
+      setImageOptimizing(false);
+    }
+  };
+
+  const handleSpineImageUpload = async (file: File | undefined) => {
+    if (!file || !editingProduct) return;
+    setImageOptimizing(true);
+    setProductEditorError('');
+    try {
+      const webpDataUrl = await compressImageToWebpDataUrl(file, 1400, 0.88);
+      const imgCheck = validateSafeImageUrl(webpDataUrl);
+      if (webpDataUrl && imgCheck.valid) {
+        setEditingProduct((prev) =>
+          prev ? { ...prev, spineImageUrl: imgCheck.normalized } : prev,
+        );
+      } else {
+        setProductEditorError(
+          imgCheck.error || 'Unable to process uploaded book spine cover image.',
+        );
       }
     } finally {
       setImageOptimizing(false);
@@ -997,7 +1056,14 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     const coverImgValidation = validateSafeImageUrl(editingProduct.coverImageUrl);
     if (!coverImgValidation.valid) {
       return {
-        error: `Cover Image URL error: ${coverImgValidation.error || 'Invalid image URL'}`,
+        error: `Front Cover Image URL error: ${coverImgValidation.error || 'Invalid image URL'}`,
+      };
+    }
+
+    const spineImgValidation = validateSafeImageUrl(editingProduct.spineImageUrl);
+    if (!spineImgValidation.valid) {
+      return {
+        error: `Book Spine Cover URL error: ${spineImgValidation.error || 'Invalid image URL'}`,
       };
     }
 
@@ -1092,7 +1158,8 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
         editingProduct.includes.trim() ||
         'DRM-free download archive & commercial license key',
       whatsIncluded: cleanIncluded.length > 0 ? cleanIncluded : undefined,
-      tableOfContents: cleanToc.length > 0 ? cleanToc : undefined,
+      tableOfContents:
+        !supabaseReady && cleanToc.length > 0 ? cleanToc : undefined,
       specifications: cleanSpecs.length > 0 ? cleanSpecs : undefined,
       highlights:
         cleanHighlights.length > 0
@@ -1101,6 +1168,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       tags: cleanTags.length > 0 ? cleanTags : undefined,
       customSections: cleanCustomSections.length > 0 ? cleanCustomSections : undefined,
       coverImageUrl: coverImgValidation.normalized || undefined,
+      spineImageUrl: spineImgValidation.normalized || undefined,
       coverBgColor: coverBgValidation.normalized || undefined,
       additionalImages: cleanAdditionalImages.length > 0 ? cleanAdditionalImages : undefined,
       toropayPaymentLink: toroValidation.normalized || undefined,
@@ -1135,22 +1203,37 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       return;
     }
 
-    if (chaptersDraft.length > 0 || chaptersLoadedFromServer) {
-      const cleanChapters: ProductChapterItem[] = chaptersDraft
-        .map((c, idx) => ({
-          id: c.id || `chap-${idx + 1}`,
-          title: c.title.trim(),
-          description: (c.description || '').trim(),
+    const cleanToc = tocText
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (supabaseReady && (cleanToc.length > 0 || chaptersLoadedFromServer)) {
+      const usedIndices = new Set<number>();
+      const mergedChapters: ProductChapterItem[] = cleanToc.map((title, idx) => {
+        let matchIdx = chaptersDraft.findIndex(
+          (c, ci) =>
+            !usedIndices.has(ci) &&
+            c.title.trim().toLowerCase() === title.toLowerCase(),
+        );
+        if (matchIdx < 0 && idx < chaptersDraft.length && !usedIndices.has(idx)) {
+          matchIdx = idx;
+        }
+        const existing = matchIdx >= 0 ? chaptersDraft[matchIdx] : undefined;
+        if (matchIdx >= 0) usedIndices.add(matchIdx);
+        return {
+          id: existing?.id || `chap-${idx + 1}`,
+          title,
+          description: (existing?.description || '').trim(),
           sortOrder: idx,
-          fileName: c.clearFile ? null : (c.fileName ?? undefined),
-          mimeType: c.clearFile ? null : (c.mimeType ?? undefined),
-          fileSizeBytes: c.clearFile ? null : (c.fileSizeBytes ?? undefined),
-          storageBucket: c.clearFile ? null : (c.storageBucket ?? undefined),
-          storagePath: c.clearFile ? null : (c.storagePath ?? undefined),
-          externalUrl: c.externalUrl ?? undefined,
-          clearFile: Boolean(c.clearFile),
-        }))
-        .filter((c) => c.title.length > 0);
+          fileName: existing?.clearFile ? null : (existing?.fileName ?? undefined),
+          mimeType: existing?.clearFile ? null : (existing?.mimeType ?? undefined),
+          fileSizeBytes: existing?.clearFile ? null : (existing?.fileSizeBytes ?? undefined),
+          storageBucket: existing?.clearFile ? null : (existing?.storageBucket ?? undefined),
+          storagePath: existing?.clearFile ? null : (existing?.storagePath ?? undefined),
+          externalUrl: existing?.externalUrl ?? undefined,
+          clearFile: Boolean(existing?.clearFile),
+        };
+      });
       const parsedVisible =
         chaptersVisibleBeforePurchaseInput.trim() === ''
           ? 2
@@ -1158,7 +1241,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
       const visibleLimit = Number.isFinite(parsedVisible) ? parsedVisible : 2;
       const chapRes = await adminUpsertProductChapters({
         productId: built.product.id,
-        chapters: cleanChapters,
+        chapters: mergedChapters,
         visibleBeforePurchase: visibleLimit,
       });
       if (!chapRes.ok) {
@@ -1204,18 +1287,83 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
     window.setTimeout(() => setContentSaved(false), 3000);
   };
 
+  const [insightsError, setInsightsError] = useState('');
+
   const handleSaveInsights = async (e: React.FormEvent) => {
     e.preventDefault();
     setActionError('');
+    setInsightsError('');
     setCmsSaving(true);
     const res = await onUpdateInsights(insightsDraft);
-    setCmsSaving(false);
     if (!res.ok) {
-      setActionError(res.error || 'Failed to publish homepage insights to Supabase.');
+      setCmsSaving(false);
+      const errMsg = res.error || 'Failed to publish homepage insights to Supabase.';
+      setInsightsError(errMsg);
+      setActionError(errMsg);
+      return;
+    }
+
+    const nextVisitors = normalizeOnlineVisitorsConfig({
+      ...onlineVisitorsDraft,
+      labelTemplate:
+        onlineVisitorsDraft.labelTemplate.trim() || DEFAULT_ONLINE_VISITORS_CONFIG.labelTemplate,
+    });
+    const nextPurchasedAuto = {
+      ...purchasedTodayAutoDraft,
+      initialCount: Math.max(0, Math.round(Number(purchasedTodayAutoDraft.initialCount) || 0)),
+      updateIntervalSeconds: Math.max(
+        15,
+        Math.round(Number(purchasedTodayAutoDraft.updateIntervalSeconds) || 45),
+      ),
+      timezone: purchasedTodayAutoDraft.timezone.trim() || 'Asia/Kolkata',
+    };
+
+    const contentRes = await onUpdateSiteContent({
+      ...contentDraft,
+      onlineVisitors: nextVisitors,
+      purchasedTodayAuto: nextPurchasedAuto,
+    });
+    if (!contentRes.ok) {
+      setCmsSaving(false);
+      const errMsg = contentRes.error || 'Insights saved, but announcement banner settings failed to publish.';
+      setInsightsError(errMsg);
+      setActionError(errMsg);
+      return;
+    }
+
+    const [visitorsSyncRes, purchasedSyncRes] = await Promise.all([
+      adminSyncLiveCounter({
+        counterKey: 'online_visitors',
+        currentValue: nextVisitors.startCount,
+        baselineValue: nextVisitors.startCount,
+        minValue: nextVisitors.minCount,
+        maxValue: nextVisitors.maxCount,
+        movementMode: nextVisitors.movementMode,
+        updateIntervalSeconds: nextVisitors.updateIntervalSeconds,
+        enabled: nextVisitors.enabled,
+      }),
+      adminSyncLiveCounter({
+        counterKey: 'purchased_today',
+        currentValue: insightsDraft.purchasedTodayCount,
+        baselineValue: nextPurchasedAuto.initialCount,
+        updateIntervalSeconds: nextPurchasedAuto.updateIntervalSeconds,
+        enabled: nextPurchasedAuto.enabled,
+        timezone: nextPurchasedAuto.timezone,
+      }),
+    ]);
+
+    setCmsSaving(false);
+    if (!visitorsSyncRes.ok || !purchasedSyncRes.ok) {
+      const errMsg =
+        visitorsSyncRes.error ||
+        purchasedSyncRes.error ||
+        'Banner copy saved, but live counter database sync failed.';
+      setInsightsError(errMsg);
+      setActionError(errMsg);
       return;
     }
     setInsightsSaved(true);
-    window.setTimeout(() => setInsightsSaved(false), 3000);
+    window.setTimeout(() => setInsightsSaved(false), 3500);
   };
 
   const handleSaveFaqSubmit = async (e: React.FormEvent) => {
@@ -1539,13 +1687,15 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
               [
                 { id: 'ANALYTICS', label: 'Analytics', icon: BarChart3 },
                 { id: 'PRODUCTS', label: `Products (${products.length})`, icon: Package },
-                { id: 'INSIGHTS', label: 'Homepage Insights', icon: Sparkles },
+                { id: 'CONSULTANCY', label: '1:1 Consultancy', icon: UserCheck },
+                { id: 'INSIGHTS', label: 'Insights & Live Counters', icon: Sparkles },
                 { id: 'REVIEWS', label: `Reviews (${reviewsWorkspaceLoaded ? adminReviews.length : reviews.length})`, icon: Star },
                 { id: 'ORDERS', label: `Orders (${effectiveOrders.length})`, icon: ShoppingBag },
                 { id: 'COUPONS', label: `Coupons (${coupons.length})`, icon: Tag },
                 { id: 'MESSAGES', label: `Messages (${adminMessages.length})`, icon: Mail },
                 { id: 'USERS', label: `Users & Wishlist`, icon: Users },
-                { id: 'CONTENT', label: 'Banners & About', icon: Pencil },
+                { id: 'DATA_MGMT', label: 'Data Management', icon: Database },
+                { id: 'CONTENT', label: 'CMS, AI & Compliance', icon: Pencil },
                 { id: 'SUPPORT', label: `FAQs & Support (${stats.openTickets})`, icon: HelpCircle },
               ] as { id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }[]
             ).map((t) => {
@@ -1635,7 +1785,31 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     </div>
                   )}
                 </div>
+
+                <AdminAnalyticsPanel products={products} />
               </div>
+            )}
+
+            {activeTab === 'CONSULTANCY' && (
+              <AdminConsultancyPanel
+                siteContent={siteContent}
+                onUpdateSiteContent={onUpdateSiteContent}
+              />
+            )}
+
+            {activeTab === 'DATA_MGMT' && (
+              <AdminDataManagementPanel
+                customers={effectiveCustomers}
+                orders={effectiveOrders}
+                messages={adminMessages}
+                supportRequests={supportRequestsList}
+                currentAdminEmail={adminAuth.email}
+                onReloadCustomers={loadAdminCustomers}
+                onReloadOrders={loadAdminOrders}
+                onReloadMessages={loadAdminMessages}
+                onReloadSupportRequests={loadAdminSupportRequests}
+                onAdminOrdersUpdated={onAdminOrdersUpdated}
+              />
             )}
 
             {/* 2. PRODUCTS CRUD */}
@@ -2054,43 +2228,62 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                             3 · Images, Cover &amp; Binding Theme
                           </div>
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                            <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2">
+                            {/* Front Cover Image */}
+                            <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2.5">
                               <div className="lbl text-[10px] flex items-center gap-1.5">
                                 <Upload className="w-3.5 h-3.5 text-[var(--cobalt)]" />
-                                <span>Primary Cover Upload (Auto-WebP)</span>
+                                <span>Front Cover Image</span>
                               </div>
-                              <input
-                                type="file"
-                                accept="image/*"
-                                onChange={(e) => void handleCoverImageUpload(e.target.files?.[0])}
-                                className="text-[11.5px] w-full"
-                              />
-                              {imageOptimizing && (
-                                <div className="text-[11px] text-[var(--cobalt)]">
-                                  Compressing image to WebP...
+                              <div className="flex items-start gap-3">
+                                <div
+                                  className="w-16 h-24 shrink-0 border border-[var(--rule-soft)] bg-[var(--sheet)] overflow-hidden flex items-center justify-center"
+                                  style={{
+                                    backgroundColor: editingProduct.coverBgColor || undefined,
+                                  }}
+                                >
+                                  {editingProduct.coverImageUrl ? (
+                                    <img
+                                      src={editingProduct.coverImageUrl}
+                                      alt="Front cover preview"
+                                      className="w-full h-full object-cover object-center"
+                                    />
+                                  ) : (
+                                    <span className="text-[9.5px] text-[var(--muted)] text-center px-1 leading-tight">
+                                      Risograph Default
+                                    </span>
+                                  )}
                                 </div>
-                              )}
-                              <div>
-                                <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
-                                  Or Cover Image URL
-                                </label>
-                                <input
-                                  type="text"
-                                  value={editingProduct.coverImageUrl || ''}
-                                  placeholder="/assets/... or https://..."
-                                  onChange={(e) =>
-                                    setEditingProduct({
-                                      ...editingProduct,
-                                      coverImageUrl: e.target.value,
-                                    })
-                                  }
-                                  className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
-                                />
+                                <div className="flex-1 min-w-0 space-y-2">
+                                  <input
+                                    type="file"
+                                    accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+                                    aria-label="Upload Front Cover Image"
+                                    onChange={(e) => void handleCoverImageUpload(e.target.files?.[0])}
+                                    className="text-[11px] w-full"
+                                  />
+                                  <div>
+                                    <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                                      Front Cover Image URL
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={editingProduct.coverImageUrl || ''}
+                                      placeholder="/assets/... or https://..."
+                                      onChange={(e) =>
+                                        setEditingProduct({
+                                          ...editingProduct,
+                                          coverImageUrl: e.target.value,
+                                        })
+                                      }
+                                      className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                                    />
+                                  </div>
+                                </div>
                               </div>
                               {editingProduct.coverImageUrl && (
                                 <div className="flex items-center justify-between gap-2 text-[11px]">
                                   <span className="text-[var(--cobalt)] truncate">
-                                    Custom cover active
+                                    Custom front cover active
                                   </span>
                                   <button
                                     type="button"
@@ -2108,70 +2301,152 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                               )}
                             </div>
 
+                            {/* Book Spine Cover */}
                             <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-2.5">
-                              <div>
-                                <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                                  Accent Ink
-                                </label>
-                                <select
-                                  value={editingProduct.accent}
+                              <div className="lbl text-[10px] flex items-center gap-1.5">
+                                <Upload className="w-3.5 h-3.5 text-[var(--cobalt)]" />
+                                <span>Book Spine Cover</span>
+                              </div>
+                              <div className="flex items-start gap-3">
+                                <div
+                                  className="w-7 h-24 shrink-0 border border-[var(--rule-soft)] bg-[var(--sheet)] overflow-hidden flex items-center justify-center"
+                                  style={{
+                                    backgroundColor: editingProduct.coverBgColor || undefined,
+                                  }}
+                                >
+                                  {editingProduct.spineImageUrl ? (
+                                    <img
+                                      src={editingProduct.spineImageUrl}
+                                      alt="Book spine preview"
+                                      className="w-full h-full object-cover object-center"
+                                    />
+                                  ) : (
+                                    <span className="text-[8px] text-[var(--muted)] text-center leading-tight [writing-mode:vertical-rl] rotate-180">
+                                      Default Spine
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex-1 min-w-0 space-y-2">
+                                  <input
+                                    type="file"
+                                    accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+                                    aria-label="Upload Book Spine Cover"
+                                    onChange={(e) => void handleSpineImageUpload(e.target.files?.[0])}
+                                    className="text-[11px] w-full"
+                                  />
+                                  <div>
+                                    <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                                      Spine Cover Image URL
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={editingProduct.spineImageUrl || ''}
+                                      placeholder="/assets/... or https://..."
+                                      onChange={(e) =>
+                                        setEditingProduct({
+                                          ...editingProduct,
+                                          spineImageUrl: e.target.value,
+                                        })
+                                      }
+                                      className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                                    />
+                                  </div>
+                                </div>
+                              </div>
+                              <p className="text-[10.5px] text-[var(--muted)] m-0 leading-snug">
+                                Upload a narrow vertical spine strip (e.g. 142×840px · 1:6 ratio). Replaces only the 3D spine surface artwork without altering book shape or thickness.
+                              </p>
+                              {editingProduct.spineImageUrl && (
+                                <div className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="text-[var(--cobalt)] truncate">
+                                    Custom spine artwork active
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditingProduct({
+                                        ...editingProduct,
+                                        spineImageUrl: undefined,
+                                      })
+                                    }
+                                    className="underline bg-transparent border-0 cursor-pointer text-[var(--vermilion)] shrink-0"
+                                  >
+                                    Revert to Default Spine
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+
+                            {imageOptimizing && (
+                              <div className="sm:col-span-2 text-[11px] text-[var(--cobalt)]">
+                                Optimizing uploaded image to WebP...
+                              </div>
+                            )}
+
+                            {/* Accent Ink */}
+                            <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)]">
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Accent Ink
+                              </label>
+                              <select
+                                value={editingProduct.accent}
+                                onChange={(e) =>
+                                  setEditingProduct({
+                                    ...editingProduct,
+                                    accent: e.target.value as 'cobalt' | 'vermilion',
+                                  })
+                                }
+                                className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] lbl"
+                              >
+                                <option value="cobalt">Cobalt Blue</option>
+                                <option value="vermilion">Vermilion Red</option>
+                              </select>
+                            </div>
+
+                            {/* Cover Background Hex */}
+                            <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)]">
+                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
+                                Cover Background Hex (Optional)
+                              </label>
+                              <div className="flex items-center gap-2">
+                                <input
+                                  type="color"
+                                  value={editingProduct.coverBgColor || '#F4F2ED'}
                                   onChange={(e) =>
                                     setEditingProduct({
                                       ...editingProduct,
-                                      accent: e.target.value as 'cobalt' | 'vermilion',
+                                      coverBgColor: e.target.value,
                                     })
                                   }
-                                  className="w-full h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] lbl"
-                                >
-                                  <option value="cobalt">Cobalt Blue</option>
-                                  <option value="vermilion">Vermilion Red</option>
-                                </select>
-                              </div>
-
-                              <div>
-                                <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                                  Cover Background Hex (Optional)
-                                </label>
-                                <div className="flex items-center gap-2">
-                                  <input
-                                    type="color"
-                                    value={editingProduct.coverBgColor || '#F4F2ED'}
-                                    onChange={(e) =>
+                                  aria-label="Pick cover background color"
+                                  className="h-8 w-10 p-0.5 bg-[var(--sheet)] border border-[var(--rule-soft)] cursor-pointer"
+                                />
+                                <input
+                                  type="text"
+                                  value={editingProduct.coverBgColor || ''}
+                                  placeholder="#EDEBE6"
+                                  onChange={(e) =>
+                                    setEditingProduct({
+                                      ...editingProduct,
+                                      coverBgColor: e.target.value,
+                                    })
+                                  }
+                                  className="flex-1 h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                                />
+                                {editingProduct.coverBgColor && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
                                       setEditingProduct({
                                         ...editingProduct,
-                                        coverBgColor: e.target.value,
+                                        coverBgColor: undefined,
                                       })
                                     }
-                                    aria-label="Pick cover background color"
-                                    className="h-8 w-10 p-0.5 bg-[var(--sheet)] border border-[var(--rule-soft)] cursor-pointer"
-                                  />
-                                  <input
-                                    type="text"
-                                    value={editingProduct.coverBgColor || ''}
-                                    placeholder="#EDEBE6"
-                                    onChange={(e) =>
-                                      setEditingProduct({
-                                        ...editingProduct,
-                                        coverBgColor: e.target.value,
-                                      })
-                                    }
-                                    className="flex-1 h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
-                                  />
-                                  {editingProduct.coverBgColor && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setEditingProduct({
-                                          ...editingProduct,
-                                          coverBgColor: undefined,
-                                        })
-                                      }
-                                      className="box lbl"
-                                    >
-                                      Clear
-                                    </button>
-                                  )}
-                                </div>
+                                    className="box lbl"
+                                  >
+                                    Clear
+                                  </button>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -2648,24 +2923,63 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                           </div>
 
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                            <div>
-                              <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                                Table of Contents / Modules (one per line, optional)
-                              </label>
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <label className="lbl text-[10px] text-[var(--muted)] block">
+                                  Table of Contents / Modules (one per line, optional)
+                                </label>
+                                {chaptersLoading && (
+                                  <span className="lbl text-[9px] text-[var(--cobalt)]">
+                                    Loading...
+                                  </span>
+                                )}
+                              </div>
                               <textarea
-                                rows={3}
+                                rows={4}
                                 value={tocText}
                                 onChange={(e) => setTocText(e.target.value)}
                                 placeholder="Chapter 1 — Foundations&#10;Chapter 2 — Pricing Engines"
                                 className="w-full p-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
                               />
+                              <div>
+                                <label
+                                  htmlFor="pre-purchase-chapters-input"
+                                  className="lbl text-[9.5px] text-[var(--muted)] block mb-1"
+                                >
+                                  Pre-Purchase Chapters to Show
+                                </label>
+                                <input
+                                  id="pre-purchase-chapters-input"
+                                  type="number"
+                                  min={0}
+                                  step={1}
+                                  value={chaptersVisibleBeforePurchaseInput}
+                                  onChange={(e) =>
+                                    setChaptersVisibleBeforePurchaseInput(
+                                      e.target.value.replace(/[^0-9]/g, ''),
+                                    )
+                                  }
+                                  placeholder="2"
+                                  className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
+                                />
+                                <p className="text-[10.5px] text-[var(--muted)] m-0 mt-1">
+                                  0 hides all chapter names before purchase; locked names &amp; count remain private until verified payment.
+                                </p>
+                              </div>
+                              {chaptersDraft.some(
+                                (c) => Boolean(c.fileName || c.description?.trim()),
+                              ) && (
+                                <p className="text-[10.5px] text-[var(--cobalt)] m-0">
+                                  Existing chapter attachments and notes are preserved automatically when saving.
+                                </p>
+                              )}
                             </div>
                             <div>
                               <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
                                 Search Tags (comma-separated, optional)
                               </label>
                               <textarea
-                                rows={3}
+                                rows={4}
                                 value={tagsText}
                                 onChange={(e) => setTagsText(e.target.value)}
                                 placeholder="finance, template, notion, typography"
@@ -2726,263 +3040,6 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                                 </button>
                               </div>
                             ))}
-                          </div>
-
-                          {/* Protected Chapters & Preview Limit */}
-                          <div className="pt-3 border-t border-[var(--rule-soft)] space-y-2.5">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="lbl text-[10px] text-[var(--cobalt)]">
-                                Protected Chapters &amp; Preview Limit ({chaptersDraft.length})
-                              </span>
-                              <span className="lbl text-[9px] text-[var(--muted)]">
-                                {chaptersLoading ? 'Loading server chapters...' : 'Private in product_chapters'}
-                              </span>
-                            </div>
-                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                              <div>
-                                <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
-                                  Visible Pre-Purchase Chapters
-                                </label>
-                                <input
-                                  type="text"
-                                  inputMode="numeric"
-                                  value={chaptersVisibleBeforePurchaseInput}
-                                  onChange={(e) =>
-                                    setChaptersVisibleBeforePurchaseInput(
-                                      e.target.value.replace(/[^0-9]/g, ''),
-                                    )
-                                  }
-                                  placeholder="2"
-                                  className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
-                                />
-                              </div>
-                              <div className="sm:col-span-2 flex items-end gap-2">
-                                <input
-                                  type="text"
-                                  value={newChapterTitle}
-                                  onChange={(e) => setNewChapterTitle(e.target.value)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter') {
-                                      e.preventDefault();
-                                      const title = newChapterTitle.trim();
-                                      if (!title) return;
-                                      setChaptersDraft((prev) => [
-                                        ...prev,
-                                        {
-                                          id: `chap-${Date.now().toString(36)}-${prev.length}`,
-                                          title,
-                                          description: '',
-                                          sortOrder: prev.length,
-                                        },
-                                      ]);
-                                      setNewChapterTitle('');
-                                    }
-                                  }}
-                                  placeholder="Add chapter title (e.g. Chapter 1 — The Hidden Leverage)"
-                                  className="flex-1 h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px]"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const title = newChapterTitle.trim();
-                                    if (!title) return;
-                                    setChaptersDraft((prev) => [
-                                      ...prev,
-                                      {
-                                        id: `chap-${Date.now().toString(36)}-${prev.length}`,
-                                        title,
-                                        description: '',
-                                        sortOrder: prev.length,
-                                      },
-                                    ]);
-                                    setNewChapterTitle('');
-                                  }}
-                                  className="box lbl shrink-0"
-                                >
-                                  <Plus className="w-3 h-3 mr-1" />
-                                  Add Chapter
-                                </button>
-                              </div>
-                            </div>
-
-                            {chaptersDraft.length > 0 && (
-                              <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
-                                {chaptersDraft.map((chap, idx) => (
-                                  <div
-                                    key={chap.id || idx}
-                                    className="bg-[var(--paper)] p-2.5 border border-[var(--rule-soft)] space-y-2"
-                                  >
-                                    <div className="flex items-center gap-1.5">
-                                      <span className="lbl text-[9.5px] text-[var(--cobalt)] w-7 text-center tabular-nums">
-                                        {String(idx + 1).padStart(2, '0')}
-                                      </span>
-                                      <input
-                                        type="text"
-                                        value={chap.title}
-                                        placeholder="Chapter title"
-                                        onChange={(e) => {
-                                          const next = [...chaptersDraft];
-                                          next[idx] = { ...next[idx], title: e.target.value };
-                                          setChaptersDraft(next);
-                                        }}
-                                        className="flex-1 h-7 px-2 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
-                                      />
-                                      <button
-                                        type="button"
-                                        disabled={idx === 0}
-                                        onClick={() => {
-                                          if (idx === 0) return;
-                                          setChaptersDraft((prev) => {
-                                            const copy = [...prev];
-                                            [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
-                                            return copy;
-                                          });
-                                        }}
-                                        aria-label="Move chapter up"
-                                        className="box lbl disabled:opacity-40"
-                                      >
-                                        ↑
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={idx === chaptersDraft.length - 1}
-                                        onClick={() => {
-                                          if (idx === chaptersDraft.length - 1) return;
-                                          setChaptersDraft((prev) => {
-                                            const copy = [...prev];
-                                            [copy[idx + 1], copy[idx]] = [copy[idx], copy[idx + 1]];
-                                            return copy;
-                                          });
-                                        }}
-                                        aria-label="Move chapter down"
-                                        className="box lbl disabled:opacity-40"
-                                      >
-                                        ↓
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setChaptersDraft((prev) =>
-                                            prev.filter((_, i) => i !== idx),
-                                          )
-                                        }
-                                        className="box lbl text-[var(--vermilion)]"
-                                      >
-                                        Del
-                                      </button>
-                                    </div>
-
-                                    <textarea
-                                      rows={2}
-                                      value={chap.description || ''}
-                                      placeholder="Protected chapter content / summary (hidden until purchase)..."
-                                      onChange={(e) => {
-                                        const next = [...chaptersDraft];
-                                        next[idx] = { ...next[idx], description: e.target.value };
-                                        setChaptersDraft(next);
-                                      }}
-                                      className="w-full p-2 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
-                                    />
-
-                                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                                      <div className="flex flex-wrap items-center gap-2 min-w-0">
-                                        <label className="inline-flex items-center gap-1.5 cursor-pointer px-2 py-1 border border-[var(--rule-soft)] bg-[var(--sheet)] lbl text-[9px] text-[var(--cobalt)] hover:border-[var(--cobalt)]">
-                                          <Upload className="w-3 h-3" />
-                                          <span>
-                                            {chapterFileUploadingId === chap.id
-                                              ? 'Uploading...'
-                                              : chap.fileName && !chap.clearFile
-                                                ? 'Replace Chapter File'
-                                                : 'Attach Chapter PDF/ZIP'}
-                                          </span>
-                                          <input
-                                            type="file"
-                                            accept=".pdf,.epub,.zip,.txt,.md,.csv,.json,.fig,.mp3,.wav,.mp4"
-                                            disabled={chapterFileUploadingId === chap.id}
-                                            className="hidden"
-                                            onChange={async (e) => {
-                                              const file = e.target.files?.[0];
-                                              e.target.value = '';
-                                              if (!file || !editingProduct) return;
-                                              setProductEditorError('');
-                                              setChapterFileUploadingId(chap.id);
-                                              const upRes = await uploadPrivateProductChapterFile(
-                                                editingProduct.id,
-                                                chap.id,
-                                                file,
-                                              );
-                                              setChapterFileUploadingId(null);
-                                              if (!upRes.ok || !upRes.bucket || !upRes.path) {
-                                                setProductEditorError(
-                                                  upRes.error || 'Failed to upload chapter file.',
-                                                );
-                                                return;
-                                              }
-                                              setChaptersDraft((prev) =>
-                                                prev.map((c, ci) =>
-                                                  ci === idx
-                                                    ? {
-                                                        ...c,
-                                                        fileName: upRes.fileName || file.name,
-                                                        mimeType: upRes.mimeType || file.type,
-                                                        fileSizeBytes: upRes.fileSizeBytes ?? file.size,
-                                                        storageBucket: upRes.bucket,
-                                                        storagePath: upRes.path,
-                                                        hasFile: true,
-                                                        clearFile: false,
-                                                      }
-                                                    : c,
-                                                ),
-                                              );
-                                            }}
-                                          />
-                                        </label>
-
-                                        {chap.fileName && !chap.clearFile ? (
-                                          <span className="text-[var(--ink)] truncate max-w-[220px]">
-                                            {chap.fileName}
-                                            {chap.fileSizeBytes
-                                              ? ` (${formatFileSizeLabel(chap.fileSizeBytes)})`
-                                              : ''}
-                                          </span>
-                                        ) : (
-                                          <span className="text-[var(--muted)]">
-                                            No chapter file attached
-                                          </span>
-                                        )}
-                                      </div>
-
-                                      {chap.fileName && !chap.clearFile && (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            setChaptersDraft((prev) =>
-                                              prev.map((c, ci) =>
-                                                ci === idx
-                                                  ? {
-                                                      ...c,
-                                                      fileName: null,
-                                                      mimeType: null,
-                                                      fileSizeBytes: null,
-                                                      storageBucket: null,
-                                                      storagePath: null,
-                                                      hasFile: false,
-                                                      clearFile: true,
-                                                    }
-                                                  : c,
-                                              ),
-                                            )
-                                          }
-                                          className="underline bg-transparent border-0 text-[var(--vermilion)] cursor-pointer text-[10.5px]"
-                                        >
-                                          Clear File
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-                                ))}
-                              </div>
-                            )}
                           </div>
 
                           {/* Storefront Review Visibility Controls */}
@@ -3916,16 +3973,460 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-3">
+                {/* Top Announcement Banner & Auto-Ticker Settings */}
+                <div className="p-5 bg-[var(--paper)] border border-[var(--rule-soft)] space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="lbl text-[var(--cobalt)]">
+                      4 · Top Announcement Banner &amp; Purchased Today Auto-Ticker
+                    </div>
+                    <span className="lbl text-[9px] text-[var(--muted)]">
+                      Live preview updates below before publishing
+                    </span>
+                  </div>
+                  <p className="text-[12px] text-[var(--muted)] m-0">
+                    Customize the full top announcement banner copy, toggle the optional simulated counter{' '}
+                    <code className="font-mono">{'{count}'}</code>, choose counter placement, or write pure announcement copy. Kept separate from consented analytics and synced to{' '}
+                    <code className="font-mono">aurax_live_counters</code>.
+                  </p>
+
+                  {/* Live Animated Banner Preview inside Admin */}
+                  <div className="space-y-1.5">
+                    <div className="lbl text-[9.5px] text-[var(--muted)]">Live Animated Preview</div>
+                    <div
+                      className={`visitors-top-banner visitors-banner-preview ${
+                        onlineVisitorsDraft.accent === 'vermilion'
+                          ? 'is-vermilion'
+                          : onlineVisitorsDraft.accent === 'cobalt'
+                            ? 'is-cobalt'
+                            : 'is-gold'
+                      } ${onlineVisitorsDraft.enabled === false ? 'opacity-45' : ''}`}
+                    >
+                      <span className="visitors-energy-ribbon" aria-hidden="true" />
+                      <span className="visitors-aura-core" aria-hidden="true" />
+                      <span className="visitors-banner-rule hidden sm:inline-block w-8 h-px shrink-0" aria-hidden="true" />
+                      <VisitorsBannerCopy
+                        config={onlineVisitorsDraft}
+                        count={onlineVisitorsDraft.startCount}
+                      />
+                      <span className="visitors-banner-rule hidden sm:inline-block w-8 h-px shrink-0" aria-hidden="true" />
+                      <span className="visitors-border-trace" aria-hidden="true" />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <div className="p-4 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <label className="inline-flex items-center gap-2 text-[12.5px] font-medium cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={onlineVisitorsDraft.enabled !== false}
+                            onChange={(e) =>
+                              setOnlineVisitorsDraft({
+                                ...onlineVisitorsDraft,
+                                enabled: e.target.checked,
+                              })
+                            }
+                          />
+                          <span>Enable Top Announcement Banner</span>
+                        </label>
+                        <label className="inline-flex items-center gap-2 text-[12px] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={onlineVisitorsDraft.showCounter !== false}
+                            onChange={(e) => {
+                              const nextShow = e.target.checked;
+                              const currentTpl = onlineVisitorsDraft.labelTemplate || '';
+                              const nextTpl =
+                                nextShow &&
+                                onlineVisitorsDraft.counterPlacement === 'template' &&
+                                !currentTpl.includes('{count}')
+                                  ? `{count} ${currentTpl.trim() || 'visitors currently browsing AuraX'}`
+                                  : currentTpl;
+                              setOnlineVisitorsDraft({
+                                ...onlineVisitorsDraft,
+                                showCounter: nextShow,
+                                labelTemplate: nextTpl,
+                              });
+                            }}
+                          />
+                          <span>Show Simulated Counter</span>
+                        </label>
+                      </div>
+
+                      {onlineVisitorsDraft.showCounter !== false && (
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              Counter Placement
+                            </label>
+                            <select
+                              value={onlineVisitorsDraft.counterPlacement || 'template'}
+                              onChange={(e) => {
+                                const placement = e.target.value as BannerCounterPlacement;
+                                const stripped = onlineVisitorsDraft.labelTemplate
+                                  .replace(/\{count\}/g, '')
+                                  .replace(/\s{2,}/g, ' ')
+                                  .trim();
+                                setOnlineVisitorsDraft({
+                                  ...onlineVisitorsDraft,
+                                  counterPlacement: placement,
+                                  textAfter:
+                                    placement === 'start'
+                                      ? onlineVisitorsDraft.textAfter ?? (stripped || 'visitors currently browsing AuraX')
+                                      : onlineVisitorsDraft.textAfter,
+                                  textBefore:
+                                    placement === 'end'
+                                      ? onlineVisitorsDraft.textBefore ?? (stripped || 'Currently browsing AuraX:')
+                                      : onlineVisitorsDraft.textBefore,
+                                });
+                              }}
+                              className="w-full h-8 px-2 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12px]"
+                            >
+                              <option value="template">Inline via {'{count}'} token</option>
+                              <option value="start">Start (Count + Text After)</option>
+                              <option value="end">End (Text Before + Count)</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              Counter Separator
+                            </label>
+                            <input
+                              type="text"
+                              value={onlineVisitorsDraft.separator ?? ' '}
+                              maxLength={6}
+                              onChange={(e) =>
+                                setOnlineVisitorsDraft({
+                                  ...onlineVisitorsDraft,
+                                  separator: e.target.value || ' ',
+                                })
+                              }
+                              placeholder="Single space"
+                              className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px]"
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {onlineVisitorsDraft.showCounter !== false &&
+                      onlineVisitorsDraft.counterPlacement === 'start' ? (
+                        <div>
+                          <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                            Text After Counter
+                          </label>
+                          <input
+                            type="text"
+                            value={onlineVisitorsDraft.textAfter ?? ''}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              const sep = onlineVisitorsDraft.separator || ' ';
+                              setOnlineVisitorsDraft({
+                                ...onlineVisitorsDraft,
+                                textAfter: val,
+                                labelTemplate: val.trim() ? `{count}${sep}${val.trim()}` : '{count}',
+                              });
+                            }}
+                            placeholder="visitors currently browsing AuraX"
+                            className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px]"
+                          />
+                        </div>
+                      ) : onlineVisitorsDraft.showCounter !== false &&
+                        onlineVisitorsDraft.counterPlacement === 'end' ? (
+                        <div>
+                          <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                            Text Before Counter
+                          </label>
+                          <input
+                            type="text"
+                            value={onlineVisitorsDraft.textBefore ?? ''}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              const sep = onlineVisitorsDraft.separator || ' ';
+                              setOnlineVisitorsDraft({
+                                ...onlineVisitorsDraft,
+                                textBefore: val,
+                                labelTemplate: val.trim() ? `${val.trim()}${sep}{count}` : '{count}',
+                              });
+                            }}
+                            placeholder="Active storefront visitors:"
+                            className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px]"
+                          />
+                        </div>
+                      ) : (
+                        <div>
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <label className="lbl text-[9.5px] text-[var(--muted)]">
+                              Full Banner Message {onlineVisitorsDraft.showCounter !== false ? '(use {count} anywhere)' : '(pure text)'}
+                            </label>
+                            {onlineVisitorsDraft.showCounter !== false &&
+                              !onlineVisitorsDraft.labelTemplate.includes('{count}') && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setOnlineVisitorsDraft({
+                                      ...onlineVisitorsDraft,
+                                      labelTemplate: `{count} ${onlineVisitorsDraft.labelTemplate.trim()}`.trim(),
+                                    })
+                                  }
+                                  className="px-1.5 py-0.5 border border-[var(--cobalt)] text-[var(--cobalt)] bg-transparent lbl text-[8.5px] cursor-pointer hover:bg-[var(--cobalt)] hover:text-white"
+                                >
+                                  + Insert {'{count}'}
+                                </button>
+                              )}
+                          </div>
+                          <input
+                            type="text"
+                            value={onlineVisitorsDraft.labelTemplate}
+                            onChange={(e) =>
+                              setOnlineVisitorsDraft({
+                                ...onlineVisitorsDraft,
+                                labelTemplate: e.target.value,
+                              })
+                            }
+                            placeholder="{count} visitors currently browsing AuraX"
+                            className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px]"
+                          />
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        <div>
+                          <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                            Starting Count
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            value={onlineVisitorsDraft.startCount}
+                            onChange={(e) => {
+                              const rawVal = Math.max(1, Math.round(Number(e.target.value) || 1));
+                              const minC = Math.max(1, onlineVisitorsDraft.minCount);
+                              const maxC = Math.max(minC, onlineVisitorsDraft.maxCount);
+                              setOnlineVisitorsDraft({
+                                ...onlineVisitorsDraft,
+                                startCount: Math.min(maxC, Math.max(minC, rawVal)),
+                              });
+                            }}
+                            className="w-full h-8 px-2 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
+                          />
+                        </div>
+                        <div>
+                          <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                            Counter Movement
+                          </label>
+                          <select
+                            value={onlineVisitorsDraft.movementMode}
+                            onChange={(e) =>
+                              setOnlineVisitorsDraft({
+                                ...onlineVisitorsDraft,
+                                movementMode: e.target.value as CounterMovementMode,
+                              })
+                            }
+                            className="w-full h-8 px-2 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12px]"
+                          >
+                            <option value="static">Static</option>
+                            <option value="increasing">Increasing</option>
+                            <option value="decreasing">Decreasing</option>
+                            <option value="both">Both</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                            Update Interval (sec)
+                          </label>
+                          <input
+                            type="number"
+                            min={5}
+                            value={onlineVisitorsDraft.updateIntervalSeconds}
+                            onChange={(e) =>
+                              setOnlineVisitorsDraft({
+                                ...onlineVisitorsDraft,
+                                updateIntervalSeconds: Math.max(5, Math.round(Number(e.target.value) || 18)),
+                              })
+                            }
+                            className="w-full h-8 px-2 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
+                          />
+                        </div>
+                        <div>
+                          <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                            Minimum Count
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            value={onlineVisitorsDraft.minCount}
+                            onChange={(e) => {
+                              const nextMin = Math.max(1, Math.round(Number(e.target.value) || 1));
+                              const nextMax = Math.max(nextMin, onlineVisitorsDraft.maxCount);
+                              setOnlineVisitorsDraft({
+                                ...onlineVisitorsDraft,
+                                minCount: nextMin,
+                                maxCount: nextMax,
+                                startCount: Math.min(nextMax, Math.max(nextMin, onlineVisitorsDraft.startCount)),
+                              });
+                            }}
+                            className="w-full h-8 px-2 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
+                          />
+                        </div>
+                        <div>
+                          <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                            Maximum Count
+                          </label>
+                          <input
+                            type="number"
+                            min={Math.max(1, onlineVisitorsDraft.minCount)}
+                            value={onlineVisitorsDraft.maxCount}
+                            onChange={(e) => {
+                              const nextMax = Math.max(
+                                onlineVisitorsDraft.minCount,
+                                Math.round(Number(e.target.value) || onlineVisitorsDraft.minCount),
+                              );
+                              setOnlineVisitorsDraft({
+                                ...onlineVisitorsDraft,
+                                maxCount: nextMax,
+                                startCount: Math.min(
+                                  nextMax,
+                                  Math.max(onlineVisitorsDraft.minCount, onlineVisitorsDraft.startCount),
+                                ),
+                              });
+                            }}
+                            className="w-full h-8 px-2 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
+                          />
+                        </div>
+                        <div>
+                          <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                            Accent
+                          </label>
+                          <select
+                            value={onlineVisitorsDraft.accent}
+                            onChange={(e) =>
+                              setOnlineVisitorsDraft({
+                                ...onlineVisitorsDraft,
+                                accent: e.target.value as 'cobalt' | 'vermilion' | 'gold',
+                              })
+                            }
+                            className="w-full h-8 px-2 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12px]"
+                          >
+                            <option value="gold">Obsidian Gold</option>
+                            <option value="cobalt">Cobalt</option>
+                            <option value="vermilion">Vermilion</option>
+                          </select>
+                        </div>
+                      </div>
+                      <p className="text-[10.5px] text-[var(--muted)] m-0">
+                        Simulated counter stays strictly within [Minimum, Maximum]. Static holds Starting Count fixed; Both steps randomly +/-1. Uncheck &ldquo;Show Simulated Counter&rdquo; to display a pure text announcement.
+                      </p>
+                    </div>
+
+                    <div className="p-4 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-3">
+                      <label className="inline-flex items-center gap-2 text-[12.5px] font-medium cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={purchasedTodayAutoDraft.enabled !== false}
+                          onChange={(e) =>
+                            setPurchasedTodayAutoDraft({
+                              ...purchasedTodayAutoDraft,
+                              enabled: e.target.checked,
+                            })
+                          }
+                        />
+                        <span>Enable Purchased Today Persistent Auto-Ticker</span>
+                      </label>
+                      <div className="grid grid-cols-3 gap-2">
+                        <div>
+                          <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                            Daily Baseline
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={purchasedTodayAutoDraft.initialCount}
+                            onChange={(e) =>
+                              setPurchasedTodayAutoDraft({
+                                ...purchasedTodayAutoDraft,
+                                initialCount: Math.max(0, Number(e.target.value) || 0),
+                              })
+                            }
+                            className="w-full h-8 px-2 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
+                          />
+                        </div>
+                        <div>
+                          <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                            Interval (sec)
+                          </label>
+                          <input
+                            type="number"
+                            min={15}
+                            value={purchasedTodayAutoDraft.updateIntervalSeconds}
+                            onChange={(e) =>
+                              setPurchasedTodayAutoDraft({
+                                ...purchasedTodayAutoDraft,
+                                updateIntervalSeconds: Math.max(15, Number(e.target.value) || 45),
+                              })
+                            }
+                            className="w-full h-8 px-2 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] tabular-nums"
+                          />
+                        </div>
+                        <div>
+                          <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                            Reset Timezone
+                          </label>
+                          <input
+                            type="text"
+                            value={purchasedTodayAutoDraft.timezone}
+                            onChange={(e) =>
+                              setPurchasedTodayAutoDraft({
+                                ...purchasedTodayAutoDraft,
+                                timezone: e.target.value,
+                              })
+                            }
+                            className="w-full h-8 px-2 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12px]"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                          Estimate Notice Label
+                        </label>
+                        <input
+                          type="text"
+                          value={purchasedTodayAutoDraft.estimateBadgeText}
+                          onChange={(e) =>
+                            setPurchasedTodayAutoDraft({
+                              ...purchasedTodayAutoDraft,
+                              estimateBadgeText: e.target.value,
+                            })
+                          }
+                          className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px]"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {insightsError && (
+                  <div
+                    role="alert"
+                    className="p-3 bg-[var(--sheet)] border border-[var(--vermilion)] text-[12.5px] text-[var(--vermilion)] flex items-start gap-2"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{insightsError}</span>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="submit"
                     disabled={cmsSaving}
                     className="h-10 px-6 bg-[var(--cobalt)] text-white lbl border-0 cursor-pointer hover:bg-[var(--ink)] disabled:opacity-60 disabled:cursor-not-allowed"
                   >
-                    {cmsSaving ? 'Saving...' : 'Save & Publish Insights'}
+                    {cmsSaving ? 'Saving & Publishing...' : 'Save & Publish Insights'}
                   </button>
                   {insightsSaved && (
-                    <span className="lbl text-[var(--cobalt)]">Updated live on storefront!</span>
+                    <span role="status" className="lbl text-[var(--cobalt)] inline-flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Updated &amp; persisted live on storefront!</span>
+                    </span>
                   )}
                 </div>
               </form>
@@ -4682,6 +5183,334 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                       className="w-full p-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px]"
                     />
                   </div>
+                </div>
+
+                <div className="pt-4 border-t border-[var(--rule-soft)] space-y-3">
+                  <div className="lbl text-[10px] text-[var(--cobalt)]">
+                    Storefront Section Visibility Toggles
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 p-3.5 bg-[var(--paper)] border border-[var(--rule-soft)]">
+                    {(
+                      [
+                        ['showOnlineVisitorsBanner', 'Online Visitors Top Banner'],
+                        ['showHighlights', 'Featured Edition Showcase'],
+                        ['showInsights', 'Insights & Social Proof'],
+                        ['showConsultancy', '1:1 Personal Consultancy'],
+                        ['showCatalog', 'All Curated Editions Catalog'],
+                        ['showAiWorkspace', 'AI Workspace Section'],
+                        ['showAboutUs', 'About Us Section'],
+                        ['showHelpSupport', 'Help & FAQ Section'],
+                        ['showWorkWithUs', 'Work With Us Section'],
+                      ] as const
+                    ).map(([key, label]) => {
+                      const vis = {
+                        ...DEFAULT_SECTION_VISIBILITY_CONFIG,
+                        ...(contentDraft.sectionVisibility || {}),
+                      };
+                      return (
+                        <label
+                          key={key}
+                          className="inline-flex items-center gap-2 text-[12px] cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={vis[key] !== false}
+                            onChange={(e) =>
+                              setContentDraft({
+                                ...contentDraft,
+                                sectionVisibility: {
+                                  ...vis,
+                                  [key]: e.target.checked,
+                                },
+                              })
+                            }
+                          />
+                          <span>{label}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+
+                  {/* Homepage Section Order */}
+                  <div className="pt-2 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="lbl text-[9.5px] text-[var(--muted)]">
+                        Homepage Section Order (1:1 Consultancy &amp; AI Workspace Separate)
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setContentDraft({
+                            ...contentDraft,
+                            sectionVisibility: {
+                              ...DEFAULT_SECTION_VISIBILITY_CONFIG,
+                              ...(contentDraft.sectionVisibility || {}),
+                              sectionOrder: [...DEFAULT_SECTION_ORDER],
+                            },
+                          })
+                        }
+                        className="h-7 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] lbl text-[9px] text-[var(--ink)] hover:border-[var(--ink)] cursor-pointer"
+                      >
+                        Reset Default Order
+                      </button>
+                    </div>
+                    <div className="space-y-1.5 p-3 bg-[var(--paper)] border border-[var(--rule-soft)]">
+                      {normalizeSectionOrder(contentDraft.sectionVisibility?.sectionOrder).map(
+                        (secKey: StorefrontSectionKey, idx: number, arr: StorefrontSectionKey[]) => {
+                          const sectionLabels: Record<StorefrontSectionKey, string> = {
+                            highlights: 'Featured Edition Showcase',
+                            insights: 'Insights & Social Proof',
+                            catalog: 'All Curated Editions Catalog',
+                            consultancy: '1:1 Personal Consultancy',
+                            aiWorkspace: 'AI Workspace',
+                            aboutUs: 'About Us',
+                            helpSupport: 'Help & FAQ Support',
+                            workWithUs: 'Work With Us',
+                          };
+                          const moveSection = (delta: -1 | 1) => {
+                            const nextIdx = idx + delta;
+                            if (nextIdx < 0 || nextIdx >= arr.length) return;
+                            const next = [...arr];
+                            const [item] = next.splice(idx, 1);
+                            next.splice(nextIdx, 0, item);
+                            setContentDraft({
+                              ...contentDraft,
+                              sectionVisibility: {
+                                ...DEFAULT_SECTION_VISIBILITY_CONFIG,
+                                ...(contentDraft.sectionVisibility || {}),
+                                sectionOrder: next,
+                              },
+                            });
+                          };
+                          return (
+                            <div
+                              key={secKey}
+                              className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[var(--sheet)] border border-[var(--rule-soft)]"
+                            >
+                              <span className="text-[12px] font-medium text-[var(--ink)]">
+                                {idx + 1}. {sectionLabels[secKey]}
+                              </span>
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  aria-label={`Move ${sectionLabels[secKey]} up`}
+                                  onClick={() => moveSection(-1)}
+                                  className="h-6 w-6 inline-flex items-center justify-center border border-[var(--rule-soft)] bg-[var(--paper)] text-[var(--ink)] disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+                                >
+                                  <ArrowUp className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === arr.length - 1}
+                                  aria-label={`Move ${sectionLabels[secKey]} down`}
+                                  onClick={() => moveSection(1)}
+                                  className="h-6 w-6 inline-flex items-center justify-center border border-[var(--rule-soft)] bg-[var(--paper)] text-[var(--ink)] disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+                                >
+                                  <ArrowDown className="w-3 h-3" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        },
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="pt-4 border-t border-[var(--rule-soft)] space-y-3">
+                  <div className="lbl text-[10px] text-[var(--cobalt)]">
+                    AI Studio Modules Configuration (Server-Side GEMINI_API_KEY Only)
+                  </div>
+                  <p className="text-[11.5px] text-[var(--muted)] m-0">
+                    All AI keys remain strictly inside Supabase Edge Function Secrets (<code className="font-mono">GEMINI_API_KEY</code>). Toggle modules individually here without exposing credentials.
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 p-3.5 bg-[var(--paper)] border border-[var(--rule-soft)]">
+                    {(
+                      [
+                        ['enabled', 'Master AI Studio Toggle'],
+                        ['chatbotEnabled', 'Floating Support Chatbot'],
+                        ['documentAnalyzerEnabled', 'Document Analyzer'],
+                        ['semanticSearchEnabled', 'Semantic Catalog Search'],
+                        ['audioTranscriptionEnabled', 'Audio Studio (Transcription & Voice)'],
+                        ['researchEnabled', 'Grounded Web Research'],
+                      ] as const
+                    ).map(([key, label]) => {
+                      const aiCfg = {
+                        ...DEFAULT_AI_MODULES_CONFIG,
+                        ...(contentDraft.aiSettings || {}),
+                      };
+                      return (
+                        <label
+                          key={key}
+                          className="inline-flex items-center gap-2 text-[12px] cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={aiCfg[key] !== false}
+                            onChange={(e) =>
+                              setContentDraft({
+                                ...contentDraft,
+                                aiSettings: {
+                                  ...aiCfg,
+                                  [key]: e.target.checked,
+                                },
+                              })
+                            }
+                          />
+                          <span>{label}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="pt-4 border-t border-[var(--rule-soft)] space-y-3">
+                  <div className="lbl text-[10px] text-[var(--cobalt)]">
+                    Website Compliance, Legal Policies &amp; Grievance Officer
+                  </div>
+                  {(() => {
+                    const comp = {
+                      ...DEFAULT_COMPLIANCE_CONFIG,
+                      ...(contentDraft.compliance || {}),
+                    };
+                    const setComp = (patch: Partial<typeof comp>) =>
+                      setContentDraft({
+                        ...contentDraft,
+                        compliance: { ...comp, ...patch },
+                      });
+                    return (
+                      <div className="space-y-3 p-4 bg-[var(--paper)] border border-[var(--rule-soft)]">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              Consent Version Tag
+                            </label>
+                            <input
+                              type="text"
+                              value={comp.consentVersion}
+                              onChange={(e) => setComp({ consentVersion: e.target.value })}
+                              className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              Cookie Banner Heading
+                            </label>
+                            <input
+                              type="text"
+                              value={comp.cookieBannerTitle}
+                              onChange={(e) => setComp({ cookieBannerTitle: e.target.value })}
+                              className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px]"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                            Cookie Banner Notice Copy
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={comp.cookieBannerDescription}
+                            onChange={(e) => setComp({ cookieBannerDescription: e.target.value })}
+                            className="w-full p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px]"
+                          />
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              Grievance Officer Name / Desk
+                            </label>
+                            <input
+                              type="text"
+                              value={comp.grievanceOfficerName}
+                              onChange={(e) => setComp({ grievanceOfficerName: e.target.value })}
+                              className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              Grievance Officer Role
+                            </label>
+                            <input
+                              type="text"
+                              value={comp.grievanceOfficerRole}
+                              onChange={(e) => setComp({ grievanceOfficerRole: e.target.value })}
+                              className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              Grievance Email
+                            </label>
+                            <input
+                              type="email"
+                              value={comp.grievanceOfficerEmail}
+                              onChange={(e) => setComp({ grievanceOfficerEmail: e.target.value })}
+                              className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              Response Window
+                            </label>
+                            <input
+                              type="text"
+                              value={comp.grievanceResponseWindow}
+                              onChange={(e) => setComp({ grievanceResponseWindow: e.target.value })}
+                              className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px]"
+                            />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              Privacy Policy
+                            </label>
+                            <textarea
+                              rows={4}
+                              value={comp.privacyPolicyText}
+                              onChange={(e) => setComp({ privacyPolicyText: e.target.value })}
+                              className="w-full p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              Terms &amp; Conditions
+                            </label>
+                            <textarea
+                              rows={4}
+                              value={comp.termsConditionsText}
+                              onChange={(e) => setComp({ termsConditionsText: e.target.value })}
+                              className="w-full p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              Refund &amp; Cancellation Policy
+                            </label>
+                            <textarea
+                              rows={4}
+                              value={comp.refundPolicyText}
+                              onChange={(e) => setComp({ refundPolicyText: e.target.value })}
+                              className="w-full p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="lbl text-[9.5px] text-[var(--muted)] block mb-1">
+                              E-Commerce Seller Disclosures
+                            </label>
+                            <textarea
+                              rows={4}
+                              value={comp.ecommerceDisclosuresText}
+                              onChange={(e) => setComp({ ecommerceDisclosuresText: e.target.value })}
+                              className="w-full p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12px]"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="flex items-center gap-3">

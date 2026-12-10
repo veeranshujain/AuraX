@@ -28,6 +28,7 @@ import {
 } from '../data/products';
 import { OwnedEdition } from '../utils/storage';
 import { ProductTextures } from '../utils/textures';
+import { getBookCoverAspectRatio, useCoverAspectRatios } from '../utils/coverAspect';
 import { isSupabaseConfigured } from '../utils/supabaseCms';
 import {
   downloadProtectedChapterFile,
@@ -355,6 +356,20 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
       )
     : [];
   const displayedCoverUrl = galleryImages[selectedMediaIdx] || galleryImages[0];
+  const coverRatios = useCoverAspectRatios([
+    active?.coverImageUrl ? primaryCoverUrl : undefined,
+    selectedMediaIdx > 0 || active?.coverImageUrl ? displayedCoverUrl : undefined,
+  ]);
+  const primaryCoverAr = getBookCoverAspectRatio(
+    active?.coverImageUrl ? primaryCoverUrl : undefined,
+    coverRatios,
+  );
+  const displayedCoverAr = getBookCoverAspectRatio(
+    selectedMediaIdx > 0 || active?.coverImageUrl ? displayedCoverUrl : undefined,
+    coverRatios,
+  );
+  const posterVbW = Math.max(474, Math.round(900 * displayedCoverAr));
+  const posterScaleX = posterVbW / 474;
   const isPremium = active?.category === 'PREMIUM';
   const baseInr = active ? getBasePriceInr(active) : 0;
   const effectiveInr = active ? getEffectivePriceInr(active) : 0;
@@ -597,7 +612,10 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
           className={`book-open-stage ${phase === 'OPENED' ? 'is-fading' : ''}`}
           aria-hidden="true"
         >
-          <div className="book-open-shell">
+          <div
+            className="book-open-shell"
+            style={active.coverImageUrl ? { aspectRatio: String(primaryCoverAr) } : undefined}
+          >
             <div className="book-open-shadow" />
             <div className="book-open-page">
               <div>
@@ -939,15 +957,16 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
               </EditableWrapper>
             )}
 
-            {(chapterState.hasChapterConfig ||
-              (active.tableOfContents && active.tableOfContents.length > 0) ||
+            {(chapterState.chapters.length > 0 ||
+              (!isSupabaseConfigured() &&
+                Boolean(active.tableOfContents && active.tableOfContents.length > 0)) ||
               canInlineEdit) && (
               <EditableWrapper
                 active={canInlineEdit}
                 label="Chapters & Curriculum"
                 badgePosition="top-right"
                 onEdit={() => {
-                  if (chapterState.hasChapterConfig && onOpenFullProductEditor) {
+                  if (onOpenFullProductEditor) {
                     onOpenFullProductEditor(active);
                   } else {
                     onEditTarget?.({
@@ -964,7 +983,9 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="lbl text-[10px] text-[var(--cobalt)]">
                       Chapters &amp; Curriculum
-                      {chapterState.hasChapterConfig && chapterState.totalCount > 0
+                      {chapterState.hasChapterConfig &&
+                      (chapterState.unlocked || isAdmin) &&
+                      chapterState.totalCount > 0
                         ? ` (${chapterState.totalCount})`
                         : ''}
                     </div>
@@ -975,35 +996,33 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                     )}
                   </div>
 
-                  {chapterState.hasChapterConfig ? (
+                  {chapterState.chapters.length > 0 ? (
                     <>
-                      {chapterState.chapters.length > 0 && (
-                        <ol className="m-0 pl-5 space-y-1.5 text-[13.5px] leading-snug text-[var(--ink)]">
-                          {chapterState.chapters.map((entry) => (
-                            <li key={entry.id}>
-                              {chapterState.unlocked ? (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setActiveChapterId(entry.id);
-                                    setChapterViewerOpen(true);
-                                  }}
-                                  className="text-left bg-transparent border-0 p-0 text-[13.5px] text-[var(--ink)] hover:text-[var(--cobalt)] cursor-pointer inline-flex items-center gap-1.5"
-                                >
-                                  <span>{entry.title}</span>
-                                  {(entry.hasFile || entry.externalUrl || entry.description) && (
-                                    <ChevronRight className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0" />
-                                  )}
-                                </button>
-                              ) : (
+                      <ol className="m-0 pl-5 space-y-1.5 text-[13.5px] leading-snug text-[var(--ink)]">
+                        {chapterState.chapters.map((entry) => (
+                          <li key={entry.id}>
+                            {chapterState.unlocked ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setActiveChapterId(entry.id);
+                                  setChapterViewerOpen(true);
+                                }}
+                                className="text-left bg-transparent border-0 p-0 text-[13.5px] text-[var(--ink)] hover:text-[var(--cobalt)] cursor-pointer inline-flex items-center gap-1.5"
+                              >
                                 <span>{entry.title}</span>
-                              )}
-                            </li>
-                          ))}
-                        </ol>
-                      )}
+                                {(entry.hasFile || entry.externalUrl || entry.description) && (
+                                  <ChevronRight className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0" />
+                                )}
+                              </button>
+                            ) : (
+                              <span>{entry.title}</span>
+                            )}
+                          </li>
+                        ))}
+                      </ol>
 
-                      {chapterState.unlocked && chapterState.chapters.length > 0 && (
+                      {chapterState.unlocked && (
                         <button
                           type="button"
                           onClick={() => {
@@ -1017,7 +1036,9 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                         </button>
                       )}
                     </>
-                  ) : active.tableOfContents && active.tableOfContents.length > 0 ? (
+                  ) : !isSupabaseConfigured() &&
+                    active.tableOfContents &&
+                    active.tableOfContents.length > 0 ? (
                     <ol className="m-0 pl-5 space-y-1.5 text-[13.5px] leading-snug text-[var(--ink)]">
                       {(!ownedEdition && !isAdmin
                         ? active.tableOfContents.slice(0, 2)
@@ -1028,7 +1049,7 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                     </ol>
                   ) : (
                     <p className="text-[12.5px] text-[var(--muted)] m-0">
-                      Click pencil to add chapters or curriculum...
+                      Click pencil to add chapters or configure pre-purchase visibility...
                     </p>
                   )}
                 </div>
@@ -1534,7 +1555,8 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
             >
               <svg
                 className="poster-svg"
-                viewBox="0 0 474 900"
+                viewBox={`0 0 ${posterVbW} 900`}
+                style={{ aspectRatio: `${posterVbW} / 900` }}
                 role="img"
                 aria-label={`${active.title} cover artwork`}
               >
@@ -1557,8 +1579,13 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                     />
                   </filter>
                   <mask id={maskId}>
-                    <rect width="474" height="900" fill="black" />
-                    <g filter={`url(#${blotFilterId})`}>
+                    <rect width={posterVbW} height="900" fill="black" />
+                    <g
+                      filter={`url(#${blotFilterId})`}
+                      transform={
+                        posterScaleX !== 1 ? `scale(${posterScaleX.toFixed(4)} 1)` : undefined
+                      }
+                    >
                       {BLOB_COORDS.map((b, i) => (
                         <circle
                           key={i}
@@ -1576,7 +1603,7 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                 </defs>
                 {active.coverBgColor && (
                   <rect
-                    width="474"
+                    width={posterVbW}
                     height="900"
                     fill={active.coverBgColor}
                     mask={`url(#${maskId})`}
@@ -1585,7 +1612,7 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                 {displayedCoverUrl && (
                   <image
                     href={displayedCoverUrl}
-                    width="474"
+                    width={posterVbW}
                     height="900"
                     mask={`url(#${maskId})`}
                     preserveAspectRatio={
@@ -1606,7 +1633,7 @@ export const DetailSheet: React.FC<DetailSheetProps> = ({
                     type="button"
                     onClick={() => setSelectedMediaIdx(idx)}
                     aria-label={`View gallery image ${idx + 1}`}
-                    className={`w-12 h-16 p-0.5 bg-[var(--paper)] border cursor-pointer transition-colors ${
+                    className={`w-12 aspect-[474/900] p-0.5 bg-[var(--paper)] border cursor-pointer transition-colors overflow-hidden ${
                       idx === selectedMediaIdx
                         ? 'border-[var(--cobalt)] ring-1 ring-[var(--cobalt)]'
                         : 'border-[var(--rule-soft)] hover:border-[var(--ink)]'

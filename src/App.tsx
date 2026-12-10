@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, ArrowLeft, BookOpen, CheckCircle2, LogOut, Menu, Pencil, User, X } from 'lucide-react';
 import { ShelfHero } from './components/ShelfHero';
+import { AuraMotionProvider } from './components/CinematicMotion';
+import { VisitorsBannerCopy } from './components/VisitorsBannerContent';
 import { DetailSheet } from './components/DetailSheet';
 import { StorefrontSections } from './components/StorefrontSections';
 import {
@@ -13,6 +15,28 @@ import { AdminDrawer } from './components/AdminDrawer';
 import { EditTarget, EditableWrapper } from './components/EditableOverlay';
 import { ContextualEditModal } from './components/ContextualEditModal';
 import { GiftDeliveryModal } from './components/GiftDeliveryModal';
+import {
+  ComplianceCenterModal,
+  type ComplianceDocType,
+  CookieConsentBanner,
+} from './components/ComplianceUi';
+import { ConsultancySection } from './components/ConsultancySection';
+import { AiSupportChatbotDock, AiWorkspaceSection } from './components/AiStudioUi';
+import {
+  DEFAULT_AI_MODULES_CONFIG,
+  DEFAULT_COMPLIANCE_CONFIG,
+  DEFAULT_CONSULTANCY_CONFIG,
+  DEFAULT_ONLINE_VISITORS_CONFIG,
+  DEFAULT_PURCHASED_TODAY_AUTO_CONFIG,
+  DEFAULT_SECTION_VISIBILITY_CONFIG,
+  normalizeOnlineVisitorsConfig,
+} from './data/upgradeDefaults';
+import {
+  type PrivacyConsentPreferences,
+  fetchLiveCounters,
+  loadStoredPrivacyConsent,
+  trackConsentedAnalyticsEvent,
+} from './utils/siteHub';
 import {
   FaqItem,
   Product,
@@ -112,7 +136,7 @@ export default function App() {
   const [initialAdminEditProduct, setInitialAdminEditProduct] = useState<Product | null>(null);
   const returnToAdminAfterPreviewRef = useRef(false);
   const [drawer, setDrawer] = useState<ActiveDrawer>('NONE');
-  const [libraryInitialTab, setLibraryInitialTab] = useState<'LIBRARY' | 'ORDERS' | 'INBOX'>('LIBRARY');
+  const [libraryInitialTab, setLibraryInitialTab] = useState<'LIBRARY' | 'ORDERS' | 'INBOX' | 'CONSULTANCY'>('LIBRARY');
   const [libraryAuthMode, setLibraryAuthMode] = useState<CustomerAuthMode>('SIGNIN');
   const [libraryAuthNonce, setLibraryAuthNonce] = useState(0);
   const [passwordRecoveryActive, setPasswordRecoveryActive] = useState(false);
@@ -132,6 +156,17 @@ export default function App() {
   const [editTarget, setEditTarget] = useState<EditTarget | null>(null);
   const [toast, setToast] = useState<{ message: string; tone: 'info' | 'error' } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const [liveVisitorsCount, setLiveVisitorsCount] = useState<number | null>(
+    () => normalizeOnlineVisitorsConfig(store.siteContent.onlineVisitors).startCount,
+  );
+  const [livePurchasedTodayCount, setLivePurchasedTodayCount] = useState<number | null>(null);
+  const [visitorsBannerDismissed, setVisitorsBannerDismissed] = useState(false);
+  const [privacyConsent, setPrivacyConsent] = useState<PrivacyConsentPreferences | null>(() =>
+    loadStoredPrivacyConsent(),
+  );
+  const [cookieBannerDismissed, setCookieBannerDismissed] = useState(false);
+  const [complianceDoc, setComplianceDoc] = useState<ComplianceDocType>(null);
+  const trackedPageViewRef = useRef(false);
   const [notFoundPath, setNotFoundPath] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     return isKnownAppPath(window.location.pathname) ? null : window.location.pathname;
@@ -430,6 +465,156 @@ export default function App() {
     }
   }, [inspectingId]);
 
+  // Persistent Activity Banner & Auto-Counter Settings
+  const onlineVisitorsCfg = useMemo(
+    () => normalizeOnlineVisitorsConfig(store.siteContent.onlineVisitors),
+    [store.siteContent.onlineVisitors],
+  );
+  const purchasedTodayAutoCfg = useMemo(
+    () => ({
+      ...DEFAULT_PURCHASED_TODAY_AUTO_CONFIG,
+      ...(store.siteContent.purchasedTodayAuto || {}),
+    }),
+    [store.siteContent.purchasedTodayAuto],
+  );
+  const sectionVisibilityCfg = useMemo(
+    () => ({
+      ...DEFAULT_SECTION_VISIBILITY_CONFIG,
+      ...(store.siteContent.sectionVisibility || {}),
+    }),
+    [store.siteContent.sectionVisibility],
+  );
+  const consultancyCfg = useMemo(
+    () => ({
+      ...DEFAULT_CONSULTANCY_CONFIG,
+      ...(store.siteContent.consultancy || {}),
+    }),
+    [store.siteContent.consultancy],
+  );
+  const aiModulesCfg = useMemo(
+    () => ({
+      ...DEFAULT_AI_MODULES_CONFIG,
+      ...(store.siteContent.aiSettings || {}),
+    }),
+    [store.siteContent.aiSettings],
+  );
+  const complianceCfg = useMemo(
+    () => ({
+      ...DEFAULT_COMPLIANCE_CONFIG,
+      ...(store.siteContent.compliance || {}),
+    }),
+    [store.siteContent.compliance],
+  );
+
+  // Separate synchronized loop for Online Visitors simulated counter honoring movementMode & [minCount, maxCount]
+  useEffect(() => {
+    if (notFoundPath || onlineVisitorsCfg.enabled === false) return;
+    let active = true;
+    const minC = Math.max(1, onlineVisitorsCfg.minCount);
+    const maxC = Math.max(minC, onlineVisitorsCfg.maxCount);
+    const mode = onlineVisitorsCfg.movementMode;
+    const clampedStart = Math.min(maxC, Math.max(minC, onlineVisitorsCfg.startCount));
+
+    setLiveVisitorsCount(clampedStart);
+
+    const stepLocal = (curr: number): number => {
+      const clamped = Math.min(maxC, Math.max(minC, curr));
+      if (mode === 'static') return clampedStart;
+      if (mode === 'increasing') return clamped < maxC ? clamped + 1 : maxC;
+      if (mode === 'decreasing') return clamped > minC ? clamped - 1 : minC;
+      if (minC === maxC) return minC;
+      const goUp = Math.random() >= 0.5;
+      if (goUp) return clamped < maxC ? clamped + 1 : clamped - 1;
+      return clamped > minC ? clamped - 1 : clamped + 1;
+    };
+
+    const syncVisitors = async (allowLocalStep: boolean) => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (mode === 'static') {
+        if (active) setLiveVisitorsCount(clampedStart);
+        return;
+      }
+
+      if (isSupabaseConfigured()) {
+        const res = await fetchLiveCounters();
+        if (!active) return;
+        if (res.ok && res.onlineVisitors) {
+          const remote = res.onlineVisitors;
+          const serverMatchesPolicy =
+            remote.movement_mode === mode &&
+            remote.min_value === minC &&
+            remote.max_value === maxC;
+          if (serverMatchesPolicy) {
+            setLiveVisitorsCount(Math.min(maxC, Math.max(minC, remote.current_value)));
+            return;
+          }
+        }
+      }
+
+      if (!allowLocalStep || !active) return;
+      setLiveVisitorsCount((prev) => stepLocal(prev ?? clampedStart));
+    };
+
+    void syncVisitors(false);
+    if (mode === 'static') {
+      return () => {
+        active = false;
+      };
+    }
+
+    const intervalMs = Math.max(5, onlineVisitorsCfg.updateIntervalSeconds || 18) * 1000;
+    const id = window.setInterval(() => {
+      void syncVisitors(true);
+    }, intervalMs);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [
+    notFoundPath,
+    onlineVisitorsCfg.enabled,
+    onlineVisitorsCfg.startCount,
+    onlineVisitorsCfg.minCount,
+    onlineVisitorsCfg.maxCount,
+    onlineVisitorsCfg.movementMode,
+    onlineVisitorsCfg.updateIntervalSeconds,
+  ]);
+
+  useEffect(() => {
+    if (notFoundPath || !isSupabaseConfigured()) return;
+    let active = true;
+    const syncPurchased = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const res = await fetchLiveCounters();
+      if (!active || !res.ok) return;
+      if (res.purchasedToday && purchasedTodayAutoCfg.enabled !== false) {
+        setLivePurchasedTodayCount(Math.max(0, res.purchasedToday.current_value));
+      } else {
+        setLivePurchasedTodayCount(null);
+      }
+    };
+    void syncPurchased();
+    const intervalSec = Math.max(15, purchasedTodayAutoCfg.updateIntervalSeconds || 45);
+    const id = window.setInterval(() => {
+      void syncPurchased();
+    }, intervalSec * 1000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [
+    notFoundPath,
+    purchasedTodayAutoCfg.enabled,
+    purchasedTodayAutoCfg.updateIntervalSeconds,
+  ]);
+
+  // Track consented page view strictly once analytics consent is granted
+  useEffect(() => {
+    if (!privacyConsent?.analytics || trackedPageViewRef.current || notFoundPath) return;
+    trackedPageViewRef.current = true;
+    void trackConsentedAnalyticsEvent({ eventType: 'page_view' });
+  }, [privacyConsent?.analytics, notFoundPath]);
+
   // Step-by-step Mobile & Browser Back Navigation Coordinator for active modals/drawers
   const historyOverlayDepthRef = useRef(0);
   const ignoreNextPopStateRef = useRef(0);
@@ -440,6 +625,7 @@ export default function App() {
     editTarget,
     isAdmin: adminAuth.isAdmin,
     chapterViewerOpen,
+    complianceDoc,
   });
   overlayRefs.current = {
     drawer,
@@ -448,6 +634,7 @@ export default function App() {
     editTarget,
     isAdmin: adminAuth.isAdmin,
     chapterViewerOpen,
+    complianceDoc,
   };
 
   const activeOverlayDepth =
@@ -455,7 +642,8 @@ export default function App() {
     (inspectingId ? 1 : 0) +
     (giftRevealTarget ? 1 : 0) +
     (adminAuth.isAdmin && editTarget ? 1 : 0) +
-    (chapterViewerOpen ? 1 : 0);
+    (chapterViewerOpen ? 1 : 0) +
+    (complianceDoc ? 1 : 0);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -490,7 +678,10 @@ export default function App() {
       }
 
       const curr = overlayRefs.current;
-      if (curr.chapterViewerOpen) {
+      if (curr.complianceDoc) {
+        historyOverlayDepthRef.current = Math.max(0, historyOverlayDepthRef.current - 1);
+        setComplianceDoc(null);
+      } else if (curr.chapterViewerOpen) {
         historyOverlayDepthRef.current = Math.max(0, historyOverlayDepthRef.current - 1);
         setChapterViewerOpen(false);
       } else if (curr.isAdmin && curr.editTarget) {
@@ -540,7 +731,9 @@ export default function App() {
       }
 
       if (e.key !== 'Escape') return;
-      if (chapterViewerOpen) {
+      if (complianceDoc) {
+        setComplianceDoc(null);
+      } else if (chapterViewerOpen) {
         setChapterViewerOpen(false);
       } else if (editTarget) {
         setEditTarget(null);
@@ -559,12 +752,12 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [chapterViewerOpen, drawer, inspectingId, editTarget, giftRevealTarget]);
+  }, [complianceDoc, chapterViewerOpen, drawer, inspectingId, editTarget, giftRevealTarget]);
 
   // Active nav highlight via IntersectionObserver for both desktop & <1024px mobile subnav
   useEffect(() => {
     if (notFoundPath || typeof IntersectionObserver === 'undefined') return;
-    const sectionIds = ['home', 'catalog-grid', 'about-us', 'help-support'];
+    const sectionIds = ['home', 'catalog-grid', 'consultancy', 'ai-workspace', 'about-us', 'help-support'];
     const observed = sectionIds
       .map((id) => document.getElementById(id))
       .filter((el): el is HTMLElement => Boolean(el));
@@ -652,6 +845,7 @@ export default function App() {
     setFocusSignal((prev) => ({ productId, nonce: (prev?.nonce || 0) + 1 }));
     setInspectOriginRect(rect);
     setInspectingId(productId);
+    void trackConsentedAnalyticsEvent({ eventType: 'product_view', productId });
   }, []);
 
   const handleFocusOnShelf = useCallback((productId: string) => {
@@ -678,6 +872,7 @@ export default function App() {
           [productId]: (prev.bag[productId] || 0) + 1,
         },
       }));
+      void trackConsentedAnalyticsEvent({ eventType: 'add_to_cart', productId });
       if (target) {
         showToast(`Added "${target.title}" to cart.`);
       }
@@ -697,6 +892,7 @@ export default function App() {
         },
       };
     });
+    void trackConsentedAnalyticsEvent({ eventType: 'add_to_cart', productId });
     setInspectingId(null);
     setAdminPreviewProduct(null);
     setDrawer('BAG');
@@ -779,6 +975,11 @@ export default function App() {
       if (entries.length === 0) {
         return { ok: false, error: 'Your cart is empty.' };
       }
+
+      void trackConsentedAnalyticsEvent({
+        eventType: 'checkout_initiated',
+        productId: entries[0]?.productId,
+      });
 
       const res = await createCheckoutOrder({
         items: entries,
@@ -1068,7 +1269,15 @@ export default function App() {
       options?: { clearDigitalFile?: boolean; deliverableFile?: File | null },
     ): Promise<CmsWriteResult> => {
       const curr = storeRef.current;
-      const { digitalFileDataUrl, deliverableExternalUrl, ...publicMetadata } = product;
+      const {
+        digitalFileDataUrl,
+        deliverableExternalUrl,
+        tableOfContents: _protectedToc,
+        ...publicMetadataBase
+      } = product;
+      const publicMetadata: Product = isSupabaseConfigured()
+        ? publicMetadataBase
+        : product;
 
       let uploadedStorage:
         | {
@@ -1383,11 +1592,78 @@ export default function App() {
     [adminAuth.isAdmin],
   );
 
-  const cursorSuspended = Boolean(inspectingId) || Boolean(editTarget) || drawer !== 'NONE';
+  const cursorSuspended = Boolean(inspectingId) || Boolean(editTarget) || Boolean(complianceDoc) || drawer !== 'NONE';
   const libraryLabel = `Library${store.library.length > 0 ? ` (${store.library.length})` : ''}`;
+  const showConsultancySection =
+    sectionVisibilityCfg.showConsultancy !== false && consultancyCfg.enabled !== false;
+  const showAiWorkspaceSection =
+    sectionVisibilityCfg.showAiWorkspace !== false &&
+    aiModulesCfg.enabled !== false &&
+    (aiModulesCfg.documentAnalyzerEnabled ||
+      aiModulesCfg.audioTranscriptionEnabled ||
+      aiModulesCfg.researchEnabled);
+  const showOnlineVisitorsBanner =
+    !notFoundPath &&
+    sectionVisibilityCfg.showOnlineVisitorsBanner !== false &&
+    onlineVisitorsCfg.enabled !== false &&
+    !visitorsBannerDismissed;
+  const visitorsMinCount = Math.max(1, onlineVisitorsCfg.minCount);
+  const visitorsMaxCount = Math.max(visitorsMinCount, onlineVisitorsCfg.maxCount);
+  const activeVisitorsDisplayCount =
+    onlineVisitorsCfg.movementMode === 'static'
+      ? Math.min(visitorsMaxCount, Math.max(visitorsMinCount, onlineVisitorsCfg.startCount))
+      : Math.min(
+          visitorsMaxCount,
+          Math.max(visitorsMinCount, liveVisitorsCount ?? onlineVisitorsCfg.startCount ?? 24),
+        );
+  const visitorsAccentClass =
+    onlineVisitorsCfg.accent === 'vermilion'
+      ? 'is-vermilion'
+      : onlineVisitorsCfg.accent === 'cobalt'
+        ? 'is-cobalt'
+        : 'is-gold';
 
   return (
-    <div className="min-h-screen bg-[var(--paper)] text-[var(--ink)]">
+    <AuraMotionProvider>
+    <div
+      className="min-h-screen bg-[var(--paper)] text-[var(--ink)]"
+      style={{ '--visitors-offset': showOnlineVisitorsBanner ? '30px' : '0px' } as React.CSSProperties}
+    >
+      {/* Dismissible AuraX Storefront Top Banner */}
+      {showOnlineVisitorsBanner && (
+        <div
+          className={`visitors-top-banner ${visitorsAccentClass}`}
+          role="region"
+          aria-label="AuraX Storefront Announcement"
+        >
+          <span className="visitors-energy-ribbon" aria-hidden="true" />
+          <span className="visitors-aura-core" aria-hidden="true" />
+          <span className="visitors-particles" aria-hidden="true">
+            <span className="visitors-particle p1" />
+            <span className="visitors-particle p2" />
+            <span className="visitors-particle p3" />
+            <span className="visitors-particle p4" />
+            <span className="visitors-particle p5" />
+            <span className="visitors-particle p6" />
+          </span>
+          <span className="visitors-banner-rule hidden sm:inline-block w-8 h-px shrink-0" aria-hidden="true" />
+          <VisitorsBannerCopy
+            config={onlineVisitorsCfg}
+            count={activeVisitorsDisplayCount}
+          />
+          <span className="visitors-banner-rule hidden sm:inline-block w-8 h-px shrink-0" aria-hidden="true" />
+          <span className="visitors-border-trace" aria-hidden="true" />
+          <button
+            type="button"
+            aria-label="Dismiss announcement banner"
+            onClick={() => setVisitorsBannerDismissed(true)}
+            className="visitors-top-banner-dismiss"
+          >
+            <X className="w-3 h-3" strokeWidth={1.75} />
+          </button>
+        </div>
+      )}
+
       {/* Sticky Top Header */}
       <header className="top">
         <div className="top-left">
@@ -1416,6 +1692,24 @@ export default function App() {
             >
               Products
             </button>
+            {showConsultancySection && (
+              <button
+                type="button"
+                onClick={() => scrollToSection('consultancy')}
+                className={`nav-link lbl ${activeSectionId === 'consultancy' ? 'is-active' : ''}`}
+              >
+                1:1 Consultancy
+              </button>
+            )}
+            {showAiWorkspaceSection && (
+              <button
+                type="button"
+                onClick={() => scrollToSection('ai-workspace')}
+                className={`nav-link lbl hidden xl:inline-block ${activeSectionId === 'ai-workspace' ? 'is-active' : ''}`}
+              >
+                AI Workspace
+              </button>
+            )}
             <button
               type="button"
               onClick={() => scrollToSection('about-us')}
@@ -1559,6 +1853,24 @@ export default function App() {
         >
           Products
         </button>
+        {showConsultancySection && (
+          <button
+            type="button"
+            onClick={() => scrollToSection('consultancy')}
+            className={`nav-link lbl ${activeSectionId === 'consultancy' ? 'is-active' : ''}`}
+          >
+            1:1 Consultancy
+          </button>
+        )}
+        {showAiWorkspaceSection && (
+          <button
+            type="button"
+            onClick={() => scrollToSection('ai-workspace')}
+            className={`nav-link lbl ${activeSectionId === 'ai-workspace' ? 'is-active' : ''}`}
+          >
+            AI Workspace
+          </button>
+        )}
         <button
           type="button"
           onClick={() => scrollToSection('about-us')}
@@ -1645,6 +1957,32 @@ export default function App() {
               onDownloadOwned={handleDownloadOwned}
               onSubmitSupportTicket={handleSubmitSupportTicket}
               onNavigateSection={scrollToSection}
+              livePurchasedTodayCount={livePurchasedTodayCount}
+              onOpenComplianceDoc={setComplianceDoc}
+              consultancyNode={
+                showConsultancySection ? (
+                  <ConsultancySection
+                    config={consultancyCfg}
+                    user={store.user}
+                    onRequestLogin={() => openCustomerAuth('SIGNIN')}
+                    onOpenLibraryConsultancy={() => {
+                      setLibraryInitialTab('CONSULTANCY');
+                      setDrawer('LIBRARY');
+                    }}
+                    onNotify={showToast}
+                  />
+                ) : null
+              }
+              aiWorkspaceNode={
+                showAiWorkspaceSection ? (
+                  <AiWorkspaceSection
+                    config={aiModulesCfg}
+                    user={store.user}
+                    onRequestLogin={() => openCustomerAuth('SIGNIN')}
+                    onNotify={showToast}
+                  />
+                ) : null
+              }
             />
           </>
         )}
@@ -1785,6 +2123,16 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
+                      setLibraryInitialTab('CONSULTANCY');
+                      setDrawer('LIBRARY');
+                    }}
+                    className="h-9 px-3 border border-[var(--rule-soft)] bg-[var(--sheet)] text-[var(--ink)] lbl text-[10px] text-left cursor-pointer hover:border-[var(--ink)]"
+                  >
+                    1:1 Consultancy &amp; Ebooks
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
                       setDrawer('NONE');
                       void handleSignOut();
                     }}
@@ -1843,6 +2191,8 @@ export default function App() {
         user={store.user}
         orders={store.orders}
         supportEmail={store.siteContent.supportEmail}
+        consentVersion={complianceCfg.consentVersion}
+        currentAnalyticsConsent={Boolean(privacyConsent?.analytics)}
         onClose={() => setDrawer('NONE')}
         onSetQty={handleSetQty}
         onCreateOrder={handleCreateOrder}
@@ -1854,6 +2204,7 @@ export default function App() {
           setDrawer('LIBRARY');
         }}
         onOpenGiftReveal={handleOpenGiftRevealForOrder}
+        onOpenComplianceDoc={setComplianceDoc}
       />
 
       <LibraryDrawer
@@ -1871,6 +2222,8 @@ export default function App() {
         ordersError={ordersError}
         products={store.products}
         supportEmail={store.siteContent.supportEmail}
+        consentVersion={complianceCfg.consentVersion}
+        currentAnalyticsConsent={Boolean(privacyConsent?.analytics)}
         onClose={() => setDrawer('NONE')}
         onCustomerAuthSuccess={handleCustomerAuthSuccess}
         onPasswordRecoveryComplete={() => {
@@ -1890,6 +2243,7 @@ export default function App() {
         onMarkMessageRead={handleMarkMessageRead}
         onMarkSupportReplyRead={handleMarkSupportReplyRead}
         onRevealGift={handleOpenGiftRevealForEdition}
+        onOpenComplianceDoc={setComplianceDoc}
       />
 
       <AdminDrawer
@@ -2050,8 +2404,46 @@ export default function App() {
         </div>
       ) : null}
 
+      <AiSupportChatbotDock
+        config={aiModulesCfg}
+        supportEmail={store.siteContent.supportEmail}
+        onNavigateSupport={() => scrollToSection('help-support')}
+        hiddenWhenOverlayOpen={
+          Boolean(inspectingId) ||
+          drawer !== 'NONE' ||
+          Boolean(giftRevealTarget) ||
+          Boolean(complianceDoc) ||
+          (privacyConsent === null && !cookieBannerDismissed)
+        }
+      />
+
+      <CookieConsentBanner
+        visible={!notFoundPath && privacyConsent === null && !cookieBannerDismissed}
+        config={complianceCfg}
+        consent={privacyConsent}
+        onConsentSaved={(prefs) => {
+          setPrivacyConsent(prefs);
+          setCookieBannerDismissed(true);
+          showToast('Privacy preferences saved.');
+        }}
+        onOpenPolicy={(doc) => setComplianceDoc(doc)}
+        onDismiss={() => setCookieBannerDismissed(true)}
+      />
+
+      <ComplianceCenterModal
+        activeDoc={complianceDoc}
+        config={complianceCfg}
+        consent={privacyConsent}
+        user={store.user}
+        onClose={() => setComplianceDoc(null)}
+        onSelectDoc={setComplianceDoc}
+        onConsentSaved={(prefs) => setPrivacyConsent(prefs)}
+        onNotify={showToast}
+      />
+
       {/* Paper Grain Overlay */}
       <div className="grain" aria-hidden="true" />
     </div>
+    </AuraMotionProvider>
   );
 }

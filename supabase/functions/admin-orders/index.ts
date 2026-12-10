@@ -1,12 +1,18 @@
 import { handleCorsOptions, jsonResponse } from '../_shared/cors.ts';
 import { getServiceClient, requireVerifiedAdmin } from '../_shared/supabaseAdmin.ts';
 import { loadLiveCmsProducts } from '../_shared/pricing.ts';
+import { DELIVERABLES_BUCKET, isSafeConsultancyPath } from '../_shared/deliverablePolicy.ts';
 
 type AdminAction =
   | 'list'
   | 'confirm'
   | 'reject'
   | 'list_customers'
+  | 'delete_customer'
+  | 'archive_order'
+  | 'unarchive_order'
+  | 'delete_test_order'
+  | 'delete_support_request'
   | 'list_coupons'
   | 'upsert_coupon'
   | 'delete_coupon'
@@ -23,7 +29,15 @@ type AdminAction =
   | 'set_customer_review_unlock'
   | 'list_support_requests'
   | 'reply_support_request'
-  | 'update_support_status';
+  | 'update_support_status'
+  | 'list_consultancy'
+  | 'update_consultancy_enquiry'
+  | 'update_consultancy_booking'
+  | 'attach_consultancy_ebook'
+  | 'list_deletion_requests'
+  | 'update_deletion_request'
+  | 'get_analytics'
+  | 'sync_live_counters';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PRODUCT_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
@@ -85,6 +99,33 @@ Deno.serve(async (req: Request) => {
     requestId?: string;
     adminReply?: string;
     supportStatus?: 'open' | 'in_progress' | 'resolved';
+    // Data Management / Consultancy / Compliance / Analytics / Counters
+    userId?: string;
+    archived?: boolean;
+    archiveReason?: string;
+    enquiryId?: string;
+    enquiryStatus?: 'open' | 'reviewed' | 'scheduled' | 'archived';
+    adminNotes?: string | null;
+    bookingId?: string;
+    paymentStatus?: 'pending' | 'paid' | 'cancelled';
+    paymentReference?: string | null;
+    sessionStatus?: 'pending' | 'confirmed' | 'completed' | 'cancelled';
+    sessionInstructions?: string | null;
+    ebookDeliveryStatus?: 'pending' | 'ready' | 'delivered';
+    storageBucket?: string;
+    storagePath?: string;
+    fileName?: string;
+    mimeType?: string;
+    fileSizeBytes?: number;
+    deletionRequestId?: string;
+    deletionStatus?: 'pending' | 'in_review' | 'completed' | 'rejected';
+    fromDate?: string | null;
+    toDate?: string | null;
+    counterKey?: 'online_visitors' | 'purchased_today';
+    currentValue?: number;
+    baselineValue?: number;
+    updateIntervalSeconds?: number;
+    timezone?: string;
   };
   try {
     body = await req.json();
@@ -172,10 +213,20 @@ Deno.serve(async (req: Request) => {
       if (batch.length < perPage) break;
     }
 
-    const [{ data: profileRows }, { data: orderRows }] = await Promise.all([
+    const [{ data: profileRows }, { data: orderRows }, { data: adminRows }] = await Promise.all([
       serviceClient.from('customer_profiles').select('*'),
       serviceClient.from('orders').select('customer_id, payment_status').limit(5000),
+      serviceClient.from('admin_users').select('user_id, email, active'),
     ]);
+
+    const adminUserIds = new Set<string>();
+    const adminEmails = new Set<string>();
+    for (const a of adminRows || []) {
+      if (a && a.active !== false) {
+        if (typeof a.user_id === 'string' && a.user_id) adminUserIds.add(a.user_id);
+        if (typeof a.email === 'string' && a.email) adminEmails.add(a.email.toLowerCase());
+      }
+    }
 
     const profileMap = new Map<
       string,
@@ -216,6 +267,8 @@ Deno.serve(async (req: Request) => {
           profile?.status ||
           (u.email_confirmed_at || u.confirmed_at ? 'active' : 'pending_confirmation');
         const realLastLogin = profile?.last_login_at || u.last_sign_in_at || null;
+        const isAdminAccount =
+          adminUserIds.has(u.id) || (email ? adminEmails.has(email.toLowerCase()) : false);
         return {
           userId: u.id,
           email,
@@ -226,6 +279,7 @@ Deno.serve(async (req: Request) => {
           loginCount: typeof profile?.login_count === 'number' ? profile.login_count : realLastLogin ? 1 : 0,
           ordersCount: counts.total,
           paidOrdersCount: counts.paid,
+          isAdminAccount,
         };
       })
       .sort((a, b) => new Date(b.registeredAt).getTime() - new Date(a.registeredAt).getTime());
@@ -928,6 +982,513 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: `Failed to delete message: ${delErr.message}` }, 500, {}, req);
     }
     return jsonResponse({ ok: true, deletedId: messageId }, 200, {}, req);
+  }
+
+  // Data Management: Delete non-admin customer account cleanly (NEVER delete verified admins)
+  if (action === 'delete_customer') {
+    const targetUserId = typeof body.userId === 'string' ? body.userId.trim() : '';
+    if (!UUID_RE.test(targetUserId)) {
+      return jsonResponse({ error: 'Valid customer userId is required.' }, 400, {}, req);
+    }
+    if (targetUserId === adminAuth.user.id) {
+      return jsonResponse({ error: 'You cannot delete your own active administrator account.' }, 403, {}, req);
+    }
+
+    const { data: userLookup, error: lookupErr } = await serviceClient.auth.admin.getUserById(targetUserId);
+    if (lookupErr || !userLookup?.user) {
+      return jsonResponse({ error: 'Customer account not found.' }, 404, {}, req);
+    }
+    const targetEmail = (userLookup.user.email || '').trim().toLowerCase();
+
+    const { data: adminRows } = await serviceClient.from('admin_users').select('*');
+    const isProtectedAdmin = (adminRows || []).some((row) => {
+      const r = row as Record<string, unknown>;
+      const uidMatch = typeof r.user_id === 'string' && r.user_id === targetUserId;
+      const emailMatch =
+        typeof r.email === 'string' && targetEmail && r.email.trim().toLowerCase() === targetEmail;
+      return (uidMatch || emailMatch) && r.active !== false;
+    });
+
+    if (isProtectedAdmin) {
+      return jsonResponse(
+        { error: 'Protected verified administrator accounts cannot be deleted.' },
+        403,
+        {},
+        req,
+      );
+    }
+
+    const { error: delErr } = await serviceClient.auth.admin.deleteUser(targetUserId);
+    if (delErr) {
+      return jsonResponse({ error: `Failed to delete customer account: ${delErr.message}` }, 500, {}, req);
+    }
+    return jsonResponse({ ok: true, deletedUserId: targetUserId }, 200, {}, req);
+  }
+
+  // Data Management: Soft-archive / restore orders cleanly without losing audit history
+  if (action === 'archive_order' || action === 'unarchive_order') {
+    const orderId = typeof body.orderId === 'string' ? body.orderId.trim() : '';
+    if (!orderId) {
+      return jsonResponse({ error: 'orderId is required.' }, 400, {}, req);
+    }
+    const isArchive = action === 'archive_order';
+    const reason =
+      typeof body.archiveReason === 'string' && body.archiveReason.trim()
+        ? body.archiveReason.trim().slice(0, 300)
+        : null;
+
+    const { data: updated, error: updErr } = await serviceClient
+      .from('orders')
+      .update({
+        archived_at: isArchive ? new Date().toISOString() : null,
+        archived_by: isArchive ? adminActor : null,
+        archive_reason: isArchive ? reason : null,
+      })
+      .eq('id', orderId)
+      .select('*')
+      .maybeSingle();
+
+    if (updErr || !updated) {
+      return jsonResponse(
+        { error: updErr ? `Failed to update order archive state: ${updErr.message}` : 'Order not found.' },
+        updErr ? 500 : 404,
+        {},
+        req,
+      );
+    }
+
+    await serviceClient.from('order_audit_logs').insert({
+      order_id: orderId,
+      actor_type: 'admin',
+      actor_id: adminActor,
+      action: isArchive ? 'admin_archived_order' : 'admin_unarchived_order',
+      previous_status: updated.payment_status,
+      new_status: updated.payment_status,
+      details: { archived: isArchive, reason },
+    });
+
+    return jsonResponse({ ok: true, order: updated }, 200, {}, req);
+  }
+
+  // Data Management: Delete only unpaid/test/rejected orders (protect verified financial Paid orders)
+  if (action === 'delete_test_order') {
+    const orderId = typeof body.orderId === 'string' ? body.orderId.trim() : '';
+    if (!orderId) {
+      return jsonResponse({ error: 'orderId is required.' }, 400, {}, req);
+    }
+
+    const { data: order, error: fetchErr } = await serviceClient
+      .from('orders')
+      .select('id, payment_status')
+      .eq('id', orderId)
+      .maybeSingle();
+
+    if (fetchErr || !order) {
+      return jsonResponse({ error: 'Order not found.' }, 404, {}, req);
+    }
+
+    if (order.payment_status === 'paid' || order.payment_status === 'refunded') {
+      return jsonResponse(
+        {
+          error:
+            'Paid or refunded financial orders cannot be permanently deleted. Use Archive instead to preserve accounting & customer library integrity.',
+        },
+        409,
+        {},
+        req,
+      );
+    }
+
+    const { error: delErr } = await serviceClient.from('orders').delete().eq('id', orderId);
+    if (delErr) {
+      return jsonResponse({ error: `Failed to delete test order: ${delErr.message}` }, 500, {}, req);
+    }
+    return jsonResponse({ ok: true, deletedOrderId: orderId }, 200, {}, req);
+  }
+
+  // Data Management: Delete individual support request
+  if (action === 'delete_support_request') {
+    const requestId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
+    if (!UUID_RE.test(requestId)) {
+      return jsonResponse({ error: 'Valid support requestId is required.' }, 400, {}, req);
+    }
+    const { error: delErr } = await serviceClient.from('support_requests').delete().eq('id', requestId);
+    if (delErr) {
+      return jsonResponse({ error: `Failed to delete support request: ${delErr.message}` }, 500, {}, req);
+    }
+    return jsonResponse({ ok: true, deletedId: requestId }, 200, {}, req);
+  }
+
+  // 1:1 Personal Consultancy Admin APIs
+  if (action === 'list_consultancy') {
+    const [{ data: enquiries, error: enqErr }, { data: bookings, error: bookErr }] = await Promise.all([
+      serviceClient
+        .from('consultancy_enquiries')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(500),
+      serviceClient
+        .from('consultancy_bookings')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(500),
+    ]);
+
+    if (enqErr || bookErr) {
+      return jsonResponse(
+        { error: enqErr?.message || bookErr?.message || 'Failed to load consultancy records.' },
+        500,
+        {},
+        req,
+      );
+    }
+    return jsonResponse({ ok: true, enquiries: enquiries || [], bookings: bookings || [] }, 200, {}, req);
+  }
+
+  if (action === 'update_consultancy_enquiry') {
+    const enquiryId = typeof body.enquiryId === 'string' ? body.enquiryId.trim() : '';
+    if (!UUID_RE.test(enquiryId)) {
+      return jsonResponse({ error: 'Valid enquiryId is required.' }, 400, {}, req);
+    }
+    const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (body.enquiryStatus && ['open', 'reviewed', 'scheduled', 'archived'].includes(body.enquiryStatus)) {
+      patch.status = body.enquiryStatus;
+    }
+    if (body.adminNotes !== undefined) {
+      patch.admin_notes =
+        typeof body.adminNotes === 'string' && body.adminNotes.trim()
+          ? body.adminNotes.trim().slice(0, 2000)
+          : null;
+    }
+    const { data, error } = await serviceClient
+      .from('consultancy_enquiries')
+      .update(patch)
+      .eq('id', enquiryId)
+      .select('*')
+      .single();
+    if (error) {
+      return jsonResponse({ error: `Failed to update consultancy enquiry: ${error.message}` }, 500, {}, req);
+    }
+    return jsonResponse({ ok: true, enquiry: data }, 200, {}, req);
+  }
+
+  if (action === 'update_consultancy_booking') {
+    const bookingId = typeof body.bookingId === 'string' ? body.bookingId.trim() : '';
+    if (!UUID_RE.test(bookingId)) {
+      return jsonResponse({ error: 'Valid bookingId is required.' }, 400, {}, req);
+    }
+    const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (body.paymentStatus && ['pending', 'paid', 'cancelled'].includes(body.paymentStatus)) {
+      patch.payment_status = body.paymentStatus;
+    }
+    if (body.paymentReference !== undefined) {
+      patch.payment_reference =
+        typeof body.paymentReference === 'string' && body.paymentReference.trim()
+          ? body.paymentReference.trim().slice(0, 120)
+          : null;
+    }
+    if (body.sessionStatus && ['pending', 'confirmed', 'completed', 'cancelled'].includes(body.sessionStatus)) {
+      patch.session_status = body.sessionStatus;
+    }
+    if (body.sessionInstructions !== undefined) {
+      patch.session_instructions =
+        typeof body.sessionInstructions === 'string' && body.sessionInstructions.trim()
+          ? body.sessionInstructions.trim().slice(0, 2000)
+          : null;
+    }
+    if (body.ebookDeliveryStatus && ['pending', 'ready', 'delivered'].includes(body.ebookDeliveryStatus)) {
+      patch.ebook_delivery_status = body.ebookDeliveryStatus;
+    }
+
+    const { data, error } = await serviceClient
+      .from('consultancy_bookings')
+      .update(patch)
+      .eq('id', bookingId)
+      .select('*')
+      .single();
+    if (error) {
+      return jsonResponse({ error: `Failed to update consultancy booking: ${error.message}` }, 500, {}, req);
+    }
+    return jsonResponse({ ok: true, booking: data }, 200, {}, req);
+  }
+
+  if (action === 'attach_consultancy_ebook') {
+    const bookingId = typeof body.bookingId === 'string' ? body.bookingId.trim() : '';
+    const storagePath = typeof body.storagePath === 'string' ? body.storagePath.trim() : '';
+    const storageBucket =
+      typeof body.storageBucket === 'string' && body.storageBucket.trim()
+        ? body.storageBucket.trim()
+        : DELIVERABLES_BUCKET;
+
+    if (!UUID_RE.test(bookingId)) {
+      return jsonResponse({ error: 'Valid bookingId is required.' }, 400, {}, req);
+    }
+    if (storageBucket !== DELIVERABLES_BUCKET || !isSafeConsultancyPath(storagePath)) {
+      return jsonResponse({ error: 'Invalid private consultancy storage path.' }, 400, {}, req);
+    }
+
+    const fileName =
+      typeof body.fileName === 'string' && body.fileName.trim()
+        ? body.fileName.trim().slice(0, 200)
+        : 'Personalized-Ebook.pdf';
+    const mimeType =
+      typeof body.mimeType === 'string' && body.mimeType.trim()
+        ? body.mimeType.trim().slice(0, 120)
+        : 'application/pdf';
+    const fileSizeBytes = Number.isFinite(Number(body.fileSizeBytes))
+      ? Math.max(0, Math.round(Number(body.fileSizeBytes)))
+      : null;
+
+    const { data, error } = await serviceClient
+      .from('consultancy_bookings')
+      .update({
+        ebook_storage_bucket: storageBucket,
+        ebook_storage_path: storagePath,
+        ebook_file_name: fileName,
+        ebook_mime_type: mimeType,
+        ebook_file_size_bytes: fileSizeBytes,
+        ebook_delivery_status: 'ready',
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', bookingId)
+      .select('*')
+      .single();
+
+    if (error) {
+      return jsonResponse({ error: `Failed to attach personalized ebook: ${error.message}` }, 500, {}, req);
+    }
+    return jsonResponse({ ok: true, booking: data }, 200, {}, req);
+  }
+
+  // Compliance: Data Deletion Requests Admin Management
+  if (action === 'list_deletion_requests') {
+    const { data, error } = await serviceClient
+      .from('data_deletion_requests')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(500);
+    if (error) {
+      return jsonResponse({ error: `Failed to fetch deletion requests: ${error.message}` }, 500, {}, req);
+    }
+    return jsonResponse({ ok: true, requests: data || [] }, 200, {}, req);
+  }
+
+  if (action === 'update_deletion_request') {
+    const requestId = typeof body.deletionRequestId === 'string' ? body.deletionRequestId.trim() : '';
+    const nextStatus = body.deletionStatus;
+    if (!UUID_RE.test(requestId) || !nextStatus || !['pending', 'in_review', 'completed', 'rejected'].includes(nextStatus)) {
+      return jsonResponse({ error: 'Valid deletionRequestId and deletionStatus are required.' }, 400, {}, req);
+    }
+    const adminNote =
+      typeof body.adminNote === 'string' && body.adminNote.trim()
+        ? body.adminNote.trim().slice(0, 1000)
+        : null;
+    const { data, error } = await serviceClient
+      .from('data_deletion_requests')
+      .update({
+        status: nextStatus,
+        admin_note: adminNote,
+        processed_at: nextStatus === 'completed' || nextStatus === 'rejected' ? new Date().toISOString() : null,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', requestId)
+      .select('*')
+      .single();
+    if (error) {
+      return jsonResponse({ error: `Failed to update deletion request: ${error.message}` }, 500, {}, req);
+    }
+    return jsonResponse({ ok: true, request: data }, 200, {}, req);
+  }
+
+  // Real Website Analytics Aggregation (Strictly separated from simulated promotional counters)
+  if (action === 'get_analytics') {
+    const now = new Date();
+    const fromIso =
+      typeof body.fromDate === 'string' && body.fromDate.trim()
+        ? new Date(`${body.fromDate.trim()}T00:00:00.000Z`).toISOString()
+        : new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const toIso =
+      typeof body.toDate === 'string' && body.toDate.trim()
+        ? new Date(`${body.toDate.trim()}T23:59:59.999Z`).toISOString()
+        : now.toISOString();
+
+    const thirtyDaysAgoIso = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const sevenDaysAgoIso = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const oneDayAgoIso = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+
+    const [{ data: rangeEvents, error: evErr }, { data: recentEvents }, { data: rangeOrders }] =
+      await Promise.all([
+        serviceClient
+          .from('analytics_events')
+          .select('session_hash, event_type, product_id, created_at')
+          .gte('created_at', fromIso)
+          .lte('created_at', toIso)
+          .limit(20000),
+        serviceClient
+          .from('analytics_events')
+          .select('session_hash, event_type, created_at')
+          .gte('created_at', thirtyDaysAgoIso)
+          .limit(20000),
+        serviceClient
+          .from('orders')
+          .select('id, product_id, payment_status, final_amount, created_at, archived_at')
+          .gte('created_at', fromIso)
+          .lte('created_at', toIso)
+          .limit(5000),
+      ]);
+
+    if (evErr) {
+      return jsonResponse({ error: `Failed to compute analytics: ${evErr.message}` }, 500, {}, req);
+    }
+
+    const events = rangeEvents || [];
+    const allSessions = new Set<string>();
+    const productStats = new Map<string, { views: number; addToCart: number; paidOrders: number; revenueInr: number }>();
+
+    let pageViews = 0;
+    let productViews = 0;
+    let addToCartCount = 0;
+    let checkoutInitiatedCount = 0;
+
+    for (const ev of events) {
+      if (ev.session_hash) allSessions.add(ev.session_hash);
+      if (ev.event_type === 'page_view') pageViews += 1;
+      if (ev.event_type === 'product_view') {
+        productViews += 1;
+        if (ev.product_id) {
+          const cur = productStats.get(ev.product_id) || { views: 0, addToCart: 0, paidOrders: 0, revenueInr: 0 };
+          cur.views += 1;
+          productStats.set(ev.product_id, cur);
+        }
+      }
+      if (ev.event_type === 'add_to_cart') {
+        addToCartCount += 1;
+        if (ev.product_id) {
+          const cur = productStats.get(ev.product_id) || { views: 0, addToCart: 0, paidOrders: 0, revenueInr: 0 };
+          cur.addToCart += 1;
+          productStats.set(ev.product_id, cur);
+        }
+      }
+      if (ev.event_type === 'checkout_initiated') checkoutInitiatedCount += 1;
+    }
+
+    const dailySessions = new Set<string>();
+    const weeklySessions = new Set<string>();
+    const monthlySessions = new Set<string>();
+    for (const ev of recentEvents || []) {
+      if (!ev.session_hash) continue;
+      monthlySessions.add(ev.session_hash);
+      if (ev.created_at >= sevenDaysAgoIso) weeklySessions.add(ev.session_hash);
+      if (ev.created_at >= oneDayAgoIso) dailySessions.add(ev.session_hash);
+    }
+
+    let paidPurchasesCount = 0;
+    let paidRevenueInr = 0;
+    for (const ord of rangeOrders || []) {
+      if (ord.payment_status === 'paid' && !ord.archived_at) {
+        paidPurchasesCount += 1;
+        paidRevenueInr += Number(ord.final_amount || 0);
+        if (ord.product_id) {
+          const cur = productStats.get(ord.product_id) || { views: 0, addToCart: 0, paidOrders: 0, revenueInr: 0 };
+          cur.paidOrders += 1;
+          cur.revenueInr += Number(ord.final_amount || 0);
+          productStats.set(ord.product_id, cur);
+        }
+      }
+    }
+
+    const uniqueVisitors = allSessions.size;
+    const conversionRatePercent =
+      uniqueVisitors > 0
+        ? Math.round((paidPurchasesCount / uniqueVisitors) * 10000) / 100
+        : 0;
+
+    const mostViewedProducts = Array.from(productStats.entries())
+      .map(([productId, s]) => ({ productId, ...s }))
+      .sort((a, b) => b.views - a.views || b.paidOrders - a.paidOrders)
+      .slice(0, 12);
+
+    return jsonResponse(
+      {
+        ok: true,
+        analytics: {
+          fromDate: fromIso,
+          toDate: toIso,
+          totalPageViews: pageViews,
+          uniqueVisitors,
+          dailyVisitors: dailySessions.size,
+          weeklyVisitors: weeklySessions.size,
+          monthlyVisitors: monthlySessions.size,
+          productViews,
+          addToCartCount,
+          checkoutInitiatedCount,
+          paidPurchasesCount,
+          paidRevenueInr,
+          conversionRatePercent,
+          mostViewedProducts,
+        },
+      },
+      200,
+      {},
+      req,
+    );
+  }
+
+  // Admin Live Counters Sync RPC wrapper
+  if (action === 'sync_live_counters') {
+    const key = body.counterKey;
+    if (key !== 'online_visitors' && key !== 'purchased_today') {
+      return jsonResponse({ error: 'Valid counterKey ("online_visitors" | "purchased_today") is required.' }, 400, {}, req);
+    }
+    const rawMin = typeof body.minValue === 'number' && Number.isFinite(body.minValue)
+      ? Math.round(body.minValue)
+      : null;
+    const rawMax = typeof body.maxValue === 'number' && Number.isFinite(body.maxValue)
+      ? Math.round(body.maxValue)
+      : null;
+    const rawMode =
+      typeof body.movementMode === 'string' &&
+      ['static', 'increasing', 'decreasing', 'both'].includes(body.movementMode.trim())
+        ? body.movementMode.trim()
+        : null;
+
+    let { data, error } = await serviceClient.rpc('aurax_admin_configure_counter', {
+      p_counter_key: key,
+      p_current_value: typeof body.currentValue === 'number' ? Math.round(body.currentValue) : null,
+      p_baseline_value: typeof body.baselineValue === 'number' ? Math.round(body.baselineValue) : null,
+      p_update_interval_seconds:
+        typeof body.updateIntervalSeconds === 'number' ? Math.round(body.updateIntervalSeconds) : null,
+      p_enabled: typeof body.enabled === 'boolean' ? body.enabled : null,
+      p_timezone: typeof body.timezone === 'string' && body.timezone.trim() ? body.timezone.trim() : null,
+      p_min_value: rawMin,
+      p_max_value: rawMax,
+      p_movement_mode: rawMode,
+    });
+
+    // Graceful fallback if remote DB hasn't applied 20261209000001 yet
+    if (error && (error.code === 'PGRST202' || String(error.message || '').includes('aurax_admin_configure_counter'))) {
+      const legacyRes = await serviceClient.rpc('aurax_admin_configure_counter', {
+        p_counter_key: key,
+        p_current_value: typeof body.currentValue === 'number' ? Math.round(body.currentValue) : null,
+        p_baseline_value: typeof body.baselineValue === 'number' ? Math.round(body.baselineValue) : null,
+        p_update_interval_seconds:
+          typeof body.updateIntervalSeconds === 'number' ? Math.round(body.updateIntervalSeconds) : null,
+        p_enabled: typeof body.enabled === 'boolean' ? body.enabled : null,
+        p_timezone: typeof body.timezone === 'string' && body.timezone.trim() ? body.timezone.trim() : null,
+      });
+      data = legacyRes.data;
+      error = legacyRes.error;
+    }
+
+    if (error || !data?.ok) {
+      return jsonResponse(
+        { error: error?.message || (data as { error?: string })?.error || 'Failed to update counter configuration.' },
+        500,
+        {},
+        req,
+      );
+    }
+    return jsonResponse({ ok: true, counter: (data as { counter?: unknown }).counter }, 200, {}, req);
   }
 
   if (action !== 'confirm' && action !== 'reject') {

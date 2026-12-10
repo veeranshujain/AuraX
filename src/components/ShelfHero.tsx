@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowLeft, ArrowRight, Eye } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowRight, Compass, Eye, Pause, Play, X } from 'lucide-react';
 import {
   CATEGORY_DEFINITIONS,
   Category,
@@ -10,6 +10,11 @@ import {
   sortProductsByCategorySequence,
 } from '../data/products';
 import { ProductTextures, getMaterialTextures } from '../utils/textures';
+import {
+  PROCEDURAL_SPINE_AR,
+  STANDARD_SHELF_BOOK_AR,
+  getShelfBookDimensions,
+} from '../utils/coverAspect';
 import { EditableWrapper, EditTarget } from './EditableOverlay';
 
 interface ShelfHeroProps {
@@ -28,8 +33,8 @@ interface ShelfHeroProps {
 }
 
 const PLANK_COUNT = 25;
-const SPINE_AR = 142 / 840;
-const COVER_AR = 474 / 900;
+const SPINE_AR = PROCEDURAL_SPINE_AR;
+const COVER_AR = STANDARD_SHELF_BOOK_AR;
 
 function lerp(a: number, b: number, t: number) {
   return a + (b - a) * t;
@@ -233,6 +238,17 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
   const cursorSuspendedRef = useRef(cursorSuspended);
   cursorSuspendedRef.current = cursorSuspended;
 
+  // Tour Mode state (preserved 3D shelf — auto-rotates catalog, pauses on hover/tap)
+  const [tourActive, setTourActive] = useState(false);
+  const [tourPaused, setTourPaused] = useState(false);
+  const [tourHoverPaused, setTourHoverPaused] = useState(false);
+  const tourStateRef = useRef({ active: false, paused: false, hoverPaused: false });
+  tourStateRef.current = {
+    active: tourActive,
+    paused: tourPaused,
+    hoverPaused: tourHoverPaused,
+  };
+
   const initialSlot = count + initialIdx;
 
   // Mutable animation state inside rAF
@@ -260,7 +276,11 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
     d: 185,
     gap: 10,
     reducedMotion: false,
+    lastFrameMs: 0,
   });
+
+  // Tour rotation velocity in catalog slots/sec (exported logic mirrors ShelfHero constant cleanly)
+  const TOUR_SPEED_SLOTS_PER_SEC = 1.55;
 
   if (animRef.current.hoverAmts.length < total) {
     animRef.current.hoverAmts = new Float32Array(total + 16);
@@ -392,9 +412,10 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
       const st = animRef.current;
       const mobile = window.innerWidth < 768;
       const probeH = probeRef.current?.getBoundingClientRect().height || 340;
-      st.H = probeH;
-      st.ws = Math.round(probeH * SPINE_AR);
-      st.d = Math.round(probeH * COVER_AR);
+      const uniformDims = getShelfBookDimensions(probeH);
+      st.H = uniformDims.bookH;
+      st.ws = uniformDims.spineW;
+      st.d = uniformDims.bookW;
       st.gap = Math.max(8, Math.round(st.ws * 0.22));
 
       const pitch = st.ws + st.gap;
@@ -504,18 +525,36 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
 
     window.addEventListener('keydown', onKeyDown);
 
-    const frame = () => {
+    const frame = (now: number) => {
       const st = animRef.current;
       const mobile = window.innerWidth < 768;
       const n = countRef.current;
       const tot = totalRef.current;
+      const dt =
+        st.lastFrameMs > 0 ? clamp((now - st.lastFrameMs) / 1000, 0.001, 0.05) : 0.016;
+      st.lastFrameMs = now;
+
+      const tState = tourStateRef.current;
+      const tourShouldRotate =
+        tState.active &&
+        !tState.paused &&
+        !tState.hoverPaused &&
+        !cursorSuspendedRef.current &&
+        !st.dragging;
+
+      if (tourShouldRotate) {
+        st.jumpingToCategory = null;
+        st.userScrolled = true;
+        st.targetS += dt * TOUR_SPEED_SLOTS_PER_SEC;
+      }
 
       if (!st.dragging) {
         const diff = st.targetS - st.s;
-        if (st.reducedMotion) {
+        if (st.reducedMotion && !tourShouldRotate) {
           st.s = st.targetS;
         } else {
-          st.s += diff * 0.11;
+          const followFactor = tourShouldRotate ? 1 - Math.exp(-8.5 * dt) : 0.11;
+          st.s += diff * followFactor;
           if (Math.abs(diff) < 0.0008) st.s = st.targetS;
         }
       }
@@ -726,7 +765,62 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
     return () => shelfEl.removeEventListener('wheel', onWheel);
   }, []);
 
-  const activateSlot = (slotIndex: number, isCover: boolean) => {
+  const startTour = () => {
+    const st = animRef.current;
+    st.jumpingToCategory = null;
+    st.userScrolled = true;
+    st.hoverSlot = -1;
+    st.targetS = st.s + 0.52;
+    tourStateRef.current = { active: true, paused: false, hoverPaused: false };
+    setTourPaused(false);
+    setTourHoverPaused(false);
+    setTourActive(true);
+  };
+
+  const pauseTour = () => {
+    tourStateRef.current.paused = true;
+    animRef.current.targetS = Math.round(animRef.current.s);
+    setTourPaused(true);
+  };
+
+  const resumeTour = () => {
+    const st = animRef.current;
+    st.jumpingToCategory = null;
+    st.userScrolled = true;
+    st.targetS = st.s + 0.42;
+    tourStateRef.current.paused = false;
+    tourStateRef.current.hoverPaused = false;
+    setTourHoverPaused(false);
+    setTourPaused(false);
+  };
+
+  const exitTour = () => {
+    tourStateRef.current = { active: false, paused: false, hoverPaused: false };
+    animRef.current.targetS = Math.round(animRef.current.s);
+    setTourActive(false);
+    setTourPaused(false);
+    setTourHoverPaused(false);
+  };
+
+  const pauseTourOnHover = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (tourStateRef.current.active && !tourStateRef.current.paused && e.pointerType === 'mouse') {
+      tourStateRef.current.hoverPaused = true;
+      animRef.current.targetS = animRef.current.s;
+      setTourHoverPaused(true);
+    }
+  };
+
+  const resumeTourAfterHover = (e: React.PointerEvent<HTMLDivElement>, slotIndex: number) => {
+    if (e.pointerType !== 'mouse') return;
+    const nextEl = (e.relatedTarget as HTMLElement | null)?.closest?.('[data-slot]') as HTMLElement | null;
+    if (nextEl && Number(nextEl.dataset.slot) === slotIndex) return;
+    if (tourStateRef.current.hoverPaused) {
+      tourStateRef.current.hoverPaused = false;
+      setTourHoverPaused(false);
+    }
+  };
+
+  const activateSlot = (slotIndex: number, isCover: boolean, pointerType?: string) => {
     const st = animRef.current;
     const tot = totalRef.current;
     const n = countRef.current;
@@ -735,7 +829,21 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
     while (u > tot / 2) u -= tot;
     while (u < -tot / 2) u += tot;
 
+    // On mobile/touch during active Tour Mode: first tap on a product pauses the tour for inspection
+    if (tourStateRef.current.active && !tourStateRef.current.paused && pointerType !== 'mouse') {
+      tourStateRef.current.paused = true;
+      setTourPaused(true);
+      st.jumpingToCategory = null;
+      st.userScrolled = true;
+      st.targetS = u !== 0 ? currentCenter + u : Math.round(st.s);
+      return;
+    }
+
     if (isCover || u === 0) {
+      if (tourStateRef.current.active) {
+        tourStateRef.current.paused = true;
+        setTourPaused(true);
+      }
       const cv = cvElsRef.current[slotIndex];
       const p = productsRef.current[slotIndex % n];
       if (p) {
@@ -755,6 +863,7 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
     const hitEl = (e.target as HTMLElement | null)?.closest('[data-slot]') as HTMLElement | null;
     const downSlot = hitEl ? Number(hitEl.dataset.slot) : -1;
     const downIsCover = hitEl?.dataset.face === 'cv';
+    const downPointerType = e.pointerType;
 
     st.dragging = true;
     st.moved = false;
@@ -773,6 +882,10 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
         st.moved = true;
       }
       if (st.moved) {
+        if (tourStateRef.current.active && !tourStateRef.current.paused) {
+          tourStateRef.current.paused = true;
+          setTourPaused(true);
+        }
         st.jumpingToCategory = null;
         st.userScrolled = true;
         const pxPerTape = st.ws + st.gap;
@@ -792,7 +905,7 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
         st.targetS = Math.round(st.s);
         st.moved = false;
       } else if (downSlot >= 0) {
-        activateSlot(downSlot, downIsCover);
+        activateSlot(downSlot, downIsCover, downPointerType);
       }
     };
 
@@ -817,14 +930,21 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
     animRef.current.hoverSlot = -1;
     animRef.current.txTarget = 0;
     animRef.current.tyTarget = 0;
+    tourStateRef.current.hoverPaused = false;
+    setTourHoverPaused(false);
   };
 
   const handlePlayClick = () => {
     const st = animRef.current;
+    if (tourStateRef.current.active) {
+      tourStateRef.current.paused = true;
+      setTourPaused(true);
+    }
     const centerSlot = ((Math.round(st.targetS) % total) + total) % total;
     const cv = cvElsRef.current[centerSlot];
     const p = orderedProducts[centerSlot % count];
     if (p) {
+      st.targetS = Math.round(st.targetS);
       onInspect(p.id, cv ? cv.getBoundingClientRect() : null);
     }
   };
@@ -839,6 +959,16 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
       onPointerLeave={handleHeroPointerLeave}
     >
       <div className="studio-light" aria-hidden="true" />
+      <div className="studio-sweep" aria-hidden="true" />
+      <div className="shelf-spotlight" aria-hidden="true" />
+      <div className="shelf-ambient-motes" aria-hidden="true">
+        <span className="shelf-mote m1" />
+        <span className="shelf-mote m2" />
+        <span className="shelf-mote m3" />
+        <span className="shelf-mote m4" />
+        <span className="shelf-mote m5" />
+        <span className="shelf-mote m6" />
+      </div>
       <div ref={probeRef} className="probe" aria-hidden="true" />
 
       {/* Live Announcement Banner */}
@@ -910,6 +1040,13 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
         ref={shelfRef}
         className="shelf"
         onPointerDown={handleShelfPointerDown}
+        onPointerLeave={() => {
+          animRef.current.hoverSlot = -1;
+          if (tourStateRef.current.hoverPaused) {
+            tourStateRef.current.hoverPaused = false;
+            setTourHoverPaused(false);
+          }
+        }}
       >
         <div ref={stageRef} className="stage">
           {/* Curved Architectural Shelf Plinth */}
@@ -952,6 +1089,7 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
             if (!p) return null;
             const tex = textures[p.id];
             const coverSrc = p.coverImageUrl || tex?.coverUrl;
+            const spineSrc = p.spineImageUrl || tex?.spineUrl;
             return (
               <div
                 key={`rf-${slotIndex}`}
@@ -965,7 +1103,10 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
                   <div
                     className="refl-img"
                     style={{
-                      backgroundImage: tex?.spineUrl ? `url("${tex.spineUrl}")` : undefined,
+                      backgroundColor: p.spineImageUrl ? p.coverBgColor || '#171614' : undefined,
+                      backgroundImage: spineSrc ? `url("${spineSrc}")` : undefined,
+                      backgroundSize: p.spineImageUrl ? 'contain' : '100% 100%',
+                      backgroundPosition: 'center',
                     }}
                   />
                 </div>
@@ -973,9 +1114,10 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
                   <div
                     className="refl-img"
                     style={{
-                      backgroundColor: p.coverBgColor || undefined,
+                      backgroundColor: p.coverBgColor || (p.coverImageUrl ? '#141414' : undefined),
                       backgroundImage: coverSrc ? `url("${coverSrc}")` : undefined,
                       backgroundSize: p.coverImageUrl ? 'contain' : '100% 100%',
+                      backgroundPosition: 'center',
                     }}
                   />
                 </div>
@@ -989,6 +1131,7 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
             if (!p) return null;
             const tex = textures[p.id];
             const coverSrc = p.coverImageUrl || tex?.coverUrl;
+            const spineSrc = p.spineImageUrl || tex?.spineUrl;
             return (
               <div
                 key={slotIndex}
@@ -1005,15 +1148,20 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
                   data-face="sp"
                   className="face sp"
                   style={{
-                    backgroundImage: tex?.spineUrl ? `url("${tex.spineUrl}")` : undefined,
+                    backgroundColor: p.spineImageUrl ? p.coverBgColor || '#171614' : undefined,
+                    backgroundImage: spineSrc ? `url("${spineSrc}")` : undefined,
+                    backgroundSize: p.spineImageUrl ? 'contain' : '100% 100%',
+                    backgroundPosition: 'center',
                   }}
-                  onPointerEnter={() => {
+                  onPointerEnter={(e) => {
                     animRef.current.hoverSlot = slotIndex;
+                    pauseTourOnHover(e);
                   }}
-                  onPointerLeave={() => {
+                  onPointerLeave={(e) => {
                     if (animRef.current.hoverSlot === slotIndex) {
                       animRef.current.hoverSlot = -1;
                     }
+                    resumeTourAfterHover(e, slotIndex);
                   }}
                 />
                 <div
@@ -1024,10 +1172,16 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
                   data-face="cv"
                   className="face cv"
                   style={{
-                    backgroundColor: p.coverBgColor || undefined,
+                    backgroundColor: p.coverBgColor || (p.coverImageUrl ? '#141414' : undefined),
                     backgroundImage: coverSrc ? `url("${coverSrc}")` : undefined,
                     backgroundSize: p.coverImageUrl ? 'contain' : '100% 100%',
                     backgroundPosition: 'center',
+                  }}
+                  onPointerEnter={(e) => {
+                    pauseTourOnHover(e);
+                  }}
+                  onPointerLeave={(e) => {
+                    resumeTourAfterHover(e, slotIndex);
                   }}
                 >
                   <div className="cv-sheen" aria-hidden="true" />
@@ -1099,8 +1253,68 @@ export const ShelfHero: React.FC<ShelfHeroProps> = ({
         <div ref={capMetaRef} className="cap-line cap-price" />
       </div>
 
-      {/* Hero Bottom Bar */}
+      {/* Hero Bottom Bar — Tour Mode + Explore Full Store */}
       <div className="hero-foot">
+        {!tourActive ? (
+          <button
+            type="button"
+            className="box lbl"
+            onClick={startTour}
+            aria-label="Start 3D Bookshelf Tour Mode"
+          >
+            <Compass className="w-3.5 h-3.5 mr-1.5 text-[var(--cobalt)]" />
+            <span>Tour Mode</span>
+          </button>
+        ) : (
+          <div
+            role="region"
+            aria-label="Tour Mode Controls"
+            className="flex flex-wrap items-center gap-1.5 bg-[var(--sheet)]/95 border border-[var(--rule)] px-2.5 py-1.5 backdrop-blur-sm"
+          >
+            <span className="lbl text-[9px] text-[var(--cobalt)] pr-1">
+              {tourPaused
+                ? 'Tour Paused'
+                : tourHoverPaused
+                  ? 'Paused on Hover'
+                  : 'Tour Active'}
+            </span>
+            {tourPaused ? (
+              <button
+                type="button"
+                onClick={resumeTour}
+                className="h-6 px-2.5 bg-[var(--cobalt)] text-white border-0 lbl text-[9px] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Play className="w-2.5 h-2.5" />
+                <span>Resume</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={pauseTour}
+                className="h-6 px-2.5 bg-[var(--paper)] text-[var(--ink)] border border-[var(--rule-soft)] lbl text-[9px] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Pause className="w-2.5 h-2.5" />
+                <span>Pause</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handlePlayClick}
+              className="h-6 px-2.5 bg-transparent text-[var(--ink)] border border-[var(--rule-soft)] lbl text-[9px] cursor-pointer hover:border-[var(--ink)]"
+            >
+              Inspect
+            </button>
+            <button
+              type="button"
+              onClick={exitTour}
+              className="h-6 px-2 bg-transparent text-[var(--vermilion)] border border-[var(--vermilion)]/40 lbl text-[9px] inline-flex items-center gap-1 cursor-pointer hover:bg-[var(--vermilion)] hover:text-white"
+            >
+              <X className="w-2.5 h-2.5" />
+              <span>Exit Tour</span>
+            </button>
+          </div>
+        )}
+
         <button
           type="button"
           className="explore-btn lbl ml-auto"

@@ -276,3 +276,27 @@ export async function buildSupportRateLimitBuckets(input: {
 
   return buckets;
 }
+
+export const SAFE_CONSULTANCY_PATH_RE =
+  /^consultancy\/[0-9a-f-]{36}\/[a-zA-Z0-9._-]{1,180}$/;
+
+export function isSafeConsultancyPath(path: unknown): path is string {
+  if (typeof path !== 'string') return false;
+  const trimmed = path.trim().replace(/^\/+/, '');
+  if (!trimmed || trimmed.includes('..') || trimmed.includes('//')) return false;
+  return SAFE_CONSULTANCY_PATH_RE.test(trimmed);
+}
+
+export const AI_UPLOADS_BUCKET = 'aurax-ai-uploads';
+
+export const SAFE_AI_UPLOAD_PATH_RE =
+  /^[0-9a-f-]{36}\/[a-zA-Z0-9._-]{1,180}$/;
+
+export function isSafeAiUploadPath(path: unknown, ownerUserId: string): path is string {
+  if (typeof path !== 'string' || !ownerUserId) return false;
+  const trimmed = path.trim().replace(/^\/+/, '');
+  if (!trimmed || trimmed.includes('..') || trimmed.includes('//')) return false;
+  if (!SAFE_AI_UPLOAD_PATH_RE.test(trimmed)) return false;
+  return trimmed.startsWith(`${ownerUserId.trim()}/`);
+}
+

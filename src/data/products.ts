@@ -1,3 +1,18 @@
+import {
+  type AiModulesConfig,
+  type ComplianceConfig,
+  type ConsultancyConfig,
+  DEFAULT_AI_MODULES_CONFIG,
+  DEFAULT_COMPLIANCE_CONFIG,
+  DEFAULT_CONSULTANCY_CONFIG,
+  DEFAULT_ONLINE_VISITORS_CONFIG,
+  DEFAULT_PURCHASED_TODAY_AUTO_CONFIG,
+  DEFAULT_SECTION_VISIBILITY_CONFIG,
+  type OnlineVisitorsConfig,
+  type PurchasedTodayAutoConfig,
+  type SectionVisibilityConfig,
+} from './upgradeDefaults';
+
 export type Currency = 'USD' | 'INR' | 'EUR';
 
 export type ProductCategory =
@@ -56,6 +71,7 @@ export interface Product {
   customSections?: ProductCustomSection[];
   accent: 'cobalt' | 'vermilion';
   coverImageUrl?: string;
+  spineImageUrl?: string;
   coverBgColor?: string;
   additionalImages?: string[];
   featured?: boolean;
@@ -94,6 +110,12 @@ export interface SiteContent {
   workWithUsHeading?: string;
   workWithUsDescription?: string;
   workWithUsEmail?: string;
+  consultancy?: ConsultancyConfig;
+  onlineVisitors?: OnlineVisitorsConfig;
+  purchasedTodayAuto?: PurchasedTodayAutoConfig;
+  compliance?: ComplianceConfig;
+  aiSettings?: AiModulesConfig;
+  sectionVisibility?: SectionVisibilityConfig;
 }
 
 export interface FaqItem {
@@ -995,6 +1017,12 @@ export const DEFAULT_SITE_CONTENT: SiteContent = {
   workWithUsDescription:
     'Collaborate with AuraX to publish curated ebooks, notes, templates, courses, or software utilities—and earn revenue directly from your craft while we handle curation, licensing, and delivery.',
   workWithUsEmail: 'devrajoberoi.co@gmail.com',
+  consultancy: DEFAULT_CONSULTANCY_CONFIG,
+  onlineVisitors: DEFAULT_ONLINE_VISITORS_CONFIG,
+  purchasedTodayAuto: DEFAULT_PURCHASED_TODAY_AUTO_CONFIG,
+  compliance: DEFAULT_COMPLIANCE_CONFIG,
+  aiSettings: DEFAULT_AI_MODULES_CONFIG,
+  sectionVisibility: DEFAULT_SECTION_VISIBILITY_CONFIG,
 };
 
 export const DEFAULT_FAQS: FaqItem[] = [

@@ -36,9 +36,20 @@ import {
   getEffectivePriceInr,
 } from '../data/products';
 import { HomepageInsightsConfig } from '../data/insights';
+import { type StorefrontSectionKey, normalizeSectionOrder } from '../data/upgradeDefaults';
 import { OrderRecord, OwnedEdition } from '../utils/storage';
 import { ProductTextures } from '../utils/textures';
+import { getBookCoverAspectRatio, useCoverAspectRatios } from '../utils/coverAspect';
 import { EditTarget, EditableWrapper } from './EditableOverlay';
+import { type ComplianceDocType } from './ComplianceUi';
+import { runAiSemanticSearch } from '../utils/aiStudio';
+import {
+  AnimatedHairline,
+  InteractiveTiltSurface,
+  RevealBlock,
+  StaggerGrid,
+  StaggerItem,
+} from './CinematicMotion';
 
 const CONTACT_TOKEN_RE =
   /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\+?\d(?:[\d\s()-]{6,})\d)/g;
@@ -107,6 +118,11 @@ interface StorefrontSectionsProps {
     orderId?: string | null;
   }) => Promise<{ ok: boolean; ticketCode?: string; error?: string }> | void;
   onNavigateSection?: (sectionId: string) => void;
+  livePurchasedTodayCount?: number | null;
+  consultancyNode?: React.ReactNode;
+  aiWorkspaceNode?: React.ReactNode;
+  extraAfterCatalog?: React.ReactNode;
+  onOpenComplianceDoc?: (doc: ComplianceDocType) => void;
 }
 
 type SortMode = 'FEATURED' | 'PRICE_ASC' | 'PRICE_DESC';
@@ -133,16 +149,38 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
   onDownloadOwned,
   onSubmitSupportTicket,
   onNavigateSection,
+  livePurchasedTodayCount,
+  consultancyNode,
+  aiWorkspaceNode,
+  extraAfterCatalog,
+  onOpenComplianceDoc,
 }) => {
   const [highlightLane, setHighlightLane] = useState<HighlightLane>('FEATURED');
   const [filterCat, setFilterCat] = useState<Category>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [semanticEnabled, setSemanticEnabled] = useState(false);
+  const [semanticRankedIds, setSemanticRankedIds] = useState<string[] | null>(null);
+  const [semanticLoading, setSemanticLoading] = useState(false);
+  const [semanticError, setSemanticError] = useState<string | null>(null);
   const [sortMode, setSortMode] = useState<SortMode>('FEATURED');
   const CATALOG_PAGE_SIZE = 6;
   const [visibleCount, setVisibleCount] = useState<number>(CATALOG_PAGE_SIZE);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
   const [justAddedId, setJustAddedId] = useState<string | null>(null);
   const [showWorkEmailNote, setShowWorkEmailNote] = useState(false);
+
+  const sectionVis = siteContent.sectionVisibility;
+  const sectionOrder = useMemo(
+    () => normalizeSectionOrder(sectionVis?.sectionOrder),
+    [sectionVis?.sectionOrder],
+  );
+  const canSemanticSearch = Boolean(
+    siteContent.aiSettings?.enabled !== false &&
+      siteContent.aiSettings?.semanticSearchEnabled !== false,
+  );
+  const coverRatios = useCoverAspectRatios(
+    useMemo(() => products.map((p) => p.coverImageUrl), [products]),
+  );
 
   // Support request form state
   const [ticketName, setTicketName] = useState('');
@@ -208,11 +246,50 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
     [products],
   );
 
+  useEffect(() => {
+    if (!semanticEnabled || !canSemanticSearch) {
+      setSemanticRankedIds(null);
+      setSemanticError(null);
+      return;
+    }
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      setSemanticRankedIds(null);
+      return;
+    }
+    let cancelled = false;
+    const handle = window.setTimeout(() => {
+      setSemanticLoading(true);
+      setSemanticError(null);
+      void runAiSemanticSearch(q).then((res) => {
+        if (cancelled) return;
+        setSemanticLoading(false);
+        if (!res.ok || !res.rankedIds) {
+          setSemanticRankedIds(null);
+          setSemanticError(res.error || 'Semantic search unavailable right now.');
+          return;
+        }
+        setSemanticRankedIds(res.rankedIds);
+      });
+    }, 360);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(handle);
+    };
+  }, [semanticEnabled, canSemanticSearch, searchQuery]);
+
   const filteredProducts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const semanticRankMap = semanticRankedIds
+      ? new Map<string, number>(semanticRankedIds.map((id, idx) => [id, idx]))
+      : null;
+
     const list = products.filter((p) => {
       if (filterCat !== 'ALL' && p.category !== filterCat) return false;
       if (!q) return true;
+      if (semanticRankMap && semanticRankMap.size > 0) {
+        return semanticRankMap.has(p.id);
+      }
       return (
         p.title.toLowerCase().includes(q) ||
         (p.subtitle || '').toLowerCase().includes(q) ||
@@ -227,6 +304,11 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
         (p.tags || []).some((tag) => tag.toLowerCase().includes(q))
       );
     });
+    if (semanticRankMap && semanticRankMap.size > 0 && sortMode === 'FEATURED') {
+      return [...list].sort(
+        (a, b) => (semanticRankMap.get(a.id) ?? 999) - (semanticRankMap.get(b.id) ?? 999),
+      );
+    }
     if (sortMode === 'PRICE_ASC') {
       return [...list].sort((a, b) => getEffectivePriceInr(a) - getEffectivePriceInr(b));
     }
@@ -234,7 +316,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
       return [...list].sort((a, b) => getEffectivePriceInr(b) - getEffectivePriceInr(a));
     }
     return list;
-  }, [products, filterCat, searchQuery, sortMode]);
+  }, [products, filterCat, searchQuery, sortMode, semanticRankedIds]);
 
   useEffect(() => {
     setVisibleCount(CATALOG_PAGE_SIZE);
@@ -247,9 +329,12 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
   const remainingCatalogCount = Math.max(0, filteredProducts.length - displayedProducts.length);
   const workWithUsEmail = (siteContent.workWithUsEmail || '').trim();
 
-  const [purchasedTodayCount, setPurchasedTodayCount] = useState<number>(
-    insights.purchasedTodayCount,
-  );
+  const targetPurchasedToday =
+    typeof livePurchasedTodayCount === 'number' && livePurchasedTodayCount >= 0
+      ? livePurchasedTodayCount
+      : insights.purchasedTodayCount;
+
+  const [purchasedTodayCount, setPurchasedTodayCount] = useState<number>(targetPurchasedToday);
   const purchasedTodayRef = useRef<HTMLDivElement | null>(null);
   const counterAnimatedRef = useRef(false);
 
@@ -290,15 +375,15 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
 
   useEffect(() => {
     if (counterAnimatedRef.current) {
-      setPurchasedTodayCount(insights.purchasedTodayCount);
+      setPurchasedTodayCount(targetPurchasedToday);
     }
-  }, [insights.purchasedTodayCount]);
+  }, [targetPurchasedToday]);
 
   useEffect(() => {
     const el = purchasedTodayRef.current;
     if (!el || counterAnimatedRef.current) return;
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      setPurchasedTodayCount(insights.purchasedTodayCount);
+      setPurchasedTodayCount(targetPurchasedToday);
       counterAnimatedRef.current = true;
       return;
     }
@@ -310,7 +395,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
         counterAnimatedRef.current = true;
         observer.disconnect();
 
-        const to = insights.purchasedTodayCount;
+        const to = targetPurchasedToday;
         const from = Math.max(0, Math.round(to * 0.72));
         const duration = 1150;
         const start = performance.now();
@@ -335,52 +420,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
       observer.disconnect();
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [insights.purchasedTodayCount]);
-
-  // Smooth GPU-composited scroll reveals for section blocks & product cards
-  useEffect(() => {
-    const targets = Array.from(document.querySelectorAll<HTMLElement>('.reveal-on-scroll'));
-    if (targets.length === 0) return;
-
-    const prefersReduced =
-      typeof window !== 'undefined' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-    if (prefersReduced || typeof IntersectionObserver === 'undefined') {
-      targets.forEach((el) => el.classList.add('is-revealed'));
-      return;
-    }
-
-    const viewportH = window.innerHeight || 800;
-    const toObserve: HTMLElement[] = [];
-
-    targets.forEach((el) => {
-      if (el.classList.contains('is-revealed')) return;
-      const rect = el.getBoundingClientRect();
-      if (rect.top < viewportH * 0.96) {
-        el.classList.add('is-revealed');
-      } else {
-        toObserve.push(el);
-      }
-    });
-
-    if (toObserve.length === 0) return;
-
-    const io = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            entry.target.classList.add('is-revealed');
-            io.unobserve(entry.target);
-          }
-        });
-      },
-      { threshold: 0.08, rootMargin: '0px 0px -24px 0px' },
-    );
-
-    toObserve.forEach((el) => io.observe(el));
-    return () => io.disconnect();
-  }, [displayedProducts.length, highlightLane, filterCat, searchQuery, sortMode]);
+  }, [targetPurchasedToday]);
 
   const handleQuickAdd = (productId: string) => {
     onAddToBag(productId);
@@ -441,7 +481,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
     }
   };
 
-  const renderProductCard = (product: Product) => {
+  const renderProductCard = (product: Product, index = 0) => {
     const tex = textures[product.id];
     const owned = ownedByProductId[product.id];
     const inBagQty = bag[product.id] || 0;
@@ -455,15 +495,16 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
     const ratingBadgeText = formatDisplayRating(product.displayRating);
 
     return (
-      <article
-        key={product.id}
-        className={`group flex flex-col justify-between reveal-on-scroll ${
-          isPremium
-            ? 'premium-card'
-            : 'card-3d pb-6 border-b border-[var(--rule-soft)]'
-        }`}
-      >
-        {isPremium && <div className="premium-foil" aria-hidden="true" />}
+      <RevealBlock key={product.id} delay={(index % 3) * 0.055} yOffset={22} className="h-full">
+        <InteractiveTiltSurface isPremium={isPremium} className="h-full">
+          <article
+            className={`group h-full flex flex-col justify-between ${
+              isPremium
+                ? 'premium-card'
+                : 'card-3d pb-6 border-b border-[var(--rule-soft)]'
+            }`}
+          >
+            {isPremium && <div className="premium-foil" aria-hidden="true" />}
 
         <div>
           {/* Cover Frame */}
@@ -533,17 +574,20 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                     const img = e.currentTarget.querySelector('img');
                     onInspect(product.id, img ? img.getBoundingClientRect() : null);
                   }}
-                  className="block w-full aspect-[474/900] cursor-pointer transition-transform duration-500 ease-out group-hover:-translate-y-2 group-hover:rotate-[-1.8deg] bg-transparent border-0 p-0 shadow-[0_24px_44px_-18px_rgba(12,10,8,0.55)]"
-                  style={{ backgroundColor: product.coverBgColor || undefined }}
+                  className="block w-full aspect-[474/900] overflow-hidden cursor-pointer transition-transform duration-500 ease-out group-hover:-translate-y-2 group-hover:rotate-[-1.8deg] bg-transparent border-0 p-0 shadow-[0_24px_44px_-18px_rgba(12,10,8,0.55)]"
+                  style={{
+                    aspectRatio: product.coverImageUrl
+                      ? String(getBookCoverAspectRatio(product.coverImageUrl, coverRatios))
+                      : '474 / 900',
+                    backgroundColor: product.coverBgColor || undefined,
+                  }}
                   aria-label={`Inspect ${product.title}`}
                 >
                   {(product.coverImageUrl || tex?.coverUrl) && (
                     <img
                       src={product.coverImageUrl || tex.coverUrl}
                       alt={`${product.title} cover`}
-                      className={`w-full h-full ${
-                        product.coverImageUrl ? 'object-contain' : 'object-cover'
-                      }`}
+                      className={`w-full h-full ${product.coverImageUrl ? 'object-contain' : 'object-cover'}`}
                       loading="lazy"
                     />
                   )}
@@ -766,18 +810,23 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
             <span className="hidden xl:inline text-[9.5px]">Share</span>
           </a>
         </div>
-      </article>
+          </article>
+        </InteractiveTiltSurface>
+      </RevealBlock>
     );
   };
 
-  return (
-    <div className="bg-[var(--paper)] text-[var(--ink)]">
-      {/* Home Editorial Highlights: Featured, Trending, New Arrivals, Recommended & Premium */}
+  const renderSectionByKey = (key: StorefrontSectionKey): React.ReactNode => {
+    switch (key) {
+      case 'highlights':
+        if (sectionVis?.showHighlights === false) return null;
+        return (
       <section
         id="home-highlights"
         className="max-w-[1380px] mx-auto px-5 sm:px-8 pt-20 pb-16 border-t border-[var(--rule-soft)]"
       >
-        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-8 border-b border-[var(--rule)]">
+        <RevealBlock>
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-8">
           <div>
             <p className="lbl text-[var(--cobalt)] mb-2 flex items-center gap-1.5">
               <Sparkles className="w-3.5 h-3.5" />
@@ -830,52 +879,61 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
               );
             })}
           </div>
-        </div>
+          </div>
+          <AnimatedHairline />
+        </RevealBlock>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-8 pt-10">
-          {highlightProducts.map((p) => renderProductCard(p))}
+          {highlightProducts.map((p, idx) => renderProductCard(p, idx))}
         </div>
 
         {/* Dedicated Premium Reserve Architectural Callout */}
         {premiumShowcaseItems.length > 0 && (
-          <div className="premium-banner p-5 sm:p-10 mt-14 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-8">
-            <div className="premium-foil" aria-hidden="true" />
-            <div className="max-w-2xl relative z-10">
-              <div className="lbl text-[#D8B66B] mb-2 inline-flex items-center gap-1.5">
-                <Crown className="w-3.5 h-3.5" />
-                <span>Private Reserve · Collector Editions</span>
+          <RevealBlock delay={0.08} className="mt-14">
+            <InteractiveTiltSurface isPremium>
+              <div className="premium-banner p-5 sm:p-10 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-8">
+                <div className="premium-foil" aria-hidden="true" />
+                <div className="max-w-2xl relative z-10">
+                  <div className="lbl text-[#D8B66B] mb-2 inline-flex items-center gap-1.5">
+                    <Crown className="w-3.5 h-3.5" />
+                    <span>Private Reserve · Collector Editions</span>
+                  </div>
+                  <h3 className="font-serif-editorial text-3xl sm:text-4xl text-[#F4EFE4] m-0 mb-2.5 leading-tight">
+                    AuraX Premium Reserve Collection
+                  </h3>
+                  <p className="text-[14.5px] leading-relaxed text-[#B6AF9F] m-0">
+                    Complete foundry vaults, multi-brand studio licenses, and full source-code editions bound in obsidian & brushed gold.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-3 relative z-10">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilterCat('PREMIUM');
+                      document.getElementById('catalog-grid')?.scrollIntoView({ behavior: 'smooth' });
+                    }}
+                    className="h-10 px-5 bg-[#D8B66B] text-[#151412] border border-[#D8B66B] lbl cursor-pointer hover:bg-[#F4EFE4] hover:border-[#F4EFE4] transition-colors"
+                  >
+                    Explore Premium ({premiumShowcaseItems.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onInspect(premiumShowcaseItems[0].id, null)}
+                    className="h-10 px-5 bg-transparent text-[#F4EFE4] border border-[#D8B66B]/60 lbl cursor-pointer hover:bg-[#D8B66B] hover:text-[#151412] transition-colors"
+                  >
+                    Inspect Flagship
+                  </button>
+                </div>
               </div>
-              <h3 className="font-serif-editorial text-3xl sm:text-4xl text-[#F4EFE4] m-0 mb-2.5 leading-tight">
-                AuraX Premium Reserve Collection
-              </h3>
-              <p className="text-[14.5px] leading-relaxed text-[#B6AF9F] m-0">
-                Complete foundry vaults, multi-brand studio licenses, and full source-code editions bound in obsidian & brushed gold.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-3 relative z-10">
-              <button
-                type="button"
-                onClick={() => {
-                  setFilterCat('PREMIUM');
-                  document.getElementById('catalog-grid')?.scrollIntoView({ behavior: 'smooth' });
-                }}
-                className="h-10 px-5 bg-[#D8B66B] text-[#151412] border border-[#D8B66B] lbl cursor-pointer hover:bg-[#F4EFE4] hover:border-[#F4EFE4] transition-colors"
-              >
-                Explore Premium ({premiumShowcaseItems.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => onInspect(premiumShowcaseItems[0].id, null)}
-                className="h-10 px-5 bg-transparent text-[#F4EFE4] border border-[#D8B66B]/60 lbl cursor-pointer hover:bg-[#D8B66B] hover:text-[#151412] transition-colors"
-              >
-                Inspect Flagship
-              </button>
-            </div>
-          </div>
+            </InteractiveTiltSurface>
+          </RevealBlock>
         )}
       </section>
+        );
 
-      {/* Homepage Shopping Insights: Top Rated, #1 Bestseller, Purchased Today */}
+      case 'insights':
+        if (sectionVis?.showInsights === false) return null;
+        return (
       <section
         id="home-insights"
         aria-label="Homepage Shopping Insights"
@@ -883,61 +941,64 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
       >
         {/* 1. Top Rated This Month */}
         <div className="pt-14 border-t border-[var(--rule-soft)]">
-          <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-8 border-b border-[var(--rule)]">
-            <div>
+          <RevealBlock>
+            <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-8">
+              <div>
+                <EditableWrapper
+                  active={editMode}
+                  label="Top Rated Eyebrow"
+                  onEdit={() =>
+                    onEditTarget?.({
+                      kind: 'INSIGHTS_META',
+                      field: 'topRatedEyebrow',
+                      label: 'Top Rated Eyebrow Label',
+                      value: insights.topRatedEyebrow,
+                    })
+                  }
+                >
+                  <p className="lbl text-[var(--cobalt)] mb-2 flex items-center gap-1.5">
+                    <Star className="w-3.5 h-3.5 fill-current" />
+                    <span>{insights.topRatedEyebrow}</span>
+                  </p>
+                </EditableWrapper>
+                <EditableWrapper
+                  active={editMode}
+                  label="Top Rated Heading"
+                  onEdit={() =>
+                    onEditTarget?.({
+                      kind: 'INSIGHTS_META',
+                      field: 'topRatedHeading',
+                      label: 'Top Rated Heading',
+                      value: insights.topRatedHeading,
+                    })
+                  }
+                >
+                  <h2 className="font-serif-editorial text-4xl sm:text-5xl tracking-tight leading-none m-0">
+                    {insights.topRatedHeading}
+                  </h2>
+                </EditableWrapper>
+              </div>
               <EditableWrapper
                 active={editMode}
-                label="Top Rated Eyebrow"
+                label="Top Rated Subtitle"
                 onEdit={() =>
                   onEditTarget?.({
                     kind: 'INSIGHTS_META',
-                    field: 'topRatedEyebrow',
-                    label: 'Top Rated Eyebrow Label',
-                    value: insights.topRatedEyebrow,
+                    field: 'topRatedSubheading',
+                    label: 'Top Rated Subtitle',
+                    value: insights.topRatedSubheading,
                   })
                 }
               >
-                <p className="lbl text-[var(--cobalt)] mb-2 flex items-center gap-1.5">
-                  <Star className="w-3.5 h-3.5 fill-current" />
-                  <span>{insights.topRatedEyebrow}</span>
-                </p>
-              </EditableWrapper>
-              <EditableWrapper
-                active={editMode}
-                label="Top Rated Heading"
-                onEdit={() =>
-                  onEditTarget?.({
-                    kind: 'INSIGHTS_META',
-                    field: 'topRatedHeading',
-                    label: 'Top Rated Heading',
-                    value: insights.topRatedHeading,
-                  })
-                }
-              >
-                <h2 className="font-serif-editorial text-4xl sm:text-5xl tracking-tight leading-none m-0">
-                  {insights.topRatedHeading}
-                </h2>
+                <span className="lbl text-[var(--muted)]">
+                  {insights.topRatedSubheading}
+                </span>
               </EditableWrapper>
             </div>
-            <EditableWrapper
-              active={editMode}
-              label="Top Rated Subtitle"
-              onEdit={() =>
-                onEditTarget?.({
-                  kind: 'INSIGHTS_META',
-                  field: 'topRatedSubheading',
-                  label: 'Top Rated Subtitle',
-                  value: insights.topRatedSubheading,
-                })
-              }
-            >
-              <span className="lbl text-[var(--muted)]">
-                {insights.topRatedSubheading}
-              </span>
-            </EditableWrapper>
-          </div>
+            <AnimatedHairline />
+          </RevealBlock>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-8 pt-10">
+          <StaggerGrid className="grid grid-cols-1 md:grid-cols-3 gap-8 pt-10">
             {topRatedItems.map(({ index, product, rating, reviewCount, reviewer, reviewQuote }) => {
               const tex = textures[product.id];
               const isPremium = product.category === 'PREMIUM';
@@ -947,26 +1008,27 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
               const justAdded = justAddedId === product.id;
 
               return (
-                <EditableWrapper
-                  key={`top-rated-${index}-${product.id}`}
-                  active={editMode}
-                  label={`Top Rated Card #${index + 1}`}
-                  onEdit={() =>
-                    onEditTarget?.({
-                      kind: 'TOP_RATED_ITEM',
-                      index,
-                      label: `Top Rated Card #${index + 1}`,
-                    })
-                  }
-                >
-                  <article
-                    className={`flex flex-col justify-between h-full p-5 sm:p-6 border ${
-                      isPremium
-                        ? 'premium-card'
-                        : 'about-3d-card'
-                    }`}
+                <StaggerItem key={`top-rated-${index}-${product.id}`} className="h-full">
+                  <EditableWrapper
+                    active={editMode}
+                    label={`Top Rated Card #${index + 1}`}
+                    onEdit={() =>
+                      onEditTarget?.({
+                        kind: 'TOP_RATED_ITEM',
+                        index,
+                        label: `Top Rated Card #${index + 1}`,
+                      })
+                    }
                   >
-                    {isPremium && <div className="premium-foil" aria-hidden="true" />}
+                    <InteractiveTiltSurface isPremium={isPremium} className="h-full">
+                      <article
+                        className={`flex flex-col justify-between h-full p-5 sm:p-6 border ${
+                          isPremium
+                            ? 'premium-card'
+                            : 'about-3d-card'
+                        }`}
+                      >
+                        {isPremium && <div className="premium-foil" aria-hidden="true" />}
                     <div className="relative z-10">
                       <div className="flex flex-wrap items-center justify-between gap-3 pb-4 mb-5 border-b border-[var(--rule-soft)]">
                         <div
@@ -997,17 +1059,20 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                           const img = e.currentTarget.querySelector('img');
                           onInspect(product.id, img ? img.getBoundingClientRect() : null);
                         }}
-                        className="w-20 aspect-[474/900] shrink-0 border-0 p-0 bg-transparent cursor-pointer shadow-[0_18px_32px_-12px_rgba(12,10,8,0.55)] transition-transform duration-300 hover:-translate-y-1"
-                        style={{ backgroundColor: product.coverBgColor || undefined }}
+                        className="w-20 aspect-[474/900] shrink-0 overflow-hidden border-0 p-0 bg-transparent cursor-pointer shadow-[0_18px_32px_-12px_rgba(12,10,8,0.55)] transition-transform duration-300 hover:-translate-y-1"
+                        style={{
+                          aspectRatio: product.coverImageUrl
+                            ? String(getBookCoverAspectRatio(product.coverImageUrl, coverRatios))
+                            : '474 / 900',
+                          backgroundColor: product.coverBgColor || undefined,
+                        }}
                         aria-label={`Inspect ${product.title}`}
                       >
                         {(product.coverImageUrl || tex?.coverUrl) && (
                           <img
                             src={product.coverImageUrl || tex.coverUrl}
                             alt={`${product.title} cover`}
-                            className={`w-full h-full ${
-                              product.coverImageUrl ? 'object-contain' : 'object-cover'
-                            }`}
+                            className={`w-full h-full ${product.coverImageUrl ? 'object-contain' : 'object-cover'}`}
                             loading="lazy"
                           />
                         )}
@@ -1107,17 +1172,20 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                       Inspect
                     </button>
                   </div>
-                </article>
-                </EditableWrapper>
+                      </article>
+                    </InteractiveTiltSurface>
+                  </EditableWrapper>
+                </StaggerItem>
               );
             })}
-          </div>
+          </StaggerGrid>
         </div>
 
         {/* 2. Last Month's Bestseller — Strictly ONE Bestselling Product */}
         {bestsellerProduct && (
           <div className="pt-14 border-t border-[var(--rule-soft)]">
-            <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-8 border-b border-[var(--rule)]">
+            <RevealBlock>
+              <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-8">
               <div>
                 <EditableWrapper
                   active={editMode}
@@ -1153,19 +1221,23 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                   </h2>
                 </EditableWrapper>
               </div>
-            </div>
+              </div>
+              <AnimatedHairline />
+            </RevealBlock>
 
-            <EditableWrapper
-              active={editMode}
-              label="Last Month's Bestseller Edition & Stats"
-              onEdit={() =>
-                onEditTarget?.({
-                  kind: 'BESTSELLER_ITEM',
-                  label: "Last Month's Bestseller Edition",
-                })
-              }
-            >
-              <div className="premium-banner mt-10 p-5 sm:p-12">
+            <RevealBlock delay={0.08} className="mt-10">
+              <EditableWrapper
+                active={editMode}
+                label="Last Month's Bestseller Edition & Stats"
+                onEdit={() =>
+                  onEditTarget?.({
+                    kind: 'BESTSELLER_ITEM',
+                    label: "Last Month's Bestseller Edition",
+                  })
+                }
+              >
+                <InteractiveTiltSurface isPremium>
+                  <div className="premium-banner p-5 sm:p-12">
                 <div className="premium-foil" aria-hidden="true" />
                 <div className="relative z-10 grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
                   {/* 3D Floating Edition Cover */}
@@ -1180,8 +1252,18 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                             img ? img.getBoundingClientRect() : null,
                           );
                         }}
-                        className="w-44 sm:w-52 aspect-[474/900] bg-transparent border-0 p-0 cursor-pointer transition-transform duration-500 hover:-translate-y-2 hover:rotate-[-2deg] shadow-[0_34px_56px_-18px_rgba(0,0,0,0.85)]"
-                        style={{ backgroundColor: bestsellerProduct.coverBgColor || undefined }}
+                        className="w-44 sm:w-52 aspect-[474/900] overflow-hidden bg-transparent border-0 p-0 cursor-pointer transition-transform duration-500 hover:-translate-y-2 hover:rotate-[-2deg] shadow-[0_34px_56px_-18px_rgba(0,0,0,0.85)]"
+                        style={{
+                          aspectRatio: bestsellerProduct.coverImageUrl
+                            ? String(
+                                getBookCoverAspectRatio(
+                                  bestsellerProduct.coverImageUrl,
+                                  coverRatios,
+                                ),
+                              )
+                            : '474 / 900',
+                          backgroundColor: bestsellerProduct.coverBgColor || undefined,
+                        }}
                         aria-label={`Inspect ${bestsellerProduct.title}`}
                       >
                         {(bestsellerProduct.coverImageUrl ||
@@ -1192,9 +1274,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                               textures[bestsellerProduct.id].coverUrl
                             }
                             alt={`${bestsellerProduct.title} cover`}
-                            className={`w-full h-full ${
-                              bestsellerProduct.coverImageUrl ? 'object-contain' : 'object-cover'
-                            }`}
+                            className={`w-full h-full ${bestsellerProduct.coverImageUrl ? 'object-contain' : 'object-cover'}`}
                           />
                         )}
                       </button>
@@ -1292,13 +1372,16 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                 </div>
               </div>
             </div>
-            </EditableWrapper>
+                </InteractiveTiltSurface>
+              </EditableWrapper>
+            </RevealBlock>
           </div>
         )}
 
         {/* 3. Purchased Today — Animated Counter */}
         <div ref={purchasedTodayRef} className="pt-14 border-t border-[var(--rule-soft)]">
-          <div className="about-3d-card p-5 sm:p-11 border border-[var(--rule)]">
+          <RevealBlock>
+            <div className="about-3d-card p-5 sm:p-11 border border-[var(--rule)]">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
               <div className="lg:col-span-5">
                 <EditableWrapper
@@ -1344,16 +1427,23 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                     })
                   }
                 >
-                  <div className="flex items-baseline gap-3 my-4">
-                    <span
-                      className="font-serif-editorial text-6xl sm:text-7xl leading-none tracking-tight text-[var(--cobalt)] tabular-nums"
-                      aria-live="polite"
-                    >
-                      {purchasedTodayCount.toLocaleString('en-IN')}
-                    </span>
-                    <span className="lbl text-[var(--muted)]">
-                      {insights.purchasedTodayUnitLabel}
-                    </span>
+                  <div className="flex flex-col gap-1 my-4">
+                    <div className="flex items-baseline gap-3">
+                      <span
+                        className="font-serif-editorial text-6xl sm:text-7xl leading-none tracking-tight text-[var(--cobalt)] tabular-nums"
+                        aria-live="polite"
+                      >
+                        {purchasedTodayCount.toLocaleString('en-IN')}
+                      </span>
+                      <span className="lbl text-[var(--muted)]">
+                        {insights.purchasedTodayUnitLabel}
+                      </span>
+                    </div>
+                    {siteContent.purchasedTodayAuto?.enabled && (
+                      <span className="lbl text-[8.5px] text-[var(--muted)]">
+                        {siteContent.purchasedTodayAuto.estimateBadgeText || 'Estimated daily pace counter'} · Daily reset ({siteContent.purchasedTodayAuto.timezone || 'Asia/Kolkata'})
+                      </span>
+                    )}
                   </div>
                 </EditableWrapper>
               </div>
@@ -1388,15 +1478,20 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
               </div>
             </div>
           </div>
+          </RevealBlock>
         </div>
       </section>
+        );
 
-      {/* Storefront Catalog Grid — All 9 Categories */}
+      case 'catalog':
+        if (sectionVis?.showCatalog === false) return null;
+        return (
       <section
         id="catalog-grid"
         className="max-w-[1380px] mx-auto px-5 sm:px-8 pt-20 pb-24 border-t border-[var(--rule-soft)]"
       >
-        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-8 border-b border-[var(--rule)]">
+        <RevealBlock>
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-8 border-b border-[var(--rule)]">
           <div>
             <p className="lbl text-[var(--cobalt)] mb-2">Curated Digital Marketplace</p>
             <EditableWrapper
@@ -1424,11 +1519,29 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search editions, formats..."
+                placeholder={
+                  semanticEnabled ? 'AI semantic search (concepts, goals)...' : 'Search editions, formats...'
+                }
                 aria-label="Search AuraX editions"
                 className="h-9 pl-8 pr-3 w-full sm:w-64 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px] text-[var(--ink)] placeholder:text-[var(--muted)] focus:border-[var(--cobalt)] focus:outline-none"
               />
             </label>
+
+            {canSemanticSearch && (
+              <button
+                type="button"
+                onClick={() => setSemanticEnabled((prev) => !prev)}
+                className={`h-9 px-3 border lbl text-[9.5px] inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  semanticEnabled
+                    ? 'bg-[var(--cobalt)] border-[var(--cobalt)] text-white'
+                    : 'bg-[var(--sheet)] border-[var(--rule-soft)] text-[var(--ink)] hover:border-[var(--ink)]'
+                }`}
+                title="Toggle AI conceptual semantic matching over public catalog descriptions"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>{semanticLoading ? 'Matching...' : semanticEnabled ? 'AI Search On' : 'AI Search'}</span>
+              </button>
+            )}
 
             <select
               value={sortMode}
@@ -1442,6 +1555,12 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
             </select>
           </div>
         </div>
+        </RevealBlock>
+        {semanticError && (
+          <div className="pt-2 text-[11.5px] text-[var(--muted)]">
+            {semanticError} Showing keyword matches instead.
+          </div>
+        )}
 
         {/* 9 Category Filter Chips */}
         <div className="flex flex-wrap items-center justify-between gap-4 py-5 border-b border-[var(--rule-soft)]">
@@ -1518,7 +1637,7 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
         ) : (
           <>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-14 pt-12">
-              {displayedProducts.map((product) => renderProductCard(product))}
+              {displayedProducts.map((product, idx) => renderProductCard(product, idx))}
             </div>
 
             {filteredProducts.length > CATALOG_PAGE_SIZE && (
@@ -1568,164 +1687,194 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
           </>
         )}
       </section>
+        );
 
-      {/* About Us Section — Purpose, Vision, Mission + Craft Pillars */}
+      case 'consultancy':
+        return consultancyNode || null;
+
+      case 'aiWorkspace':
+        return aiWorkspaceNode || null;
+
+      case 'aboutUs':
+        if (sectionVis?.showAboutUs === false) return null;
+        return (
       <section
         id="about-us"
         className="bg-[var(--sheet)] border-y border-[var(--rule)]"
       >
         <div className="max-w-[1380px] mx-auto px-5 sm:px-8 py-20">
-          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-10 border-b border-[var(--rule-soft)]">
-            <div>
-              <p className="lbl text-[var(--cobalt)] mb-2">About AuraX</p>
+          <RevealBlock>
+            <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-10">
+              <div>
+                <p className="lbl text-[var(--cobalt)] mb-2">About AuraX</p>
+                <EditableWrapper
+                  active={editMode}
+                  label="About Us Heading"
+                  onEdit={() =>
+                    onEditTarget?.({
+                      kind: 'SITE_CONTENT',
+                      field: 'aboutHeading',
+                      label: 'About Us Heading',
+                      value: siteContent.aboutHeading,
+                    })
+                  }
+                >
+                  <h2 className="font-serif-editorial text-4xl sm:text-5xl tracking-tight m-0">
+                    {siteContent.aboutHeading}
+                  </h2>
+                </EditableWrapper>
+              </div>
               <EditableWrapper
                 active={editMode}
-                label="About Us Heading"
+                label="Hero Tagline"
                 onEdit={() =>
                   onEditTarget?.({
                     kind: 'SITE_CONTENT',
-                    field: 'aboutHeading',
-                    label: 'About Us Heading',
-                    value: siteContent.aboutHeading,
+                    field: 'heroTagline',
+                    label: 'Hero Tagline',
+                    value: siteContent.heroTagline,
                   })
                 }
               >
-                <h2 className="font-serif-editorial text-4xl sm:text-5xl tracking-tight m-0">
-                  {siteContent.aboutHeading}
-                </h2>
+                <p className="text-[14px] text-[var(--muted)] max-w-md m-0">
+                  {siteContent.heroTagline}
+                </p>
               </EditableWrapper>
             </div>
-            <EditableWrapper
-              active={editMode}
-              label="Hero Tagline"
-              onEdit={() =>
-                onEditTarget?.({
-                  kind: 'SITE_CONTENT',
-                  field: 'heroTagline',
-                  label: 'Hero Tagline',
-                  value: siteContent.heroTagline,
-                })
-              }
-            >
-              <p className="text-[14px] text-[var(--muted)] max-w-md m-0">
-                {siteContent.heroTagline}
-              </p>
-            </EditableWrapper>
-          </div>
+            <AnimatedHairline />
+          </RevealBlock>
 
           {/* 3D Layered Purpose / Vision / Mission Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 py-10 border-b border-[var(--rule-soft)]">
-            <EditableWrapper
-              active={editMode}
-              label="About Purpose"
-              onEdit={() =>
-                onEditTarget?.({
-                  kind: 'SITE_CONTENT',
-                  field: 'aboutPurpose',
-                  label: 'About Purpose',
-                  value: siteContent.aboutPurpose,
-                  multiline: true,
-                })
-              }
-            >
-              <div className="about-3d-card p-7 h-full">
-                <div className="lbl text-[var(--cobalt)] mb-3">01 · Purpose</div>
-                <h3 className="font-serif-editorial text-2xl m-0 mb-3">Why AuraX Exists</h3>
-                <p className="text-[14px] leading-relaxed text-[var(--muted)] m-0">
-                  {renderTextWithLinks(siteContent.aboutPurpose)}
-                </p>
-              </div>
-            </EditableWrapper>
+          <StaggerGrid className="grid grid-cols-1 md:grid-cols-3 gap-6 py-10 border-b border-[var(--rule-soft)]">
+            <StaggerItem className="h-full">
+              <EditableWrapper
+                active={editMode}
+                label="About Purpose"
+                onEdit={() =>
+                  onEditTarget?.({
+                    kind: 'SITE_CONTENT',
+                    field: 'aboutPurpose',
+                    label: 'About Purpose',
+                    value: siteContent.aboutPurpose,
+                    multiline: true,
+                  })
+                }
+              >
+                <InteractiveTiltSurface className="h-full">
+                  <div className="about-3d-card p-7 h-full">
+                    <div className="lbl text-[var(--cobalt)] mb-3">01 · Purpose</div>
+                    <h3 className="font-serif-editorial text-2xl m-0 mb-3">Why AuraX Exists</h3>
+                    <p className="text-[14px] leading-relaxed text-[var(--muted)] m-0">
+                      {renderTextWithLinks(siteContent.aboutPurpose)}
+                    </p>
+                  </div>
+                </InteractiveTiltSurface>
+              </EditableWrapper>
+            </StaggerItem>
 
-            <EditableWrapper
-              active={editMode}
-              label="About Vision"
-              onEdit={() =>
-                onEditTarget?.({
-                  kind: 'SITE_CONTENT',
-                  field: 'aboutVision',
-                  label: 'About Vision',
-                  value: siteContent.aboutVision,
-                  multiline: true,
-                })
-              }
-            >
-              <div className="about-3d-card p-7 h-full">
-                <div className="lbl text-[var(--vermilion)] mb-3">02 · Vision</div>
-                <h3 className="font-serif-editorial text-2xl m-0 mb-3">Where We Are Going</h3>
-                <p className="text-[14px] leading-relaxed text-[var(--muted)] m-0">
-                  {renderTextWithLinks(siteContent.aboutVision)}
-                </p>
-              </div>
-            </EditableWrapper>
+            <StaggerItem className="h-full">
+              <EditableWrapper
+                active={editMode}
+                label="About Vision"
+                onEdit={() =>
+                  onEditTarget?.({
+                    kind: 'SITE_CONTENT',
+                    field: 'aboutVision',
+                    label: 'About Vision',
+                    value: siteContent.aboutVision,
+                    multiline: true,
+                  })
+                }
+              >
+                <InteractiveTiltSurface className="h-full">
+                  <div className="about-3d-card p-7 h-full">
+                    <div className="lbl text-[var(--vermilion)] mb-3">02 · Vision</div>
+                    <h3 className="font-serif-editorial text-2xl m-0 mb-3">Where We Are Going</h3>
+                    <p className="text-[14px] leading-relaxed text-[var(--muted)] m-0">
+                      {renderTextWithLinks(siteContent.aboutVision)}
+                    </p>
+                  </div>
+                </InteractiveTiltSurface>
+              </EditableWrapper>
+            </StaggerItem>
 
-            <EditableWrapper
-              active={editMode}
-              label="About Mission"
-              onEdit={() =>
-                onEditTarget?.({
-                  kind: 'SITE_CONTENT',
-                  field: 'aboutMission',
-                  label: 'About Mission',
-                  value: siteContent.aboutMission,
-                  multiline: true,
-                })
-              }
-            >
-              <div className="about-3d-card p-7 h-full">
-                <div className="lbl text-[var(--cobalt)] mb-3">03 · Mission</div>
-                <h3 className="font-serif-editorial text-2xl m-0 mb-3">What We Ship</h3>
-                <p className="text-[14px] leading-relaxed text-[var(--muted)] m-0">
-                  {renderTextWithLinks(siteContent.aboutMission)}
-                </p>
-              </div>
-            </EditableWrapper>
-          </div>
+            <StaggerItem className="h-full">
+              <EditableWrapper
+                active={editMode}
+                label="About Mission"
+                onEdit={() =>
+                  onEditTarget?.({
+                    kind: 'SITE_CONTENT',
+                    field: 'aboutMission',
+                    label: 'About Mission',
+                    value: siteContent.aboutMission,
+                    multiline: true,
+                  })
+                }
+              >
+                <InteractiveTiltSurface className="h-full">
+                  <div className="about-3d-card p-7 h-full">
+                    <div className="lbl text-[var(--cobalt)] mb-3">03 · Mission</div>
+                    <h3 className="font-serif-editorial text-2xl m-0 mb-3">What We Ship</h3>
+                    <p className="text-[14px] leading-relaxed text-[var(--muted)] m-0">
+                      {renderTextWithLinks(siteContent.aboutMission)}
+                    </p>
+                  </div>
+                </InteractiveTiltSurface>
+              </EditableWrapper>
+            </StaggerItem>
+          </StaggerGrid>
 
           {/* Craft Pillars */}
-          <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[var(--rule-soft)] pt-2">
+          <StaggerGrid className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[var(--rule-soft)] pt-2">
             {CRAFT_PILLARS.map((pillar) => (
-              <div key={pillar.code} className="py-8 md:py-10 md:px-8 first:md:pl-0 last:md:pr-0">
+              <StaggerItem key={pillar.code} className="py-8 md:py-10 md:px-8 first:md:pl-0 last:md:pr-0">
                 <div className="lbl text-[var(--vermilion)] mb-3">{pillar.code}</div>
                 <h3 className="font-serif-editorial text-2xl m-0 mb-2.5">{pillar.title}</h3>
                 <p className="text-[14px] leading-relaxed text-[var(--muted)] m-0">
                   {pillar.body}
                 </p>
-              </div>
+              </StaggerItem>
             ))}
-          </div>
+          </StaggerGrid>
         </div>
       </section>
+        );
 
-      {/* Help, Support & FAQ Section */}
+      case 'helpSupport':
+        if (sectionVis?.showHelpSupport === false) return null;
+        return (
       <section id="help-support" className="max-w-[1380px] mx-auto px-5 sm:px-8 py-20">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-14">
           {/* Customer Notes & Direct Support Desk */}
           <div className="lg:col-span-5 space-y-10">
             <div>
-              <p className="lbl text-[var(--cobalt)] mb-2">Reader & Studio Notes</p>
-              <h2 className="font-serif-editorial text-3xl sm:text-4xl tracking-tight m-0 mb-6">
-                Trusted by Makers
-              </h2>
-              <div className="space-y-5">
+              <RevealBlock>
+                <p className="lbl text-[var(--cobalt)] mb-2">Reader & Studio Notes</p>
+                <h2 className="font-serif-editorial text-3xl sm:text-4xl tracking-tight m-0 mb-6">
+                  Trusted by Makers
+                </h2>
+              </RevealBlock>
+              <StaggerGrid className="space-y-5">
                 {TESTIMONIALS.map((t) => (
-                  <blockquote
-                    key={t.author}
-                    className="m-0 p-5 bg-[var(--sheet)] border border-[var(--rule-soft)]"
-                  >
-                    <p className="font-serif-editorial text-[17px] leading-relaxed text-[var(--ink)] m-0 mb-4">
-                      &ldquo;{t.quote}&rdquo;
-                    </p>
-                    <footer className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[var(--rule-soft)]">
-                      <div>
-                        <div className="lbl text-[var(--ink)]">{t.author}</div>
-                        <div className="text-[12px] text-[var(--muted)] mt-0.5">{t.role}</div>
-                      </div>
-                      <span className="lbl text-[var(--cobalt)]">{t.product}</span>
-                    </footer>
-                  </blockquote>
+                  <StaggerItem key={t.author}>
+                    <blockquote
+                      className="m-0 p-5 bg-[var(--sheet)] border border-[var(--rule-soft)]"
+                    >
+                      <p className="font-serif-editorial text-[17px] leading-relaxed text-[var(--ink)] m-0 mb-4">
+                        &ldquo;{t.quote}&rdquo;
+                      </p>
+                      <footer className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[var(--rule-soft)]">
+                        <div>
+                          <div className="lbl text-[var(--ink)]">{t.author}</div>
+                          <div className="text-[12px] text-[var(--muted)] mt-0.5">{t.role}</div>
+                        </div>
+                        <span className="lbl text-[var(--cobalt)]">{t.product}</span>
+                      </footer>
+                    </blockquote>
+                  </StaggerItem>
                 ))}
-              </div>
+              </StaggerGrid>
             </div>
 
             {/* Direct Contact & Vault Recovery Desk */}
@@ -1984,14 +2133,19 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
           </div>
         </div>
       </section>
+        );
 
-      {/* Work With Us — Premium Collaboration Section */}
+      case 'workWithUs':
+        if (sectionVis?.showWorkWithUs === false) return null;
+        return (
       <section
         id="work-with-us"
         aria-label="Work With Us"
-        className="max-w-[1380px] mx-auto px-5 sm:px-8 pb-20"
+        className="max-w-[1380px] mx-auto px-5 sm:px-8 py-20"
       >
-        <div className="premium-banner p-6 sm:p-12">
+        <RevealBlock>
+          <InteractiveTiltSurface isPremium>
+            <div className="premium-banner p-6 sm:p-12">
           <div className="premium-foil" aria-hidden="true" />
           <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-8">
             <div className="max-w-2xl space-y-3">
@@ -2105,8 +2259,24 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
               )}
             </div>
           </div>
-        </div>
+            </div>
+          </InteractiveTiltSurface>
+        </RevealBlock>
       </section>
+        );
+
+      default:
+        return null;
+    }
+  };
+
+  return (
+    <div className="bg-[var(--paper)] text-[var(--ink)]">
+      {sectionOrder.map((sectionKey) => (
+        <React.Fragment key={sectionKey}>{renderSectionByKey(sectionKey)}</React.Fragment>
+      ))}
+
+      {extraAfterCatalog}
 
       {/* Editorial Footer */}
       <footer className="border-t border-[var(--rule)] bg-[var(--sheet)]">
@@ -2175,6 +2345,29 @@ export const StorefrontSections: React.FC<StorefrontSectionsProps> = ({
               {siteContent.supportEmail}
             </a>
           </div>
+        </div>
+
+        <div className="border-t border-[var(--rule-soft)] max-w-[1380px] mx-auto px-5 sm:px-8 py-4 flex flex-wrap items-center gap-x-5 gap-y-2">
+          {(
+            [
+              ['privacy', 'Privacy Policy'],
+              ['terms', 'Terms & Conditions'],
+              ['refund', 'Refund Policy'],
+              ['ecommerce', 'Seller & Security Disclosures'],
+              ['grievance', 'Grievance Officer'],
+              ['consent', 'Cookie & Consent Settings'],
+              ['deletion', 'Data Deletion Request'],
+            ] as const
+          ).map(([docId, label]) => (
+            <button
+              key={docId}
+              type="button"
+              onClick={() => onOpenComplianceDoc?.(docId)}
+              className="bg-transparent border-0 p-0 lbl text-[9.5px] text-[var(--muted)] hover:text-[var(--cobalt)] cursor-pointer underline decoration-[var(--rule-soft)]"
+            >
+              {label}
+            </button>
+          ))}
         </div>
 
         <div className="border-t border-[var(--rule-soft)] max-w-[1380px] mx-auto px-5 sm:px-8 py-5 flex flex-col sm:flex-row items-center justify-between gap-3 text-center sm:text-left">

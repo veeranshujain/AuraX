@@ -44,6 +44,9 @@ export interface DbOrderRow {
   created_at: string;
   paid_at: string | null;
   updated_at: string;
+  archived_at?: string | null;
+  archived_by?: string | null;
+  archive_reason?: string | null;
 }
 
 export interface DbOrderItemRow {
@@ -322,6 +325,8 @@ export function mapDbOrderToOrderRecord(
     status: mapDbStatusToOrderStatus(row.payment_status),
     transactionReference: row.provider_transaction_id || auditMeta?.transactionReference || undefined,
     verificationNote: auditMeta?.verificationNote || undefined,
+    archivedAt: row.archived_at || undefined,
+    archiveReason: row.archive_reason || undefined,
     cashback: redemption ? mapDbRedemptionSummary(redemption) : undefined,
     items: mappedItems,
   };
@@ -1130,6 +1135,7 @@ interface AdminCustomerApiItem {
   loginCount: number;
   ordersCount: number;
   paidOrdersCount: number;
+  isAdminAccount?: boolean;
 }
 
 export async function adminFetchRegisteredCustomers(): Promise<{
@@ -1177,6 +1183,7 @@ export async function adminFetchRegisteredCustomers(): Promise<{
         ordersCount: c.ordersCount || 0,
         paidOrdersCount: c.paidOrdersCount || 0,
         wishlistCount: 0,
+        isAdminAccount: Boolean(c.isAdminAccount),
       })),
     };
   }

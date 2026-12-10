@@ -19,6 +19,15 @@ import {
   DEFAULT_HOMEPAGE_INSIGHTS,
   type HomepageInsightsConfig,
 } from '../data/insights';
+import {
+  DEFAULT_AI_MODULES_CONFIG,
+  DEFAULT_COMPLIANCE_CONFIG,
+  DEFAULT_CONSULTANCY_CONFIG,
+  DEFAULT_PURCHASED_TODAY_AUTO_CONFIG,
+  DEFAULT_SECTION_VISIBILITY_CONFIG,
+  normalizeOnlineVisitorsConfig,
+  normalizeSectionOrder,
+} from '../data/upgradeDefaults';
 
 export interface CmsSyncPayload {
   products: Product[];
@@ -716,9 +725,11 @@ export async function fetchRemoteCmsPayload(): Promise<CmsFetchResult> {
             const {
               digitalFileDataUrl: _protectedBinary,
               deliverableExternalUrl: _protectedExternalUrl,
+              tableOfContents: _protectedToc,
               ...publicProduct
             } = p as Product & { chapters?: unknown };
             delete (publicProduct as { chapters?: unknown }).chapters;
+            delete (publicProduct as { tableOfContents?: unknown }).tableOfContents;
             return publicProduct;
           })
         : DEFAULT_PRODUCTS,
@@ -739,6 +750,30 @@ export async function fetchRemoteCmsPayload(): Promise<CmsFetchResult> {
               raw.siteContent.workWithUsEmail === 'devrajoberoi@gmail.com'
                 ? DEFAULT_SITE_CONTENT.workWithUsEmail
                 : raw.siteContent.workWithUsEmail.trim(),
+            consultancy: {
+              ...DEFAULT_CONSULTANCY_CONFIG,
+              ...(raw.siteContent?.consultancy || {}),
+            },
+            onlineVisitors: normalizeOnlineVisitorsConfig(raw.siteContent?.onlineVisitors),
+            purchasedTodayAuto: {
+              ...DEFAULT_PURCHASED_TODAY_AUTO_CONFIG,
+              ...(raw.siteContent?.purchasedTodayAuto || {}),
+            },
+            compliance: {
+              ...DEFAULT_COMPLIANCE_CONFIG,
+              ...(raw.siteContent?.compliance || {}),
+            },
+            aiSettings: {
+              ...DEFAULT_AI_MODULES_CONFIG,
+              ...(raw.siteContent?.aiSettings || {}),
+            },
+            sectionVisibility: {
+              ...DEFAULT_SECTION_VISIBILITY_CONFIG,
+              ...(raw.siteContent?.sectionVisibility || {}),
+              sectionOrder: normalizeSectionOrder(
+                raw.siteContent?.sectionVisibility?.sectionOrder,
+              ),
+            },
           }
         : DEFAULT_SITE_CONTENT,
       faqs: hasFaqs
@@ -815,9 +850,11 @@ export async function publishRemoteCmsPayload(
         const {
           digitalFileDataUrl: _protectedBinary,
           deliverableExternalUrl: _protectedExternalUrl,
+          tableOfContents: _protectedToc,
           ...publicProduct
         } = p as Product & { chapters?: unknown };
         delete (publicProduct as { chapters?: unknown }).chapters;
+        delete (publicProduct as { tableOfContents?: unknown }).tableOfContents;
         return publicProduct;
       }),
     };

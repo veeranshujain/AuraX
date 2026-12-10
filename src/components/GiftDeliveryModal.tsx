@@ -14,6 +14,7 @@ import { Product, validateSafeImageUrl } from '../data/products';
 import { OrderCashbackSummary, OwnedEdition } from '../utils/storage';
 import { formatInrExact } from '../data/products';
 import { ProductTextures } from '../utils/textures';
+import { getBookCoverAspectRatio, useCoverAspectRatios } from '../utils/coverAspect';
 
 interface GiftDeliveryModalProps {
   open: boolean;
@@ -84,11 +85,17 @@ export const GiftDeliveryModal: React.FC<GiftDeliveryModalProps> = ({
     };
   }, [open, edition?.orderId, edition?.productId]);
 
-  if (!open || !edition) return null;
-
-  const rawCover = product?.coverImageUrl || textures[edition.productId]?.coverUrl;
+  const rawCover =
+    open && edition ? product?.coverImageUrl || textures[edition.productId]?.coverUrl : undefined;
   const coverCheck = rawCover ? validateSafeImageUrl(rawCover) : null;
   const coverSrc = coverCheck?.valid ? coverCheck.normalized : undefined;
+  const coverRatios = useCoverAspectRatios([product?.coverImageUrl ? coverSrc : undefined]);
+  const coverAr = getBookCoverAspectRatio(
+    product?.coverImageUrl ? coverSrc : undefined,
+    coverRatios,
+  );
+
+  if (!open || !edition) return null;
 
   const handleCopyKey = () => {
     navigator.clipboard?.writeText(edition.licenseKey).catch(() => {});
@@ -191,15 +198,20 @@ export const GiftDeliveryModal: React.FC<GiftDeliveryModalProps> = ({
             <div className="gift-cover-reveal">
               <div
                 className="gift-cover-card"
-                style={{ backgroundColor: product?.coverBgColor || '#1D1B18' }}
+                style={
+                  product?.coverImageUrl
+                    ? {
+                        backgroundColor: product?.coverBgColor || '#1D1B18',
+                        width: `${Math.round(202 * coverAr)}px`,
+                      }
+                    : { backgroundColor: product?.coverBgColor || '#1D1B18' }
+                }
               >
                 {coverSrc ? (
                   <img
                     src={coverSrc}
                     alt={edition.title}
-                    className={`w-full h-full ${
-                      product?.coverImageUrl ? 'object-contain' : 'object-cover'
-                    }`}
+                    className={`w-full h-full ${product?.coverImageUrl ? 'object-contain' : 'object-cover'}`}
                   />
                 ) : (
                   <div className="w-full h-full flex flex-col items-center justify-center p-4 text-center">
