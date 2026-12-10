@@ -1,3 +1,5 @@
+export type ConsultantAvatarMode = 'initials' | 'photo';
+
 export interface ConsultancyConfig {
   enabled: boolean;
   sectionEyebrow: string;
@@ -6,6 +8,8 @@ export interface ConsultancyConfig {
   consultantName: string;
   consultantDesignation: string;
   consultantEmail: string;
+  consultantAvatarMode?: ConsultantAvatarMode;
+  consultantInitials?: string;
   consultantAvatarUrl: string;
   consultantBio: string;
   durationMinutes: number;
@@ -126,12 +130,130 @@ export function normalizeSectionOrder(raw?: unknown): StorefrontSectionKey[] {
   return ordered;
 }
 
+export function formatLocalYmd(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function addLocalDays(date: Date, days: number): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + days);
+}
+
+export function getConsultancyDateBounds(referenceNow: Date = new Date()): {
+  minDate: string;
+  maxDate: string;
+  minDisplay: string;
+  maxDisplay: string;
+} {
+  const todayLocal = new Date(
+    referenceNow.getFullYear(),
+    referenceNow.getMonth(),
+    referenceNow.getDate(),
+  );
+  const maxLocal = addLocalDays(todayLocal, 365);
+  const fmtOpts: Intl.DateTimeFormatOptions = {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  };
+  return {
+    minDate: formatLocalYmd(todayLocal),
+    maxDate: formatLocalYmd(maxLocal),
+    minDisplay: todayLocal.toLocaleDateString(undefined, fmtOpts),
+    maxDisplay: maxLocal.toLocaleDateString(undefined, fmtOpts),
+  };
+}
+
+export function formatReadableConsultancyDate(ymd: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd;
+  const [y, m, d] = ymd.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  if (Number.isNaN(dt.getTime())) return ymd;
+  return dt.toLocaleDateString(undefined, {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
+export function getLocalTimezoneInfo(): {
+  iana: string;
+  short: string;
+  display: string;
+} {
+  let iana = 'Local Time';
+  let short = '';
+  try {
+    iana = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local Time';
+    const parts = new Intl.DateTimeFormat(undefined, { timeZoneName: 'short' }).formatToParts(
+      new Date(),
+    );
+    short = parts.find((p) => p.type === 'timeZoneName')?.value || '';
+  } catch {
+    // ignore Intl fallback
+  }
+  const display = short && short !== iana ? `${iana} (${short})` : iana;
+  return { iana, short, display };
+}
+
+function format12HourMinutes(totalMinutes: number): string {
+  const wrapped = ((totalMinutes % 1440) + 1440) % 1440;
+  const h24 = Math.floor(wrapped / 60);
+  const mins = wrapped % 60;
+  const period = h24 >= 12 ? 'PM' : 'AM';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, '0')}:${String(mins).padStart(2, '0')} ${period}`;
+}
+
+export interface ConsultancyTimeOption {
+  startMinutes: number;
+  label: string;
+  slotValue: string;
+}
+
+export function getConsultancyTimeOptions(
+  durationMinutes: number,
+  selectedDate: string,
+  referenceNow: Date = new Date(),
+): ConsultancyTimeOption[] {
+  const safeDuration = Math.max(15, Math.min(240, Math.round(durationMinutes || 45)));
+  const todayStr = formatLocalYmd(referenceNow);
+  const isToday = selectedDate === todayStr;
+  const nowMinutes = referenceNow.getHours() * 60 + referenceNow.getMinutes();
+  const minAllowedTodayMinutes = nowMinutes + 15;
+
+  const tz = getLocalTimezoneInfo();
+  const tzTag = tz.short && tz.short !== tz.iana ? `${tz.short}, ${tz.iana}` : tz.iana;
+
+  const options: ConsultancyTimeOption[] = [];
+  for (let start = 0; start < 1440; start += 30) {
+    if (isToday && start < minAllowedTodayMinutes) {
+      continue;
+    }
+    const startText = format12HourMinutes(start);
+    const endText = format12HourMinutes(start + safeDuration);
+    const windowText = `${startText} – ${endText}`;
+    const fullSlot = `${windowText} (${tzTag})`;
+    const compactSlot = `${windowText} (${tz.short || tz.iana})`;
+    const slotValue = (fullSlot.length <= 80 ? fullSlot : compactSlot).slice(0, 80);
+
+    options.push({
+      startMinutes: start,
+      label: tz.short ? `${windowText} (${tz.short})` : windowText,
+      slotValue,
+    });
+  }
+  return options;
+}
+
 function getDefaultUpcomingDates(): string[] {
   const dates: string[] = [];
   const base = new Date();
-  for (let offset = 1; offset <= 10; offset += 1) {
-    const d = new Date(base.getTime() + offset * 24 * 60 * 60 * 1000);
-    dates.push(d.toISOString().slice(0, 10));
+  for (let offset = 0; offset <= 10; offset += 1) {
+    dates.push(formatLocalYmd(addLocalDays(base, offset)));
   }
   return dates;
 }
@@ -145,25 +267,59 @@ export const DEFAULT_CONSULTANCY_CONFIG: ConsultancyConfig = {
   consultantName: 'Dr. Bharti Lodhi',
   consultantDesignation: 'Lead Personal Strategy & Career Mentor',
   consultantEmail: 'lodhibharti1216@gmail.com',
+  consultantAvatarMode: 'initials',
+  consultantInitials: 'BL',
   consultantAvatarUrl: '',
   consultantBio:
     'Dr. Bharti Lodhi guides students, creators, and working professionals through structured 1:1 Clarity & Strategy sessions covering career crossroads, academic direction, productivity systems, and personal confidence.',
   durationMinutes: 45,
   feeInr: 499,
   paymentLink: '',
-  availableDaysLabel: 'Monday – Saturday · IST Slots',
+  availableDaysLabel: 'Open Daily · Next 365 Days · Your Local Timezone',
   availableDates: getDefaultUpcomingDates(),
   availableTimeSlots: [
-    '10:00 AM – 10:45 AM IST',
-    '12:00 PM – 12:45 PM IST',
-    '04:00 PM – 04:45 PM IST',
-    '07:00 PM – 07:45 PM IST',
+    '10:00 AM – 10:45 AM (Local)',
+    '12:00 PM – 12:45 PM (Local)',
+    '04:00 PM – 04:45 PM (Local)',
+    '07:00 PM – 07:45 PM (Local)',
   ],
   socialProofCount: 120,
   socialProofLabel: 'people have taken personal consultancy and moved forward in life.',
   instructions:
-    'Submit your booking slot and complete payment in Test Mode using the payment link provided. Once confirmed by our team, your session details and private personalized ebook unlock exclusively inside My Digital Library -> 1:1 Consultancy.',
+    'Select any upcoming date and your preferred session time in your local timezone. After submitting, our team will review and coordinate your session schedule.',
 };
+
+export function normalizeConsultancyConfig(
+  raw?: Partial<ConsultancyConfig> | null,
+): ConsultancyConfig {
+  const merged: ConsultancyConfig = {
+    ...DEFAULT_CONSULTANCY_CONFIG,
+    ...(raw || {}),
+  };
+
+  const cleanInitials = (merged.consultantInitials || '')
+    .trim()
+    .replace(/\s+/g, '')
+    .slice(0, 4)
+    .toUpperCase();
+  merged.consultantInitials = cleanInitials || 'BL';
+
+  const avatarUrl = typeof merged.consultantAvatarUrl === 'string' ? merged.consultantAvatarUrl.trim() : '';
+  merged.consultantAvatarUrl = avatarUrl;
+
+  if (raw?.consultantAvatarMode === 'photo' || raw?.consultantAvatarMode === 'initials') {
+    merged.consultantAvatarMode = raw.consultantAvatarMode;
+  } else {
+    merged.consultantAvatarMode = avatarUrl ? 'photo' : 'initials';
+  }
+
+  const rawDays = (merged.availableDaysLabel || '').trim();
+  if (!rawDays || rawDays === 'Monday – Saturday · IST Slots') {
+    merged.availableDaysLabel = DEFAULT_CONSULTANCY_CONFIG.availableDaysLabel;
+  }
+
+  return merged;
+}
 
 export const DEFAULT_ONLINE_VISITORS_CONFIG: OnlineVisitorsConfig = {
   enabled: true,

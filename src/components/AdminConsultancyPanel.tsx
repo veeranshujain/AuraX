@@ -4,17 +4,22 @@ import {
   Calendar,
   CheckCircle2,
   FileUp,
+  Image as ImageIcon,
   Lock,
   Mail,
   RefreshCw,
+  Trash2,
   Upload,
   UserCheck,
 } from 'lucide-react';
-import type { SiteContent } from '../data/products';
+import { type SiteContent, validateSafeImageUrl } from '../data/products';
 import {
   type ConsultancyConfig,
   DEFAULT_CONSULTANCY_CONFIG,
+  formatReadableConsultancyDate,
+  normalizeConsultancyConfig,
 } from '../data/upgradeDefaults';
+import { compressImageToWebpDataUrl } from '../utils/imageOptimize';
 import type { CmsWriteResult } from '../utils/supabaseCms';
 import {
   type ConsultancyBookingRecord,
@@ -36,16 +41,11 @@ export const AdminConsultancyPanel: React.FC<AdminConsultancyPanelProps> = ({
   onUpdateSiteContent,
 }) => {
   const [subTab, setSubTab] = useState<'SETTINGS' | 'BOOKINGS' | 'ENQUIRIES'>('SETTINGS');
-  const [draft, setDraft] = useState<ConsultancyConfig>(() => ({
-    ...DEFAULT_CONSULTANCY_CONFIG,
-    ...(siteContent.consultancy || {}),
-  }));
-  const [datesText, setDatesText] = useState(() =>
-    (siteContent.consultancy?.availableDates || DEFAULT_CONSULTANCY_CONFIG.availableDates).join('\n'),
+  const [draft, setDraft] = useState<ConsultancyConfig>(() =>
+    normalizeConsultancyConfig(siteContent.consultancy),
   );
-  const [slotsText, setSlotsText] = useState(() =>
-    (siteContent.consultancy?.availableTimeSlots || DEFAULT_CONSULTANCY_CONFIG.availableTimeSlots).join('\n'),
-  );
+  const [avatarImgBroken, setAvatarImgBroken] = useState(false);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
 
@@ -80,10 +80,8 @@ export const AdminConsultancyPanel: React.FC<AdminConsultancyPanelProps> = ({
   >({});
 
   useEffect(() => {
-    const cfg = { ...DEFAULT_CONSULTANCY_CONFIG, ...(siteContent.consultancy || {}) };
-    setDraft(cfg);
-    setDatesText(cfg.availableDates.join('\n'));
-    setSlotsText(cfg.availableTimeSlots.join('\n'));
+    setDraft(normalizeConsultancyConfig(siteContent.consultancy));
+    setAvatarImgBroken(false);
   }, [siteContent.consultancy]);
 
   const loadRecords = useCallback(async () => {
@@ -108,24 +106,71 @@ export const AdminConsultancyPanel: React.FC<AdminConsultancyPanelProps> = ({
     void loadRecords();
   }, [loadRecords]);
 
+  const handleAvatarFileUpload = async (file: File) => {
+    setError('');
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif', 'image/avif'];
+    if (file.type && !allowedTypes.includes(file.type.toLowerCase())) {
+      setError('Please select a PNG, JPEG, WebP, GIF, or AVIF image for the consultant avatar.');
+      return;
+    }
+    setUploadingAvatar(true);
+    try {
+      const webpDataUrl = await compressImageToWebpDataUrl(file, 640, 0.88);
+      const check = validateSafeImageUrl(webpDataUrl);
+      if (!check.valid || !check.normalized) {
+        setError(check.error || 'Could not process the selected profile photo.');
+        return;
+      }
+      setAvatarImgBroken(false);
+      setDraft((prev) => ({
+        ...prev,
+        consultantAvatarMode: 'photo',
+        consultantAvatarUrl: check.normalized,
+      }));
+      setNotice('Profile photo loaded. Click "Save & Publish Consultancy" to publish it live.');
+      window.setTimeout(() => setNotice(''), 4000);
+    } catch {
+      setError('Failed to process the uploaded profile photo.');
+    } finally {
+      setUploadingAvatar(false);
+    }
+  };
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    setSavingSettings(true);
-    const cleanDates = datesText
-      .split(/[\n,]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const cleanSlots = slotsText
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean);
 
+    const avatarMode = draft.consultantAvatarMode === 'photo' ? 'photo' : 'initials';
+    const avatarCheck = validateSafeImageUrl(draft.consultantAvatarUrl);
+    if (!avatarCheck.valid) {
+      setError(avatarCheck.error || 'Invalid consultant profile photo URL.');
+      return;
+    }
+    if (avatarMode === 'photo' && !avatarCheck.normalized) {
+      setError(
+        'Please upload a profile photo or enter a valid image URL, or switch Avatar Display Mode to Initials.',
+      );
+      return;
+    }
+
+    const cleanInitials =
+      (draft.consultantInitials || '').trim().replace(/\s+/g, '').slice(0, 4).toUpperCase() ||
+      'BL';
+
+    setSavingSettings(true);
     const nextCfg: ConsultancyConfig = {
       ...draft,
-      availableDates: cleanDates.length > 0 ? cleanDates : DEFAULT_CONSULTANCY_CONFIG.availableDates,
+      consultantAvatarMode: avatarMode,
+      consultantInitials: cleanInitials,
+      consultantAvatarUrl: avatarCheck.normalized,
+      availableDates:
+        Array.isArray(draft.availableDates) && draft.availableDates.length > 0
+          ? draft.availableDates
+          : DEFAULT_CONSULTANCY_CONFIG.availableDates,
       availableTimeSlots:
-        cleanSlots.length > 0 ? cleanSlots : DEFAULT_CONSULTANCY_CONFIG.availableTimeSlots,
+        Array.isArray(draft.availableTimeSlots) && draft.availableTimeSlots.length > 0
+          ? draft.availableTimeSlots
+          : DEFAULT_CONSULTANCY_CONFIG.availableTimeSlots,
       durationMinutes: Math.max(15, Math.min(240, Math.round(Number(draft.durationMinutes) || 45))),
       feeInr: Math.max(0, Math.round(Number(draft.feeInr) || 0)),
       socialProofCount: Math.max(0, Math.round(Number(draft.socialProofCount) || 0)),
@@ -167,7 +212,7 @@ export const AdminConsultancyPanel: React.FC<AdminConsultancyPanelProps> = ({
             <span>1:1 Personal Consultancy Studio &amp; Private Ebook Delivery</span>
           </div>
           <p className="text-[12.5px] text-[var(--muted)] m-0 mt-0.5 max-w-2xl">
-            Configure consultant details, dates, slots, fees, manual social-proof count, and upload private personalized ebooks bound strictly to each booking owner.
+            Configure consultant profile avatar, fees, automatic daily booking rules, manual social-proof count, manage booking confirmations, and upload private personalized ebooks.
           </p>
         </div>
 
@@ -278,17 +323,167 @@ export const AdminConsultancyPanel: React.FC<AdminConsultancyPanelProps> = ({
               </div>
               <div>
                 <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                  Consultant Avatar / Portrait URL (Optional)
+                  Initials Badge Text (Default: BL)
                 </label>
                 <input
                   type="text"
-                  value={draft.consultantAvatarUrl}
-                  onChange={(e) => setDraft({ ...draft, consultantAvatarUrl: e.target.value })}
-                  placeholder="https://..."
-                  className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px]"
+                  maxLength={4}
+                  value={draft.consultantInitials ?? 'BL'}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      consultantInitials: e.target.value.toUpperCase().replace(/\s+/g, '').slice(0, 4),
+                    })
+                  }
+                  placeholder="BL"
+                  className="w-full h-9 px-3 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[13px] uppercase font-mono tracking-wider"
                 />
               </div>
             </div>
+
+            {/* Editable Consultant Avatar Controls (Initials vs Profile Photo) */}
+            {(() => {
+              const previewUrlCheck = validateSafeImageUrl(draft.consultantAvatarUrl);
+              const hasValidPreviewPhoto =
+                previewUrlCheck.valid && Boolean(previewUrlCheck.normalized) && !avatarImgBroken;
+              const showingPhoto = draft.consultantAvatarMode === 'photo' && hasValidPreviewPhoto;
+              const previewInitials =
+                (draft.consultantInitials || '').trim().toUpperCase().slice(0, 4) || 'BL';
+
+              return (
+                <div className="p-3.5 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="lbl text-[10px] text-[var(--cobalt)]">
+                      Consultant Avatar ({draft.consultantName || 'Dr. Bharti Lodhi'})
+                    </div>
+                    <div className="inline-flex border border-[var(--rule-soft)] bg-[var(--paper)]">
+                      <button
+                        type="button"
+                        onClick={() => setDraft({ ...draft, consultantAvatarMode: 'initials' })}
+                        className={`h-7 px-3 lbl text-[9px] border-0 cursor-pointer transition-colors ${
+                          draft.consultantAvatarMode !== 'photo'
+                            ? 'bg-[var(--cobalt)] text-white'
+                            : 'bg-transparent text-[var(--ink)] hover:bg-[var(--sheet)]'
+                        }`}
+                      >
+                        Initials Badge
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDraft({ ...draft, consultantAvatarMode: 'photo' })}
+                        className={`h-7 px-3 lbl text-[9px] border-0 border-l border-[var(--rule-soft)] cursor-pointer transition-colors ${
+                          draft.consultantAvatarMode === 'photo'
+                            ? 'bg-[var(--cobalt)] text-white'
+                            : 'bg-transparent text-[var(--ink)] hover:bg-[var(--sheet)]'
+                        }`}
+                      >
+                        Profile Photo
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+                    <div className="shrink-0 flex items-center gap-3">
+                      {showingPhoto ? (
+                        <img
+                          src={previewUrlCheck.normalized}
+                          alt={draft.consultantName || 'Dr. Bharti Lodhi'}
+                          onError={() => setAvatarImgBroken(true)}
+                          className="w-16 h-16 object-cover border border-[var(--rule)] bg-[var(--paper)]"
+                        />
+                      ) : (
+                        <div
+                          aria-label="Consultant initials avatar preview"
+                          className="w-16 h-16 bg-[#171614] text-[#E7C983] border border-[#D8B66B]/60 flex items-center justify-center font-serif-editorial text-2xl"
+                        >
+                          {previewInitials}
+                        </div>
+                      )}
+                      <div className="text-[11.5px] text-[var(--muted)] sm:hidden">
+                        Live preview ({draft.consultantAvatarMode === 'photo' ? 'Photo mode' : 'Initials mode'})
+                      </div>
+                    </div>
+
+                    <div className="flex-1 min-w-0 space-y-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="h-8 px-3 bg-[var(--ink)] text-[var(--paper)] lbl text-[9.5px] inline-flex items-center gap-1.5 cursor-pointer hover:bg-[var(--cobalt)] transition-colors">
+                          <ImageIcon className="w-3.5 h-3.5" />
+                          <span>
+                            {uploadingAvatar
+                              ? 'Optimizing Photo...'
+                              : draft.consultantAvatarUrl
+                                ? 'Replace Photo'
+                                : 'Upload Profile Photo'}
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+                            disabled={uploadingAvatar}
+                            className="sr-only"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              e.target.value = '';
+                              if (f) void handleAvatarFileUpload(f);
+                            }}
+                          />
+                        </label>
+
+                        {draft.consultantAvatarUrl && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAvatarImgBroken(false);
+                              setDraft({
+                                ...draft,
+                                consultantAvatarUrl: '',
+                                consultantAvatarMode: 'initials',
+                              });
+                            }}
+                            className="h-8 px-3 bg-transparent border border-[var(--vermilion)]/60 text-[var(--vermilion)] lbl text-[9.5px] inline-flex items-center gap-1.5 cursor-pointer hover:bg-[var(--vermilion)] hover:text-white transition-colors"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Remove Photo</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div>
+                        <label className="lbl text-[9px] text-[var(--muted)] block mb-1">
+                          Or Paste Profile Photo URL (HTTPS or /assets/...)
+                        </label>
+                        <input
+                          type="text"
+                          value={draft.consultantAvatarUrl.startsWith('data:') ? '' : draft.consultantAvatarUrl}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setAvatarImgBroken(false);
+                            setDraft({
+                              ...draft,
+                              consultantAvatarUrl: val,
+                              consultantAvatarMode: val.trim() ? 'photo' : draft.consultantAvatarMode,
+                            });
+                          }}
+                          placeholder={
+                            draft.consultantAvatarUrl.startsWith('data:')
+                              ? 'Uploaded photo stored in CMS (paste URL here to replace)'
+                              : 'https://...'
+                          }
+                          className="w-full h-8 px-2.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12px]"
+                        />
+                      </div>
+
+                      {draft.consultantAvatarMode === 'photo' && !hasValidPreviewPhoto && (
+                        <div className="text-[11.5px] text-[var(--vermilion)]">
+                          {draft.consultantAvatarUrl
+                            ? previewUrlCheck.error || 'Selected photo could not be loaded; upload a photo or switch to Initials Badge.'
+                            : 'Upload a profile photo or paste a valid URL, or switch to Initials Badge.'}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
 
             <div>
               <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
@@ -356,29 +551,14 @@ export const AdminConsultancyPanel: React.FC<AdminConsultancyPanelProps> = ({
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                  Available Dates (one YYYY-MM-DD per line)
-                </label>
-                <textarea
-                  rows={4}
-                  value={datesText}
-                  onChange={(e) => setDatesText(e.target.value)}
-                  className="w-full p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px] font-mono"
-                />
+            <div className="p-3.5 bg-[var(--sheet)] border border-[var(--rule-soft)] space-y-1">
+              <div className="lbl text-[10px] text-[var(--cobalt)] inline-flex items-center gap-1.5">
+                <Calendar className="w-3.5 h-3.5" />
+                <span>Automatic Rolling 365-Day Date &amp; Customer Local Time Selection Active</span>
               </div>
-              <div>
-                <label className="lbl text-[10px] text-[var(--muted)] block mb-1">
-                  Available Time Slots (one per line)
-                </label>
-                <textarea
-                  rows={4}
-                  value={slotsText}
-                  onChange={(e) => setSlotsText(e.target.value)}
-                  className="w-full p-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] text-[12.5px]"
-                />
-              </div>
+              <p className="text-[12px] text-[var(--muted)] m-0 leading-relaxed">
+                Customers can choose any upcoming date from today through the next 365 days and pick their preferred session time in their local timezone. Submitted requests arrive as <strong>Pending Confirmation</strong> under the Bookings tab.
+              </p>
             </div>
 
             <div className="p-3.5 bg-[var(--sheet)] border border-[var(--cobalt)]/35 space-y-2">
@@ -478,13 +658,31 @@ export const AdminConsultancyPanel: React.FC<AdminConsultancyPanelProps> = ({
                         <span className="lbl text-[8.5px] px-1.5 py-0.5 border border-[var(--rule)]">
                           Payment: {b.payment_status}
                         </span>
-                        <span className="lbl text-[8.5px] px-1.5 py-0.5 border border-[var(--rule-soft)]">
-                          Session: {b.session_status}
+                        <span
+                          className={`lbl text-[8.5px] px-1.5 py-0.5 border ${
+                            b.session_status === 'confirmed'
+                              ? 'border-[#173A2B] text-[#173A2B] bg-[#173A2B]/5'
+                              : b.session_status === 'pending'
+                                ? 'border-[var(--cobalt)] text-[var(--cobalt)]'
+                                : 'border-[var(--rule-soft)]'
+                          }`}
+                        >
+                          {b.session_status === 'pending'
+                            ? 'Pending Confirmation'
+                            : b.session_status === 'confirmed'
+                              ? 'Confirmed Appointment'
+                              : `Session: ${b.session_status}`}
                         </span>
                       </div>
                       <div className="text-[12px] text-[var(--muted)]">
-                        {b.customer_name} ({b.customer_email}) · {b.session_date} · {b.session_slot} ·{' '}
-                        {formatInrAmount(b.fee_inr)}
+                        {b.customer_name} ({b.customer_email}) ·{' '}
+                        <span className="text-[var(--ink)] font-medium">
+                          {b.session_status === 'confirmed'
+                            ? 'Confirmed Date & Time:'
+                            : 'Requested Date & Time:'}{' '}
+                          {formatReadableConsultancyDate(b.session_date)} · {b.session_slot}
+                        </span>{' '}
+                        · {formatInrAmount(b.fee_inr)}
                       </div>
                     </div>
                   </div>
@@ -525,8 +723,8 @@ export const AdminConsultancyPanel: React.FC<AdminConsultancyPanelProps> = ({
                       aria-label={`Session status for ${b.booking_code}`}
                       className="h-8 px-2.5 bg-[var(--sheet)] border border-[var(--rule-soft)] lbl text-[9.5px]"
                     >
-                      <option value="pending">Session: Pending</option>
-                      <option value="confirmed">Session: Confirmed</option>
+                      <option value="pending">Session: Pending Confirmation</option>
+                      <option value="confirmed">Session: Confirmed Appointment</option>
                       <option value="completed">Session: Completed</option>
                       <option value="cancelled">Session: Cancelled</option>
                     </select>

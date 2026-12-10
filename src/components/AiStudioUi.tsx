@@ -198,20 +198,40 @@ export const AiSupportChatbotDock: React.FC<AiSupportChatbotDockProps> = ({
 interface AiWorkspaceSectionProps {
   config?: AiModulesConfig;
   user: CustomerUser | null;
+  supportEmail?: string;
+  onNavigateSupport?: () => void;
   onRequestLogin: () => void;
   onNotify?: (msg: string, tone?: 'info' | 'error') => void;
 }
 
-type WorkspaceToolId = 'RESEARCH' | 'DOCS' | 'AUDIO';
+type WorkspaceToolId = 'SUPPORT' | 'RESEARCH' | 'DOCS' | 'AUDIO';
+
+// Hidden tools are intentionally kept in code for future reintroduction
+const SHOW_ARCHIVED_AI_TOOLS = false;
 
 export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
   config = DEFAULT_AI_MODULES_CONFIG,
   user,
+  supportEmail = 'support@aurax.editions',
+  onNavigateSupport,
   onRequestLogin,
   onNotify,
 }) => {
   const availableCards = [
-    ...(config.researchEnabled
+    ...(config.chatbotEnabled
+      ? [
+          {
+            id: 'SUPPORT' as const,
+            eyebrow: 'AuraX Concierge',
+            title: 'Customer Support AI',
+            description:
+              'Instant answers on AuraX catalog editions, formats, FAQs, 1:1 consultancy details, and your signed-in order status.',
+            actionLabel: 'Open Support AI',
+            icon: MessageSquare,
+          },
+        ]
+      : []),
+    ...(SHOW_ARCHIVED_AI_TOOLS && config.researchEnabled
       ? [
           {
             id: 'RESEARCH' as const,
@@ -224,7 +244,7 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
           },
         ]
       : []),
-    ...(config.documentAnalyzerEnabled
+    ...(SHOW_ARCHIVED_AI_TOOLS && config.documentAnalyzerEnabled
       ? [
           {
             id: 'DOCS' as const,
@@ -241,12 +261,12 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
       ? [
           {
             id: 'AUDIO' as const,
-            eyebrow: 'Speech-to-Text & AI Voice',
-            title: 'Audio Studio',
+            eyebrow: 'AuraX AI Voice',
+            title: 'Text-to-Audio',
             description:
-              'Transcribe uploaded recordings into text or generate natural AI voice audio using Gemini speech models.',
-            actionLabel: 'Open Audio Studio',
-            icon: Headphones,
+              'Convert notes, scripts, or study summaries into natural studio speech with AuraX AI.',
+            actionLabel: 'Open Text-to-Audio',
+            icon: Volume2,
           },
         ]
       : []),
@@ -254,7 +274,17 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
 
   const [activeTool, setActiveTool] = useState<WorkspaceToolId | null>(null);
 
-  // Document Analyzer State
+  // Inline Customer Support AI State
+  const [inlineChatInput, setInlineChatInput] = useState('');
+  const [inlineChatSending, setInlineChatSending] = useState(false);
+  const [inlineChatTurns, setInlineChatTurns] = useState<AiChatTurn[]>([
+    {
+      role: 'model',
+      text: 'Hello — I can help with AuraX catalog editions, formats, FAQs, 1:1 personal consultancy details, or checking your signed-in order unlock status.',
+    },
+  ]);
+
+  // Document Analyzer State (archived from visible UI)
   const [docFile, setDocFile] = useState<File | null>(null);
   const [docMode, setDocMode] = useState<'summary' | 'tables' | 'qa'>('summary');
   const [docQuestion, setDocQuestion] = useState('');
@@ -264,8 +294,8 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
   const [documents, setDocuments] = useState<AiDocumentRecord[]>([]);
   const [selectedDoc, setSelectedDoc] = useState<AiDocumentRecord | null>(null);
 
-  // Audio Studio — Speech-to-Text & Text-to-Audio State
-  const [audioStudioTab, setAudioStudioTab] = useState<'STT' | 'TTS'>('STT');
+  // Audio Studio — Speech-to-Text (archived from visible UI) & Text-to-Audio State
+  const [audioStudioTab, setAudioStudioTab] = useState<'STT' | 'TTS'>('TTS');
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [audioLang, setAudioLang] = useState('auto');
   const [audioLoading, setAudioLoading] = useState(false);
@@ -274,7 +304,7 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
   const [transcripts, setTranscripts] = useState<AiTranscriptRecord[]>([]);
   const [selectedTranscript, setSelectedTranscript] = useState<AiTranscriptRecord | null>(null);
 
-  // Audio Studio — Text-to-Audio State (gemini-3.8-flash-lite-tts)
+  // Text-to-Audio State (backend speech synthesis model)
   const [ttsText, setTtsText] = useState('');
   const [ttsVoice, setTtsVoice] = useState<TtsVoiceOption['id']>('Kore');
   const [ttsLanguage, setTtsLanguage] = useState<TtsLanguage>('English');
@@ -312,6 +342,9 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
       setTtsResult(null);
       return;
     }
+    if (!SHOW_ARCHIVED_AI_TOOLS) {
+      return;
+    }
     void listMyAiDocuments().then((res) => {
       if (res.ok && res.documents) {
         setDocuments(res.documents);
@@ -345,6 +378,33 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
         block: 'nearest',
       });
     }, 40);
+  };
+
+  const handleInlineSupportSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = inlineChatInput.trim();
+    if (!trimmed || inlineChatSending) return;
+
+    const nextHistory: AiChatTurn[] = [...inlineChatTurns, { role: 'user', text: trimmed }];
+    setInlineChatTurns(nextHistory);
+    setInlineChatInput('');
+    setInlineChatSending(true);
+
+    const res = await sendAiSupportChat(trimmed, inlineChatTurns.slice(-8));
+    setInlineChatSending(false);
+    if (!res.ok || !res.reply) {
+      setInlineChatTurns((prev) => [
+        ...prev,
+        {
+          role: 'model',
+          text:
+            res.error ||
+            `I could not reach AuraX AI right now. For direct help, open our Support Desk or email ${supportEmail}.`,
+        },
+      ]);
+      return;
+    }
+    setInlineChatTurns((prev) => [...prev, { role: 'model', text: res.reply! }]);
   };
 
   const handleAnalyzeDoc = async (e: React.FormEvent) => {
@@ -572,23 +632,27 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
             <div className="max-w-2xl">
               <p className="lbl text-[#D8B66B] mb-2 flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>Private AI Suite</span>
+                <span>AuraX AI Suite</span>
               </p>
               <h2 className="font-serif-editorial text-4xl sm:text-5xl tracking-tight leading-none m-0 text-[#F4EFE4]">
                 AI Workspace
               </h2>
               <p className="text-[15px] leading-relaxed text-[#C8C0B0] mt-3 mb-0">
-                Powerful AI tools to research, analyze and work smarter.
+                Intelligent AuraX AI tools for instant catalog support and natural voice audio.
               </p>
             </div>
             <div className="lbl text-[9.5px] text-[#E7C983] border border-[#D8B66B]/35 bg-[#100F0D] px-3.5 py-2 self-start lg:self-end">
-              Isolated User Workspace · Paid Editions Protected
+              AuraX AI Workspace · Paid Editions Protected
             </div>
           </div>
         </RevealBlock>
 
-        {/* 3 Separate Clickable AI Tool Cards */}
-        <StaggerGrid className="grid grid-cols-1 md:grid-cols-3 gap-5">
+        {/* Active AuraX AI Tool Cards */}
+        <StaggerGrid
+          className={`grid grid-cols-1 ${
+            availableCards.length >= 2 ? 'md:grid-cols-2' : 'max-w-2xl'
+          } gap-5`}
+        >
           {availableCards.map((card) => {
             const Icon = card.icon;
             const isSelected = activeTool === card.id;
@@ -667,8 +731,68 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
               </button>
             </div>
 
-            {/* AI-Assisted Research Interface */}
-            {activeTool === 'RESEARCH' && config.researchEnabled && (
+            {/* Customer Support AI Workspace Interface */}
+            {activeTool === 'SUPPORT' && config.chatbotEnabled && (
+              <div className="bg-[var(--sheet)] border border-[var(--rule)] p-5 sm:p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--rule-soft)]">
+                  <p className="text-[12.5px] text-[var(--muted)] m-0">
+                    Ask AuraX AI about editions, formats, FAQs, 1:1 consultancy, or your signed-in order status.
+                  </p>
+                  {onNavigateSupport && (
+                    <button
+                      type="button"
+                      onClick={onNavigateSupport}
+                      className="bg-transparent border-0 p-0 lbl text-[9.5px] text-[var(--cobalt)] underline cursor-pointer shrink-0"
+                    >
+                      Human Support Ticket
+                    </button>
+                  )}
+                </div>
+
+                <div className="max-h-[340px] overflow-y-auto space-y-2.5 pr-1">
+                  {inlineChatTurns.map((turn, idx) => (
+                    <div
+                      key={idx}
+                      className={`p-3.5 text-[13px] leading-relaxed whitespace-pre-line ${
+                        turn.role === 'user'
+                          ? 'ml-8 bg-[var(--ink)] text-[var(--paper)] border border-[var(--ink)]'
+                          : 'mr-6 bg-[var(--paper)] text-[var(--ink)] border border-[var(--rule-soft)]'
+                      }`}
+                    >
+                      {turn.text}
+                    </div>
+                  ))}
+                  {inlineChatSending && (
+                    <div className="mr-6 p-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[12.5px] text-[var(--muted)] inline-flex items-center gap-2">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>AuraX AI is checking catalog &amp; order details...</span>
+                    </div>
+                  )}
+                </div>
+
+                <form onSubmit={handleInlineSupportSend} className="flex flex-col sm:flex-row gap-2.5 pt-2 border-t border-[var(--rule-soft)]">
+                  <input
+                    type="text"
+                    value={inlineChatInput}
+                    onChange={(e) => setInlineChatInput(e.target.value)}
+                    placeholder="Ask AuraX AI about editions, orders, or consultancy..."
+                    aria-label="Ask AuraX Customer Support AI"
+                    className="flex-1 h-10 px-3.5 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13.5px] text-[var(--ink)] focus:border-[var(--cobalt)] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={inlineChatSending || !inlineChatInput.trim()}
+                    className="h-10 px-5 bg-[var(--cobalt)] text-white border-0 lbl text-[10px] inline-flex items-center justify-center gap-2 cursor-pointer hover:bg-[var(--ink)] transition-colors disabled:opacity-50 shrink-0"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Send</span>
+                  </button>
+                </form>
+              </div>
+            )}
+
+            {/* AI-Assisted Research Interface (archived from visible UI) */}
+            {SHOW_ARCHIVED_AI_TOOLS && activeTool === 'RESEARCH' && config.researchEnabled && (
               <div className="space-y-6">
                 <form
                   onSubmit={handleRunResearch}
@@ -749,8 +873,8 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
               </div>
             )}
 
-            {/* Document Analyzer Interface */}
-            {activeTool === 'DOCS' && config.documentAnalyzerEnabled && (
+            {/* Document Analyzer Interface (archived from visible UI) */}
+            {SHOW_ARCHIVED_AI_TOOLS && activeTool === 'DOCS' && config.documentAnalyzerEnabled && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
                 <form
                   onSubmit={handleAnalyzeDoc}
@@ -959,9 +1083,10 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
               </div>
             )}
 
-            {/* Audio Studio (Audio-to-Text + Text-to-Audio) */}
+            {/* Text-to-Audio Interface (Speech-to-Text kept archived in code) */}
             {activeTool === 'AUDIO' && config.audioTranscriptionEnabled && (
               <div className="space-y-6">
+                {SHOW_ARCHIVED_AI_TOOLS && (
                 <div className="inline-flex border border-[var(--rule)] bg-[var(--sheet)] p-1 gap-1">
                   <button
                     type="button"
@@ -988,15 +1113,16 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
                     <span>Text to Audio</span>
                   </button>
                 </div>
+                )}
 
-                {audioStudioTab === 'STT' ? (
+                {SHOW_ARCHIVED_AI_TOOLS && audioStudioTab === 'STT' ? (
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
                     <form
                       onSubmit={handleTranscribeAudio}
                       className="lg:col-span-5 bg-[var(--sheet)] border border-[var(--rule)] p-5 sm:p-6 space-y-4"
                     >
                       <p className="text-[12.5px] text-[var(--muted)] m-0 leading-relaxed">
-                        Upload lectures, voice memos, or interviews (.mp3, .wav, .m4a, .ogg, .webm, .aac, .flac) for speech-to-text transcripts via Gemini Speech Transcription.
+                        Upload lectures, voice memos, or interviews (.mp3, .wav, .m4a, .ogg, .webm, .aac, .flac) for speech-to-text transcripts via AuraX AI Speech Transcription.
                       </p>
 
                       {!user && (
@@ -1171,7 +1297,7 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
                       className="lg:col-span-6 bg-[var(--sheet)] border border-[var(--rule)] p-5 sm:p-6 space-y-4"
                     >
                       <p className="text-[12.5px] text-[var(--muted)] m-0 leading-relaxed">
-                        Convert notes, scripts, or study summaries into natural studio speech using Gemini Text-to-Speech. Generated audio stays strictly in your current browser session.
+                        Convert notes, scripts, or study summaries into natural studio speech using AuraX AI Text-to-Audio. Generated audio stays strictly in your current browser session.
                       </p>
 
                       {!user && (
@@ -1295,7 +1421,7 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
                           />
 
                           <p className="text-[11.5px] text-[var(--muted)] m-0">
-                            Format: 24 kHz mono WAV ({ttsResult.model}). Audio is generated per request and is never stored publicly.
+                            Format: 24 kHz mono WAV · AuraX AI Voice. Audio is generated per request and is never stored publicly.
                           </p>
                         </div>
                       ) : (
@@ -1310,6 +1436,27 @@ export const AiWorkspaceSection: React.FC<AiWorkspaceSectionProps> = ({
             )}
           </div>
         )}
+
+        {/* Coming Soon Showcase */}
+        <RevealBlock>
+          <div className="bg-[#1B1916] border border-[#D8B66B]/30 px-6 py-7 sm:px-8 sm:py-8 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="space-y-1.5">
+              <div className="lbl text-[9.5px] text-[#D8B66B] inline-flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>AuraX AI Roadmap</span>
+              </div>
+              <h3 className="font-serif-editorial text-2xl sm:text-3xl text-[#F4EFE4] m-0 leading-tight">
+                More AI Tools Coming Soon
+              </h3>
+              <p className="text-[13.5px] leading-relaxed text-[#C8C0B0] m-0">
+                More intelligent tools are on their way. Stay tuned for what&apos;s next.
+              </p>
+            </div>
+            <div className="lbl text-[9.5px] text-[#E7C983] border border-[#D8B66B]/35 bg-[#100F0D] px-3.5 py-2 self-start md:self-center shrink-0">
+              In Active Development
+            </div>
+          </div>
+        </RevealBlock>
       </div>
     </section>
   );

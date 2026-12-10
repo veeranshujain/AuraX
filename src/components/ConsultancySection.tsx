@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   CheckCircle2,
@@ -12,8 +12,18 @@ import {
   Sparkles,
   UserCheck,
 } from 'lucide-react';
-import { type ConsultancyConfig, DEFAULT_CONSULTANCY_CONFIG } from '../data/upgradeDefaults';
-import { formatInrPrice } from '../data/products';
+import {
+  type ConsultancyConfig,
+  DEFAULT_CONSULTANCY_CONFIG,
+  addLocalDays,
+  formatLocalYmd,
+  formatReadableConsultancyDate,
+  getConsultancyDateBounds,
+  getConsultancyTimeOptions,
+  getLocalTimezoneInfo,
+  normalizeConsultancyConfig,
+} from '../data/upgradeDefaults';
+import { formatInrPrice, validateSafeImageUrl } from '../data/products';
 import {
   type ConsultancyBookingRecord,
   createConsultancyBooking,
@@ -34,6 +44,9 @@ interface ConsultancySectionProps {
   onNotify?: (msg: string, tone?: 'info' | 'error') => void;
 }
 
+const SUBMITTED_CONFIRMATION_MESSAGE =
+  'Your preferred session date and time have been submitted successfully. Our team will arrange your session accordingly. If any scheduling issue arises from our side, we may contact you to coordinate a revised time.';
+
 export const ConsultancySection: React.FC<ConsultancySectionProps> = ({
   config = DEFAULT_CONSULTANCY_CONFIG,
   user,
@@ -41,33 +54,71 @@ export const ConsultancySection: React.FC<ConsultancySectionProps> = ({
   onOpenLibraryConsultancy,
   onNotify,
 }) => {
+  const normalizedCfg = useMemo(() => normalizeConsultancyConfig(config), [config]);
   const [mode, setMode] = useState<'BOOK' | 'ENQUIRY'>('BOOK');
+  const [avatarImgBroken, setAvatarImgBroken] = useState(false);
 
-  const safeDates = useMemo(() => {
-    if (Array.isArray(config.availableDates) && config.availableDates.length > 0) {
-      return config.availableDates;
-    }
-    return DEFAULT_CONSULTANCY_CONFIG.availableDates;
-  }, [config.availableDates]);
+  // Track current calendar day in visitor's local timezone so date bounds roll forward automatically every day
+  const [todayKey, setTodayKey] = useState(() => formatLocalYmd(new Date()));
 
-  const safeSlots = useMemo(() => {
-    if (Array.isArray(config.availableTimeSlots) && config.availableTimeSlots.length > 0) {
-      return config.availableTimeSlots;
-    }
-    return DEFAULT_CONSULTANCY_CONFIG.availableTimeSlots;
-  }, [config.availableTimeSlots]);
+  useEffect(() => {
+    const syncDay = () => {
+      const current = formatLocalYmd(new Date());
+      setTodayKey((prev) => (prev === current ? prev : current));
+    };
+    const interval = window.setInterval(syncDay, 60_000);
+    window.addEventListener('focus', syncDay);
+    document.addEventListener('visibilitychange', syncDay);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', syncDay);
+      document.removeEventListener('visibilitychange', syncDay);
+    };
+  }, []);
+
+  useEffect(() => {
+    setAvatarImgBroken(false);
+  }, [normalizedCfg.consultantAvatarUrl, normalizedCfg.consultantAvatarMode]);
+
+  const dateBounds = useMemo(() => getConsultancyDateBounds(new Date()), [todayKey]);
+  const tzInfo = useMemo(() => getLocalTimezoneInfo(), [todayKey]);
 
   const [fullName, setFullName] = useState(user?.name || '');
   const [email, setEmail] = useState(user?.email || '');
   const [phoneOptional, setPhoneOptional] = useState('');
   const [topic, setTopic] = useState('');
   const [problemStatement, setProblemStatement] = useState('');
-  const [selectedDate, setSelectedDate] = useState(safeDates[0] || '');
-  const [selectedSlot, setSelectedSlot] = useState(safeSlots[0] || '');
+
+  const [selectedDate, setSelectedDate] = useState(() => {
+    const now = new Date();
+    const today = formatLocalYmd(now);
+    const todaySlots = getConsultancyTimeOptions(normalizedCfg.durationMinutes, today, now);
+    return todaySlots.length > 0 ? today : formatLocalYmd(addLocalDays(now, 1));
+  });
+
+  const timeOptions = useMemo(
+    () => getConsultancyTimeOptions(normalizedCfg.durationMinutes, selectedDate, new Date()),
+    [normalizedCfg.durationMinutes, selectedDate, todayKey],
+  );
+
+  const [selectedSlot, setSelectedSlot] = useState(() => {
+    const now = new Date();
+    const today = formatLocalYmd(now);
+    const todaySlots = getConsultancyTimeOptions(normalizedCfg.durationMinutes, today, now);
+    const initDate = todaySlots.length > 0 ? today : formatLocalYmd(addLocalDays(now, 1));
+    const opts =
+      todaySlots.length > 0
+        ? todaySlots
+        : getConsultancyTimeOptions(normalizedCfg.durationMinutes, initDate, now);
+    const preferred10Am = opts.find((o) => o.startMinutes === 600);
+    return preferred10Am?.slotValue || opts[0]?.slotValue || '';
+  });
+
   const [paymentRef, setPaymentRef] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [confirmedBooking, setConfirmedBooking] = useState<ConsultancyBookingRecord | null>(null);
+  const [submittedBooking, setSubmittedBooking] = useState<ConsultancyBookingRecord | null>(null);
   const [enquirySuccess, setEnquirySuccess] = useState(false);
 
   useEffect(() => {
@@ -78,17 +129,41 @@ export const ConsultancySection: React.FC<ConsultancySectionProps> = ({
   }, [user]);
 
   useEffect(() => {
-    if (!selectedDate && safeDates[0]) setSelectedDate(safeDates[0]);
-  }, [safeDates, selectedDate]);
+    setSelectedDate((prev) => {
+      if (!prev || prev < dateBounds.minDate) {
+        const now = new Date();
+        const todaySlots = getConsultancyTimeOptions(
+          normalizedCfg.durationMinutes,
+          dateBounds.minDate,
+          now,
+        );
+        return todaySlots.length > 0
+          ? dateBounds.minDate
+          : formatLocalYmd(addLocalDays(now, 1));
+      }
+      if (prev > dateBounds.maxDate) {
+        return dateBounds.maxDate;
+      }
+      return prev;
+    });
+  }, [dateBounds.minDate, dateBounds.maxDate, normalizedCfg.durationMinutes]);
 
   useEffect(() => {
-    if (!selectedSlot && safeSlots[0]) setSelectedSlot(safeSlots[0]);
-  }, [safeSlots, selectedSlot]);
+    if (timeOptions.length === 0) {
+      if (selectedSlot !== '') setSelectedSlot('');
+      return;
+    }
+    const stillValid = timeOptions.some((o) => o.slotValue === selectedSlot);
+    if (!stillValid) {
+      const preferred10Am = timeOptions.find((o) => o.startMinutes === 600);
+      setSelectedSlot(preferred10Am?.slotValue || timeOptions[0].slotValue);
+    }
+  }, [timeOptions, selectedSlot]);
 
-  if (!config.enabled) return null;
+  if (!normalizedCfg.enabled) return null;
 
   const isValidPaymentUrl = (() => {
-    const raw = (config.paymentLink || '').trim();
+    const raw = (normalizedCfg.paymentLink || '').trim();
     if (!raw) return false;
     try {
       const parsed = new URL(raw);
@@ -100,6 +175,8 @@ export const ConsultancySection: React.FC<ConsultancySectionProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current || submitting) return;
+
     setErrorMsg(null);
     setEnquirySuccess(false);
 
@@ -117,56 +194,74 @@ export const ConsultancySection: React.FC<ConsultancySectionProps> = ({
       return;
     }
 
+    if (selectedDate && (selectedDate < dateBounds.minDate || selectedDate > dateBounds.maxDate)) {
+      setErrorMsg(
+        `Please select a date between ${dateBounds.minDisplay} and ${dateBounds.maxDisplay}.`,
+      );
+      return;
+    }
+
+    if (mode === 'BOOK' && (!selectedDate || !selectedSlot)) {
+      setErrorMsg('Please choose an upcoming date and your preferred session time.');
+      return;
+    }
+
+    submitLockRef.current = true;
     setSubmitting(true);
-    if (mode === 'ENQUIRY') {
-      const res = await submitConsultancyEnquiry({
-        fullName: fullName.trim(),
-        email: email.trim(),
-        phoneOptional: phoneOptional.trim() || undefined,
-        topic: topic.trim(),
-        problemStatement: problemStatement.trim(),
-        preferredDate: selectedDate || undefined,
-        preferredSlot: selectedSlot || undefined,
-      });
-      setSubmitting(false);
-      if (!res.ok) {
-        setErrorMsg(res.error || 'Could not submit enquiry.');
+    try {
+      if (mode === 'ENQUIRY') {
+        const res = await submitConsultancyEnquiry({
+          fullName: fullName.trim(),
+          email: email.trim(),
+          phoneOptional: phoneOptional.trim() || undefined,
+          topic: topic.trim(),
+          problemStatement: problemStatement.trim(),
+          preferredDate: selectedDate || undefined,
+          preferredSlot: selectedSlot || undefined,
+        });
+        if (!res.ok) {
+          setErrorMsg(res.error || 'Could not submit enquiry.');
+          return;
+        }
+        setEnquirySuccess(true);
+        setTopic('');
+        setProblemStatement('');
+        onNotify?.('Your personal consultancy enquiry has been submitted.');
         return;
       }
-      setEnquirySuccess(true);
+
+      const res = await createConsultancyBooking({
+        customerName: fullName.trim() || user?.name || 'Member',
+        customerEmail: email.trim() || user?.email || '',
+        topic: topic.trim(),
+        problemStatement: problemStatement.trim(),
+        sessionDate: selectedDate,
+        sessionSlot: selectedSlot,
+        paymentReference: paymentRef.trim() || undefined,
+      });
+      if (!res.ok || !res.booking) {
+        setErrorMsg(res.error || 'Unable to submit booking request.');
+        return;
+      }
+      setSubmittedBooking(res.booking);
       setTopic('');
       setProblemStatement('');
-      onNotify?.('Your personal consultancy enquiry has been submitted.');
-      return;
+      setPaymentRef('');
+      onNotify?.(
+        `Preferred slot request ${res.booking.booking_code} submitted (Pending confirmation). Track it inside My Digital Library.`,
+      );
+    } finally {
+      setSubmitting(false);
+      submitLockRef.current = false;
     }
-
-    const res = await createConsultancyBooking({
-      customerName: fullName.trim() || user?.name || 'Member',
-      customerEmail: email.trim() || user?.email || '',
-      topic: topic.trim(),
-      problemStatement: problemStatement.trim(),
-      sessionDate: selectedDate,
-      sessionSlot: selectedSlot,
-      paymentReference: paymentRef.trim() || undefined,
-    });
-    setSubmitting(false);
-    if (!res.ok || !res.booking) {
-      setErrorMsg(res.error || 'Unable to book session.');
-      return;
-    }
-    setConfirmedBooking(res.booking);
-    setTopic('');
-    setProblemStatement('');
-    setPaymentRef('');
-    onNotify?.(`Booking ${res.booking.booking_code} registered. Track it inside My Digital Library.`);
   };
 
-  const initials = (config.consultantName || 'Dr. Bharti Lodhi')
-    .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase() || '')
-    .join('');
+  const avatarCheck = validateSafeImageUrl(normalizedCfg.consultantAvatarUrl);
+  const showAvatarPhoto =
+    normalizedCfg.consultantAvatarMode === 'photo' &&
+    avatarCheck.valid &&
+    Boolean(avatarCheck.normalized) &&
+    !avatarImgBroken;
 
   return (
     <section
@@ -179,14 +274,14 @@ export const ConsultancySection: React.FC<ConsultancySectionProps> = ({
           <div>
             <p className="lbl text-[var(--cobalt)] mb-2 flex items-center gap-1.5">
               <UserCheck className="w-3.5 h-3.5" />
-              <span>{config.sectionEyebrow || DEFAULT_CONSULTANCY_CONFIG.sectionEyebrow}</span>
+              <span>{normalizedCfg.sectionEyebrow || DEFAULT_CONSULTANCY_CONFIG.sectionEyebrow}</span>
             </p>
             <h2 className="font-serif-editorial text-4xl sm:text-5xl tracking-tight leading-none m-0">
-              {config.sectionHeading || '1:1 Personal Consultancy'}
+              {normalizedCfg.sectionHeading || '1:1 Personal Consultancy'}
             </h2>
           </div>
           <p className="text-[13.5px] leading-relaxed text-[var(--muted)] max-w-lg m-0">
-            {config.sectionSubheading}
+            {normalizedCfg.sectionSubheading}
           </p>
         </div>
         <AnimatedHairline />
@@ -197,10 +292,10 @@ export const ConsultancySection: React.FC<ConsultancySectionProps> = ({
         <div className="mt-6 p-4 sm:px-6 bg-[var(--sheet)] border border-[var(--rule)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-baseline gap-2.5 flex-wrap">
             <span className="font-serif-editorial text-3xl sm:text-4xl text-[var(--cobalt)] tabular-nums leading-none">
-              {Number(config.socialProofCount || 0).toLocaleString('en-IN')}+
+              {Number(normalizedCfg.socialProofCount || 0).toLocaleString('en-IN')}+
             </span>
             <span className="text-[14px] text-[var(--ink)] font-medium">
-              {config.socialProofLabel}
+              {normalizedCfg.socialProofLabel}
             </span>
           </div>
           <span className="lbl text-[9.5px] text-[var(--muted)] inline-flex items-center gap-1.5 shrink-0">
@@ -215,88 +310,89 @@ export const ConsultancySection: React.FC<ConsultancySectionProps> = ({
         <RevealBlock delay={0.08} className="lg:col-span-5 space-y-5">
           <InteractiveTiltSurface>
             <div className="about-3d-card p-6 sm:p-7 border border-[var(--rule)] space-y-5">
-            <div className="flex items-start gap-4">
-              {config.consultantAvatarUrl ? (
-                <img
-                  src={config.consultantAvatarUrl}
-                  alt={config.consultantName}
-                  className="w-16 h-16 object-cover border border-[var(--rule)] shrink-0"
-                />
-              ) : (
-                <div
-                  aria-hidden="true"
-                  className="w-16 h-16 bg-[#171614] text-[#E7C983] border border-[#D8B66B]/60 flex items-center justify-center font-serif-editorial text-2xl shrink-0"
-                >
-                  {initials || 'BL'}
-                </div>
-              )}
-              <div className="min-w-0">
-                <div className="lbl text-[9px] text-[var(--cobalt)]">Lead Consultant</div>
-                <h3 className="font-serif-editorial text-2xl sm:text-3xl m-0 mt-0.5 leading-tight">
-                  {config.consultantName}
-                </h3>
-                <div className="text-[12.5px] text-[var(--muted)] mt-1">
-                  {config.consultantDesignation}
+              <div className="flex items-start gap-4">
+                {showAvatarPhoto ? (
+                  <img
+                    src={avatarCheck.normalized}
+                    alt={normalizedCfg.consultantName}
+                    onError={() => setAvatarImgBroken(true)}
+                    className="w-16 h-16 object-cover border border-[var(--rule)] shrink-0"
+                  />
+                ) : (
+                  <div
+                    aria-hidden="true"
+                    className="w-16 h-16 bg-[#171614] text-[#E7C983] border border-[#D8B66B]/60 flex items-center justify-center font-serif-editorial text-2xl shrink-0"
+                  >
+                    {normalizedCfg.consultantInitials || 'BL'}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <div className="lbl text-[9px] text-[var(--cobalt)]">Lead Consultant</div>
+                  <h3 className="font-serif-editorial text-2xl sm:text-3xl m-0 mt-0.5 leading-tight">
+                    {normalizedCfg.consultantName}
+                  </h3>
+                  <div className="text-[12.5px] text-[var(--muted)] mt-1">
+                    {normalizedCfg.consultantDesignation}
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <p className="text-[13.5px] leading-relaxed text-[var(--ink)] m-0">
-              {config.consultantBio}
-            </p>
+              <p className="text-[13.5px] leading-relaxed text-[var(--ink)] m-0">
+                {normalizedCfg.consultantBio}
+              </p>
 
-            <div className="grid grid-cols-2 gap-3 pt-2 border-t border-[var(--rule-soft)]">
-              <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)]">
-                <div className="lbl text-[9px] text-[var(--muted)] flex items-center gap-1">
-                  <Clock className="w-3 h-3 text-[var(--cobalt)]" />
-                  <span>Duration</span>
+              <div className="grid grid-cols-2 gap-3 pt-2 border-t border-[var(--rule-soft)]">
+                <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)]">
+                  <div className="lbl text-[9px] text-[var(--muted)] flex items-center gap-1">
+                    <Clock className="w-3 h-3 text-[var(--cobalt)]" />
+                    <span>Duration</span>
+                  </div>
+                  <div className="font-serif-editorial text-2xl tabular-nums mt-1">
+                    {normalizedCfg.durationMinutes} min
+                  </div>
                 </div>
-                <div className="font-serif-editorial text-2xl tabular-nums mt-1">
-                  {config.durationMinutes} min
+                <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)]">
+                  <div className="lbl text-[9px] text-[var(--muted)] flex items-center gap-1">
+                    <Sparkles className="w-3 h-3 text-[var(--vermilion)]" />
+                    <span>Session Fee</span>
+                  </div>
+                  <div className="font-serif-editorial text-2xl tabular-nums mt-1 text-[var(--cobalt)]">
+                    {formatInrPrice(normalizedCfg.feeInr)}
+                  </div>
                 </div>
               </div>
-              <div className="p-3 bg-[var(--paper)] border border-[var(--rule-soft)]">
-                <div className="lbl text-[9px] text-[var(--muted)] flex items-center gap-1">
-                  <Sparkles className="w-3 h-3 text-[var(--vermilion)]" />
-                  <span>Session Fee</span>
-                </div>
-                <div className="font-serif-editorial text-2xl tabular-nums mt-1 text-[var(--cobalt)]">
-                  {formatInrPrice(config.feeInr)}
-                </div>
-              </div>
-            </div>
 
-            <div className="space-y-2 text-[12.5px] pt-2 border-t border-[var(--rule-soft)]">
-              <div className="flex items-center gap-2 text-[var(--ink)]">
-                <Calendar className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0" />
-                <span>{config.availableDaysLabel}</span>
+              <div className="space-y-2 text-[12.5px] pt-2 border-t border-[var(--rule-soft)]">
+                <div className="flex items-center gap-2 text-[var(--ink)]">
+                  <Calendar className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0" />
+                  <span>{normalizedCfg.availableDaysLabel}</span>
+                </div>
+                <div className="flex items-center gap-2 text-[var(--ink)]">
+                  <Mail className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0" />
+                  <a
+                    href={`mailto:${normalizedCfg.consultantEmail}`}
+                    className="text-[var(--cobalt)] underline break-all"
+                  >
+                    {normalizedCfg.consultantEmail}
+                  </a>
+                </div>
+                <div className="flex items-center gap-2 text-[var(--muted)]">
+                  <FileText className="w-3.5 h-3.5 text-[var(--vermilion)] shrink-0" />
+                  <span>Private post-session personalized ebook unlocks strictly in your Library</span>
+                </div>
               </div>
-              <div className="flex items-center gap-2 text-[var(--ink)]">
-                <Mail className="w-3.5 h-3.5 text-[var(--cobalt)] shrink-0" />
+
+              {isValidPaymentUrl && (
                 <a
-                  href={`mailto:${config.consultantEmail}`}
-                  className="text-[var(--cobalt)] underline break-all"
+                  href={normalizedCfg.paymentLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full h-10 px-4 bg-[var(--paper)] border border-[var(--rule)] text-[var(--ink)] lbl text-[10px] inline-flex items-center justify-center gap-2 no-underline hover:bg-[var(--ink)] hover:text-[var(--paper)] transition-colors"
                 >
-                  {config.consultantEmail}
+                  <span>Open Test Payment Link ({formatInrPrice(normalizedCfg.feeInr)})</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
                 </a>
-              </div>
-              <div className="flex items-center gap-2 text-[var(--muted)]">
-                <FileText className="w-3.5 h-3.5 text-[var(--vermilion)] shrink-0" />
-                <span>Private post-session personalized ebook unlocks strictly in your Library</span>
-              </div>
-            </div>
-
-            {isValidPaymentUrl && (
-              <a
-                href={config.paymentLink}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="w-full h-10 px-4 bg-[var(--paper)] border border-[var(--rule)] text-[var(--ink)] lbl text-[10px] inline-flex items-center justify-center gap-2 no-underline hover:bg-[var(--ink)] hover:text-[var(--paper)] transition-colors"
-              >
-                <span>Open Test Payment Link ({formatInrPrice(config.feeInr)})</span>
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
-            )}
+              )}
             </div>
           </InteractiveTiltSurface>
         </RevealBlock>
@@ -347,22 +443,28 @@ export const ConsultancySection: React.FC<ConsultancySectionProps> = ({
             )}
           </div>
 
-          {confirmedBooking ? (
+          {submittedBooking ? (
             <div className="p-5 bg-[var(--paper)] border border-[var(--cobalt)] space-y-3">
-              <div className="lbl text-[10px] text-[var(--cobalt)] inline-flex items-center gap-1.5">
-                <CheckCircle2 className="w-4 h-4" />
-                <span>Session Request Registered · {confirmedBooking.booking_code}</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="lbl text-[10px] text-[var(--cobalt)] inline-flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Preferred Session Request Submitted · {submittedBooking.booking_code}</span>
+                </div>
+                <span className="lbl text-[8.5px] px-2 py-0.5 border border-[var(--cobalt)] text-[var(--cobalt)]">
+                  Status: Pending Admin Confirmation
+                </span>
               </div>
               <h3 className="font-serif-editorial text-2xl m-0">
-                {confirmedBooking.session_date} · {confirmedBooking.session_slot}
+                {formatReadableConsultancyDate(submittedBooking.session_date)} ·{' '}
+                {submittedBooking.session_slot}
               </h3>
-              <p className="text-[13px] text-[var(--ink)] leading-relaxed m-0">
-                {confirmedBooking.session_instructions || config.instructions}
+              <p className="text-[13.5px] text-[var(--ink)] leading-relaxed m-0">
+                {SUBMITTED_CONFIRMATION_MESSAGE}
               </p>
               <div className="flex flex-wrap gap-2.5 pt-2">
                 {isValidPaymentUrl && (
                   <a
-                    href={config.paymentLink}
+                    href={normalizedCfg.paymentLink}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="h-9 px-4 bg-[var(--cobalt)] text-white lbl text-[10px] inline-flex items-center gap-1.5 no-underline"
@@ -380,10 +482,10 @@ export const ConsultancySection: React.FC<ConsultancySectionProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setConfirmedBooking(null)}
+                  onClick={() => setSubmittedBooking(null)}
                   className="h-9 px-4 bg-transparent border border-[var(--rule)] lbl text-[10px] cursor-pointer"
                 >
-                  Book Another Slot
+                  Submit Another Request
                 </button>
               </div>
             </div>
@@ -430,38 +532,78 @@ export const ConsultancySection: React.FC<ConsultancySectionProps> = ({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label className="block space-y-1">
+                <label className="block space-y-1 min-w-0">
                   <span className="lbl text-[9.5px] text-[var(--muted)]">
-                    {mode === 'BOOK' ? 'Session Date' : 'Preferred Date (Optional)'}
+                    {mode === 'BOOK' ? 'Preferred Session Date' : 'Preferred Date (Optional)'}
                   </span>
-                  <select
+                  <input
+                    type="date"
+                    required={mode === 'BOOK'}
+                    min={dateBounds.minDate}
+                    max={dateBounds.maxDate}
                     value={selectedDate}
-                    onChange={(e) => setSelectedDate(e.target.value)}
-                    className="w-full h-10 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px] focus:border-[var(--cobalt)] focus:outline-none"
-                  >
-                    {safeDates.map((d) => (
-                      <option key={d} value={d}>
-                        {d}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setErrorMsg(null);
+                      if (!val) {
+                        setSelectedDate(dateBounds.minDate);
+                        return;
+                      }
+                      if (val < dateBounds.minDate) {
+                        setSelectedDate(dateBounds.minDate);
+                        setErrorMsg(
+                          'Past dates cannot be selected. Please pick today or an upcoming date.',
+                        );
+                        return;
+                      }
+                      if (val > dateBounds.maxDate) {
+                        setSelectedDate(dateBounds.maxDate);
+                        setErrorMsg(
+                          `Please select a date within the next 365 days (up to ${dateBounds.maxDisplay}).`,
+                        );
+                        return;
+                      }
+                      setSelectedDate(val);
+                    }}
+                    className="w-full min-w-0 h-10 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px] focus:border-[var(--cobalt)] focus:outline-none"
+                  />
+                  <span className="block text-[11px] text-[var(--muted)] leading-snug">
+                    {formatReadableConsultancyDate(selectedDate)} · Available today through{' '}
+                    {dateBounds.maxDisplay} (next 365 days)
+                  </span>
                 </label>
 
-                <label className="block space-y-1">
+                <label className="block space-y-1 min-w-0">
                   <span className="lbl text-[9.5px] text-[var(--muted)]">
-                    {mode === 'BOOK' ? 'Session Time Slot' : 'Preferred Slot (Optional)'}
+                    {mode === 'BOOK'
+                      ? `Preferred Session Time (${normalizedCfg.durationMinutes} min)`
+                      : 'Preferred Time (Optional)'}
                   </span>
                   <select
+                    required={mode === 'BOOK'}
+                    disabled={timeOptions.length === 0}
                     value={selectedSlot}
-                    onChange={(e) => setSelectedSlot(e.target.value)}
-                    className="w-full h-10 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px] focus:border-[var(--cobalt)] focus:outline-none"
+                    onChange={(e) => {
+                      setErrorMsg(null);
+                      setSelectedSlot(e.target.value);
+                    }}
+                    className="w-full min-w-0 h-10 px-3 bg-[var(--paper)] border border-[var(--rule-soft)] text-[13px] focus:border-[var(--cobalt)] focus:outline-none disabled:opacity-60"
                   >
-                    {safeSlots.map((slot) => (
-                      <option key={slot} value={slot}>
-                        {slot}
+                    {timeOptions.length === 0 ? (
+                      <option value="">
+                        No remaining times today — choose tomorrow or a later date
                       </option>
-                    ))}
+                    ) : (
+                      timeOptions.map((opt) => (
+                        <option key={opt.slotValue} value={opt.slotValue}>
+                          {opt.label}
+                        </option>
+                      ))
+                    )}
                   </select>
+                  <span className="block text-[11px] text-[var(--muted)] leading-snug">
+                    Your local timezone: {tzInfo.display}
+                  </span>
                 </label>
               </div>
 
@@ -520,7 +662,7 @@ export const ConsultancySection: React.FC<ConsultancySectionProps> = ({
               </label>
 
               <p className="text-[11.5px] text-[var(--muted)] m-0 leading-relaxed">
-                {config.instructions}
+                {normalizedCfg.instructions}
               </p>
 
               {errorMsg && (
@@ -537,7 +679,7 @@ export const ConsultancySection: React.FC<ConsultancySectionProps> = ({
 
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || (mode === 'BOOK' && timeOptions.length === 0)}
                 className="h-10 px-6 bg-[var(--cobalt)] text-white border border-[var(--cobalt)] lbl text-[10px] inline-flex items-center gap-2 cursor-pointer hover:bg-[var(--ink)] hover:border-[var(--ink)] transition-colors disabled:opacity-60"
               >
                 <Send className="w-3.5 h-3.5" />
@@ -545,7 +687,7 @@ export const ConsultancySection: React.FC<ConsultancySectionProps> = ({
                   {submitting
                     ? 'Submitting...'
                     : mode === 'BOOK'
-                      ? `Confirm 1:1 Slot Request (${formatInrPrice(config.feeInr)})`
+                      ? `Submit Preferred Slot Request (${formatInrPrice(normalizedCfg.feeInr)})`
                       : 'Submit Private Enquiry'}
                 </span>
               </button>

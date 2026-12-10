@@ -42,9 +42,9 @@ function isFutureOrTodayDate(dateStr: string): boolean {
   if (Number.isNaN(parsed.getTime())) return false;
   const todayUtc = new Date();
   todayUtc.setUTCHours(0, 0, 0, 0);
-  // Allow yesterday-today edge across timezones (up to -1 day) and up to 180 days ahead
+  // Allow -1 day UTC boundary across timezones and today + 365 days ahead (+1 day cushion)
   const minMs = todayUtc.getTime() - 24 * 60 * 60 * 1000;
-  const maxMs = todayUtc.getTime() + 185 * 24 * 60 * 60 * 1000;
+  const maxMs = todayUtc.getTime() + 366 * 24 * 60 * 60 * 1000;
   return parsed.getTime() >= minMs && parsed.getTime() <= maxMs;
 }
 
@@ -578,6 +578,28 @@ Deno.serve(async (req: Request) => {
 
     if (!bookingOpen) {
       return jsonResponse({ error: '1:1 Personal Consultancy bookings are currently paused.' }, 409, {}, req);
+    }
+
+    // Prevent accidental duplicate submissions for the same customer, date, and preferred time
+    const { data: existingDuplicate } = await serviceClient
+      .from('consultancy_bookings')
+      .select('id, booking_code, session_status')
+      .eq('customer_id', authResult.user.id)
+      .eq('session_date', sessionDate)
+      .eq('session_slot', sessionSlot)
+      .in('session_status', ['pending', 'confirmed'])
+      .limit(1)
+      .maybeSingle();
+
+    if (existingDuplicate) {
+      return jsonResponse(
+        {
+          error: `A booking request (${existingDuplicate.booking_code}) for this preferred date and time has already been submitted under your account.`,
+        },
+        409,
+        {},
+        req,
+      );
     }
 
     const bookingCode = generateHumanCode('CON');
