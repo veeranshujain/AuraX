@@ -655,6 +655,8 @@ Deno.serve(async (req: Request) => {
       const modelPlan = [
         { model: 'gemini-4-hydrogen', retries: 2 },
         { model: 'gemini-3.8-flash', retries: 1 },
+        // Lightweight high-throughput fallback for temporary Flash/Hydrogen capacity incidents.
+        { model: 'gemini-3.5-flash-lite', retries: 2 },
       ];
       let response;
       let lastError: unknown;
